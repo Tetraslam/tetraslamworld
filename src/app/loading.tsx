@@ -236,7 +236,7 @@ export default function Loading() {
         </div>
       ) : (
         <>
-          <PageHeader path={pathname} title={page.title} subtitle="" />
+          <PageHeader title={page.title} />
           <div aria-hidden="true">
             <Content section={section} />
           </div>

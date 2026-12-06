@@ -92,7 +92,7 @@ export function MediaClient({
     : null;
   return (
     <div ref={motionRoot} className="max-w-5xl mx-auto px-4 py-12 motion-list">
-      <PageHeader path="/media" title="media" subtitle="" />
+      <PageHeader title="media" />
       <FilterPills
         options={[
           { value: null, label: "all" },

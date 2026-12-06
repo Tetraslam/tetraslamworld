@@ -4,23 +4,7 @@ import { SignInButton, useClerk, useUser } from "@clerk/nextjs";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { type ReactNode, useState } from "react";
-import { isAdminUser } from "@/lib/admin";
-
-const pages = [
-  ["/admin", "overview"],
-  ["/admin/homepage", "homepage"],
-  ["/admin/writing", "writing"],
-  ["/admin/work", "work"],
-  ["/admin/friends", "friends"],
-  ["/admin/media", "media"],
-  ["/admin/links", "links"],
-  ["/admin/taste", "taste"],
-  ["/admin/link-suggestions", "suggestions"],
-  ["/admin/travel", "travel"],
-  ["/admin/gallery", "gallery"],
-  ["/admin/emails", "emails"],
-  ["/admin/wet-mode", "wet mode"],
-];
+import { ADMIN_PAGES, isAdminUser } from "@/lib/admin";
 
 export default function AdminLayout({ children }: { children: ReactNode }) {
   const { user, isLoaded } = useUser();
@@ -78,7 +62,7 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
     <div className="admin-layout">
       <aside className="admin-navigation">
         <nav aria-label="Admin navigation">
-          {pages.map(([href, label]) => (
+          {ADMIN_PAGES.map(([href, label]) => (
             <Link
               key={href}
               href={href}

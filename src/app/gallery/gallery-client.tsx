@@ -55,13 +55,7 @@ export function GalleryClient({
   return (
     <div className="max-w-6xl mx-auto px-4 py-12">
       <div className="space-y-8 animate-fade-in">
-        <PageHeader
-          path="/gallery"
-          title="gallery"
-          subtitle="random snapshots and visual ephemera"
-          count={images?.length}
-          countLabel="photos"
-        />
+        <PageHeader title="gallery" />
 
         {sortedImages.length === 0 ? (
           <EmptyState message="no images yet" />

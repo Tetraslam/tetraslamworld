@@ -91,7 +91,7 @@ export function TravelClient({
   }, []);
   return (
     <div className="max-w-5xl mx-auto px-4 py-12">
-      <PageHeader path="/travel" title="travel" subtitle="" />
+      <PageHeader title="travel" />
       {process.env.NEXT_PUBLIC_MAPBOX_TOKEN && (
         <div id="travel-map" className="enter-item">
           <TravelMap

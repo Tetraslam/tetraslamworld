@@ -48,9 +48,7 @@ export default async function TastePage() {
   return (
     <div className="max-w-6xl mx-auto px-4 py-12 taste-book motion-list">
       <PageHeader
-        path="/taste"
         title="taste"
-        subtitle=""
         action={
           <a href={TETRASTACK_URL} target="_blank" rel="noreferrer">
             tetrastack ↗

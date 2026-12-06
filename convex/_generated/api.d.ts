@@ -21,6 +21,8 @@ import type * as linkSuggestions from "../linkSuggestions.js";
 import type * as links from "../links.js";
 import type * as media from "../media.js";
 import type * as pixelBoard from "../pixelBoard.js";
+import type * as rob from "../rob.js";
+import type * as robFields from "../robFields.js";
 import type * as seeds_refresh2026 from "../seeds/refresh2026.js";
 import type * as taste from "../taste.js";
 import type * as tasteFields from "../tasteFields.js";
@@ -50,6 +52,8 @@ declare const fullApi: ApiFromModules<{
   links: typeof links;
   media: typeof media;
   pixelBoard: typeof pixelBoard;
+  rob: typeof rob;
+  robFields: typeof robFields;
   "seeds/refresh2026": typeof seeds_refresh2026;
   taste: typeof taste;
   tasteFields: typeof tasteFields;

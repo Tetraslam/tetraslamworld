@@ -6,7 +6,7 @@ import { Command } from "cmdk";
 import { usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { isAdminUser } from "@/lib/admin";
+import { ADMIN_PAGES, isAdminUser } from "@/lib/admin";
 import { openBooking as showBooking } from "@/lib/booking";
 import { ShortcutLabel } from "./shortcut-label";
 
@@ -74,87 +74,15 @@ export function CommandMenu() {
   }, []);
 
   const commands: CommandItem[] = [
-    // Admin subroutes (only on /admin pages, shown first for priority)
+    // Admin pages, only while in the admin, listed first.
     ...(isAdmin && pathname.startsWith("/admin")
-      ? [
-          {
-            id: "admin-homepage",
-            label: "admin / homepage bio",
-            action: () => navigate("/admin/homepage"),
-            group: "admin pages",
-            icon: "~",
-          },
-          {
-            id: "admin-overview",
-            label: "admin / overview",
-            action: () => navigate("/admin"),
-            group: "admin pages",
-            icon: "~",
-          },
-          {
-            id: "admin-work",
-            label: "admin / work",
-            action: () => navigate("/admin/work"),
-            group: "admin pages",
-            icon: ">",
-          },
-          {
-            id: "admin-friends",
-            label: "admin / friends",
-            action: () => navigate("/admin/friends"),
-            group: "admin pages",
-            icon: "@",
-          },
-          {
-            id: "admin-media",
-            label: "admin / media",
-            action: () => navigate("/admin/media"),
-            group: "admin pages",
-            icon: "*",
-          },
-          {
-            id: "admin-links",
-            label: "admin / links",
-            action: () => navigate("/admin/links"),
-            group: "admin pages",
-            icon: "&",
-          },
-          {
-            id: "admin-taste",
-            label: "admin / taste",
-            action: () => navigate("/admin/taste"),
-            group: "admin pages",
-            icon: "<>",
-          },
-          {
-            id: "admin-suggestions",
-            label: "admin / suggestions",
-            action: () => navigate("/admin/link-suggestions"),
-            group: "admin pages",
-            icon: "?",
-          },
-          {
-            id: "admin-travel",
-            label: "admin / travel",
-            action: () => navigate("/admin/travel"),
-            group: "admin pages",
-            icon: "^",
-          },
-          {
-            id: "admin-gallery",
-            label: "admin / gallery",
-            action: () => navigate("/admin/gallery"),
-            group: "admin pages",
-            icon: "[]",
-          },
-          {
-            id: "admin-emails",
-            label: "admin / emails",
-            action: () => navigate("/admin/emails"),
-            group: "admin pages",
-            icon: "✉",
-          },
-        ]
+      ? ADMIN_PAGES.map(([href, label]) => ({
+          id: `admin-${label}`,
+          label: `admin / ${label}`,
+          action: () => navigate(href),
+          group: "admin pages",
+          icon: "~",
+        }))
       : []),
     // Navigation
     {
@@ -236,6 +164,13 @@ export function CommandMenu() {
       action: () => navigate("/gallery"),
       group: "navigation",
       icon: "[]",
+    },
+    {
+      id: "rob",
+      label: "the rob test",
+      action: () => navigate("/rob"),
+      group: "navigation",
+      icon: "A",
     },
 
     // External

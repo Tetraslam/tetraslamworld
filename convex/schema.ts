@@ -1,5 +1,6 @@
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
+import { robEntry } from "./robFields";
 import { tasteAsset } from "./tasteFields";
 
 export default defineSchema({
@@ -191,6 +192,14 @@ export default defineSchema({
     email: v.string(),
     addedAt: v.number(),
   }).index("by_email", ["email"]),
+
+  // The Rob Test: one row per week, named by its Monday ("YYYY-MM-DD").
+  robWeeks: defineTable({
+    week: v.string(),
+    company: robEntry,
+    personal: robEntry,
+    updatedAt: v.number(),
+  }).index("by_week", ["week"]),
 
   // WET_MODE.md (single editable text blob)
   wetMode: defineTable({

@@ -5,6 +5,16 @@ import { BlogClient } from "./blog-client";
 // stay out of the feed, the sitemap's post list, and /blog/[id].
 const PAGES = [
   {
+    id: "page:rob",
+    slug: "rob",
+    href: "/rob",
+    title: "The Rob Test",
+    link: "https://www.tetraslam.world/rob",
+    published: "2026-12-05",
+    summary:
+      "A grade from A to F every week, for the company and for me, on Rob Wachen’s rubric.",
+  },
+  {
     id: "page:fast",
     slug: "fast",
     href: "/fast",

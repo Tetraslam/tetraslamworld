@@ -61,9 +61,7 @@ export function LinksClient({
         }}
       >
         <PageHeader
-          path="/links"
           title="links"
-          subtitle=""
           action={
             <DialogTrigger asChild>
               <button type="button">suggest a link</button>

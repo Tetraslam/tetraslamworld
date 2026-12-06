@@ -25,13 +25,7 @@ export function FriendsClient({
       <div className="space-y-8 animate-fade-in">
         {/* Header + intro */}
         <div className="space-y-4">
-          <PageHeader
-            path="/friends"
-            title="friends"
-            subtitle="people i think are cool"
-            count={friends?.length}
-            countLabel="people"
-          />
+          <PageHeader title="friends" />
         </div>
 
         {friends.length === 0 ? (

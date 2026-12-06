@@ -48,9 +48,7 @@ export function WorkClient({
   return (
     <div className="max-w-4xl mx-auto px-4 py-12">
       <PageHeader
-        path="/work"
         title="work"
-        subtitle=""
         action={
           <a href="/resume.pdf" target="_blank" rel="noreferrer">
             resume ↗

@@ -129,9 +129,7 @@ export function BlogClient({
   return (
     <div ref={root} className="max-w-4xl mx-auto px-4 py-12 motion-list">
       <PageHeader
-        path="/blog"
         title="writing"
-        subtitle=""
         action={
           user && isAdminUser(user.id) ? (
             <Link href="/admin/writing">write</Link>

@@ -20,7 +20,7 @@ export default function FastPage() {
   );
   return (
     <div className="max-w-3xl mx-auto px-4 py-12">
-      <PageHeader path="/fast" title="fast" subtitle="ai feats, quickly" />
+      <PageHeader title="fast" />
       <div className="writing-prose fast-page">
         <ReactMarkdown
           components={{

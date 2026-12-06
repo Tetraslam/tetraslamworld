@@ -1,0 +1,190 @@
+/* A grade is a square of ink: the better the week, the more of it. The letter
+   stays inside so the colour is never the only thing carrying the grade. */
+.cell {
+  --ink: 0%;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--rose) var(--ink), var(--background));
+  color: var(--foreground);
+  font:
+    500 12px / 1 var(--font-iosevka),
+    monospace;
+}
+.cell[data-grade="A"] {
+  --ink: 100%;
+}
+.cell[data-grade="B"] {
+  --ink: 80%;
+}
+.cell[data-grade="C"] {
+  --ink: 45%;
+}
+.cell[data-grade="D"] {
+  --ink: 30%;
+}
+.cell[data-grade="E"] {
+  --ink: 17%;
+}
+.cell[data-grade="F"] {
+  --ink: 7%;
+}
+.cell:is([data-grade="A"], [data-grade="B"]) {
+  color: var(--background);
+}
+.cell[data-state] {
+  background: none;
+  border: 1px solid var(--hairline);
+}
+.cell[data-state="missed"] {
+  border-color: var(--input);
+}
+
+.lede {
+  max-width: 34em;
+  margin-bottom: 40px;
+}
+.lede a {
+  text-decoration: underline;
+  text-decoration-color: var(--link-border);
+}
+
+/* 26 columns across, a year in two rows; a quarter per row on a phone. */
+.strip {
+  display: grid;
+  grid-template-columns: repeat(26, minmax(0, 24px));
+  gap: 14px 3px;
+}
+@media (max-width: 760px) {
+  .strip {
+    grid-template-columns: repeat(13, minmax(0, 24px));
+  }
+}
+.strip .cell {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+}
+.strip li,
+.strip a {
+  display: grid;
+  gap: 3px;
+}
+.strip a:hover .cell,
+.strip a:focus-visible .cell {
+  outline: 1px solid var(--foreground);
+  outline-offset: 1px;
+}
+.caption {
+  margin-top: 14px;
+  color: var(--muted-foreground);
+  font-size: 14px;
+}
+
+.tally {
+  margin-top: 44px;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.tally caption {
+  caption-side: bottom;
+  margin-top: 10px;
+  color: var(--muted-foreground);
+  font-size: 14px;
+  text-align: left;
+}
+.tally :is(th, td) {
+  padding: 3px 18px 3px 0;
+  font-weight: 400;
+  text-align: right;
+  white-space: nowrap;
+}
+.tally th[scope="row"] {
+  text-align: left;
+  padding-right: 28px;
+}
+.tally thead th,
+.tally td[data-empty] {
+  color: var(--muted-foreground);
+}
+.tally :is(th, td):last-child {
+  padding-left: 18px;
+  padding-right: 0;
+}
+
+.log {
+  margin-top: 56px;
+}
+.log section {
+  padding: 22px 0 24px;
+  border-top: 1px solid var(--border);
+  scroll-margin-top: 24px;
+}
+.log h2 {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+  font-size: 19px;
+}
+.log h2 span {
+  color: var(--muted-foreground);
+  font-size: 14px;
+}
+.log section:target h2 {
+  color: var(--rose-deep);
+}
+.log dl {
+  display: grid;
+  grid-template-columns: 5.5em minmax(0, 1fr);
+  gap: 10px 0;
+}
+.log dt {
+  color: var(--muted-foreground);
+  font-size: 15px;
+}
+.log dd {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+.private {
+  color: var(--muted-foreground);
+  font-style: italic;
+}
+
+.rubric {
+  margin-top: 56px;
+  padding-top: 22px;
+  border-top: 1px solid var(--border);
+}
+.rubric summary {
+  color: var(--rose-deep);
+  cursor: pointer;
+}
+.rubric section {
+  margin-top: 28px;
+}
+.rubric h2 {
+  margin-bottom: 14px;
+  font-size: 19px;
+}
+.rubric dl {
+  display: grid;
+  gap: 14px;
+}
+.rubric dt {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+.rubric dd {
+  margin-left: 36px;
+  color: var(--muted-foreground);
+  font-size: 15px;
+  line-height: 1.6;
+}

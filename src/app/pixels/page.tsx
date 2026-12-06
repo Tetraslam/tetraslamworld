@@ -80,7 +80,7 @@ export default function PixelsPage() {
   }
   return (
     <div className="max-w-4xl mx-auto px-4 py-12">
-      <PageHeader path="/pixels" title="pixels" subtitle="" />
+      <PageHeader title="pixels" />
       <div className="mosaic-editor">
         <p id="mosaic-help" className="mosaic-help">
           choose a colour and a square, then place it. arrow keys move between
