@@ -33,7 +33,7 @@ export default function PixelsPage() {
   const pixels = useQuery(api.pixelBoard.getAll, {});
   const place = useMutation(api.pixelBoard.place);
   const [color, setColor] = useState(pigments[3][1]);
-  const [selected, setSelected] = useState<Cell | null>(null);
+  const [last, setLast] = useState<Cell | null>(null);
   const [focus, setFocus] = useState<Cell>({ x: 0, y: 0 });
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState("");
@@ -45,35 +45,27 @@ export default function PixelsPage() {
       { ...pixel, username: "username" in pixel ? pixel.username : undefined },
     ]),
   );
-  const current = selected ? map.get(`${selected.x},${selected.y}`) : undefined;
-  function select(cell: Cell) {
-    if (gate.current.pending) return;
-    setSelected(cell);
+  // Clicking (or Enter/Space on a focused square) places the current colour
+  // straight away: no separate confirm step.
+  async function placeAt(cell: Cell) {
+    if (gate.current.pending || !pixels) return;
     setFocus(cell);
-    setMessage("");
-  }
-  async function submit() {
-    if (!selected || gate.current.pending || !pixels) return;
     setPending(true);
     setMessage("");
     try {
-      const written = await gate.current.place(
-        { ...selected, color },
-        (draft) =>
-          place({
-            ...draft,
-            clerkId: user?.id,
-            username: user?.username || user?.firstName || undefined,
-          }),
+      const written = await gate.current.place({ ...cell, color }, (draft) =>
+        place({
+          ...draft,
+          clerkId: user?.id,
+          username: user?.username || user?.firstName || undefined,
+        }),
       );
       if (written) {
-        setSelected(null);
-        setMessage("placed.");
+        setLast(cell);
+        setMessage(`placed at row ${cell.y + 1}, column ${cell.x + 1}.`);
       }
     } catch {
-      setMessage(
-        "couldn’t place this colour. your preview is still here; try again.",
-      );
+      setMessage("couldn’t place this colour. try again.");
     } finally {
       setPending(false);
     }
@@ -83,8 +75,8 @@ export default function PixelsPage() {
       <PageHeader title="pixels" />
       <div className="mosaic-editor">
         <p id="mosaic-help" className="mosaic-help">
-          choose a colour and a square, then place it. arrow keys move between
-          squares.
+          choose a colour, then click a square to paint it. arrow keys move
+          between squares; enter paints the focused one.
         </p>
         <fieldset className="pigments" aria-label="Paint colours">
           {pigments.map(([name, value]) => (
@@ -120,12 +112,11 @@ export default function PixelsPage() {
                   {Array.from({ length: MOSAIC_SIZE }, (_, x) => {
                     const key = `${x},${y}`,
                       pixel = map.get(key),
-                      active = selected?.x === x && selected.y === y;
+                      active = last?.x === x && last.y === y;
                     return (
                       <td key={key}>
                         <button
                           type="button"
-                          aria-pressed={active}
                           ref={(element) => {
                             if (element) cells.current.set(key, element);
                             else cells.current.delete(key);
@@ -134,15 +125,9 @@ export default function PixelsPage() {
                           disabled={pending}
                           aria-label={`row ${y + 1}, column ${x + 1}${pixel ? `, ${pixel.color}, by ${pixel.username || "anonymous"}` : ", empty"}`}
                           onFocus={() => setFocus({ x, y })}
-                          onClick={() => select({ x, y })}
+                          onClick={() => placeAt({ x, y })}
                           onKeyDown={(event) => {
                             if (gate.current.pending) return;
-                            if (event.key === "Escape") {
-                              event.preventDefault();
-                              setSelected(null);
-                              setMessage("");
-                              return;
-                            }
                             if (
                               [
                                 "ArrowLeft",
@@ -155,14 +140,13 @@ export default function PixelsPage() {
                             ) {
                               event.preventDefault();
                               const next = moveCell({ x, y }, event.key);
-                              select(next);
+                              setFocus(next);
                               cells.current.get(`${next.x},${next.y}`)?.focus();
                             }
                           }}
                           style={{
-                            backgroundColor: active
-                              ? color
-                              : pixel?.color || "var(--pixel-empty)",
+                            backgroundColor:
+                              pixel?.color || "var(--pixel-empty)",
                           }}
                           className={
                             active ? "mosaic-cell selected" : "mosaic-cell"
@@ -177,36 +161,11 @@ export default function PixelsPage() {
           </table>
         )}
         <div className="mosaic-actions">
-          {selected ? (
-            <>
-              <span>
-                row {selected.y + 1}, column {selected.x + 1}
-                {current
-                  ? ` · ${current.username || "anonymous"}’s square`
-                  : ""}
-              </span>
-              <button
-                type="button"
-                className="text-action"
-                onClick={submit}
-                disabled={pending}
-              >
-                {pending ? "placing…" : "place colour"}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelected(null);
-                  setMessage("");
-                }}
-                disabled={pending}
-              >
-                cancel
-              </button>
-            </>
-          ) : (
-            <span>select a square to preview your colour.</span>
-          )}
+          <span>
+            {pending
+              ? "placing…"
+              : "click any square to paint it with the selected colour."}
+          </span>
         </div>
         <output className="mosaic-message">{message}</output>
       </div>
