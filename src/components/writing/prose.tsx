@@ -85,7 +85,17 @@ function Caption({ block }: { block: WritingBlock }) {
   ) : null;
 }
 function Animated({ block }: { block: WritingBlock }) {
-  const [playing, setPlaying] = useState(false);
+  // GIFs play on load like any other image; readers who ask the OS for
+  // reduced motion get the still poster and can start it themselves.
+  const [playing, setPlaying] = useState(true);
+  useEffect(() => {
+    if (
+      block.poster &&
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+    )
+      setPlaying(false);
+  }, [block.poster]);
   return (
     <>
       <div className="writing-animation">
