@@ -281,6 +281,74 @@
   min-width: 0;
 }
 
+/* Volume lives behind a popover trigger so the desktop strip stays one row. */
+.audioPopoverWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.audioVolTrigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  height: 44px;
+  padding: 0 10px;
+  background: var(--background);
+  color: var(--foreground);
+  border: 1px solid var(--muted-foreground);
+  border-radius: var(--radius);
+  font:
+    500 11px / 1 var(--font-iosevka),
+    monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--settle),
+    border-color 160ms var(--settle),
+    color 160ms var(--settle);
+}
+
+.audioVolTrigger:hover {
+  background: var(--accent);
+  border-color: var(--foreground);
+}
+
+.audioVolTrigger svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+}
+
+.audioVolTrigger[aria-expanded="true"] {
+  background: var(--rose-deep);
+  border-color: var(--rose-deep);
+  color: var(--primary-foreground);
+}
+
+.audioPopover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 112px;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--surface, var(--background));
+  border: 1px solid var(--border);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
+}
+
 /* One active look for every toggle, lens, transport and bench key. */
 :is(.iconBtn, .lensBtn, .toggleBtn, .toolBtn, .drawerBtn, .hotbarChip):is(
     [aria-pressed="true"],
@@ -486,14 +554,87 @@
   align-items: baseline;
   gap: 2px 12px;
   min-width: 0;
-  min-height: 48px;
+  min-height: 54px;
   padding: 6px 10px;
+  box-sizing: border-box;
   background: var(--surface);
   border: 1px solid var(--hairline);
   border-radius: var(--radius);
   font-family: var(--font-iosevka), monospace;
   font-variant-numeric: tabular-nums;
+  line-height: 1.35;
   color: var(--foreground);
+}
+
+/* Quiet lens scale strip sitting under the probe. */
+.lensLegend {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 24px;
+  padding: 3px 10px;
+  box-sizing: border-box;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  font:
+    500 10px / 1.2 var(--font-iosevka),
+    monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--foreground);
+}
+
+.lensLegendLabel {
+  flex: none;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.lensLegendBar {
+  flex: 1 1 60px;
+  min-width: 32px;
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--rose) 0%,
+    color-mix(in srgb, var(--rose) 55%, var(--foreground)) 55%,
+    var(--rose-deep) 100%
+  );
+  border: 1px solid var(--hairline);
+}
+
+.lensLegendTicks {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+
+.lensLegendUnit {
+  flex: none;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+/* Keyboard canvas reticle (pointer target readout inside the vessel frame). */
+.kbReticle {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  transform: translate(-50%, -50%);
+  border: 1.5px solid var(--rose-deep);
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.85),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  z-index: 6;
 }
 
 .probeCell {
@@ -637,8 +778,8 @@
 
 .toolRail {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px 4px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
   min-width: 0;
 }
 
@@ -650,8 +791,8 @@
   justify-content: center;
   gap: 3px;
   min-width: 0;
-  min-height: 48px;
-  padding: 5px 3px 4px;
+  min-height: 52px;
+  padding: 6px 4px 5px;
   background: var(--background);
   color: var(--foreground);
   border: 1px solid var(--muted-foreground);
@@ -670,27 +811,27 @@
 }
 
 .toolKey {
-  display: inline-grid;
-  place-items: center;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 3px;
+  position: absolute;
+  top: 3px;
+  right: 4px;
+  padding: 0;
   background: transparent;
   color: inherit;
-  border: 1px solid var(--muted-foreground);
-  border-radius: 2px;
+  border: none;
+  border-radius: 0;
   font:
-    500 10px / 1 var(--font-iosevka),
+    500 9px / 1 var(--font-iosevka),
     monospace;
   letter-spacing: 0.02em;
+  opacity: 0.72;
 }
 
 .toolLabel {
   max-width: 100%;
   font:
-    500 10px / 1.15 var(--font-iosevka),
+    500 11px / 1.15 var(--font-iosevka),
     monospace;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
   text-transform: uppercase;
   color: inherit;
   white-space: nowrap;
@@ -706,8 +847,8 @@
   )
   .toolKey {
   background: transparent;
-  border-color: var(--primary-foreground);
   color: var(--primary-foreground);
+  opacity: 0.88;
 }
 
 .toolBtn:is(
@@ -757,7 +898,7 @@
   margin-inline: auto;
   border-radius: 50%;
   cursor: grab;
-  touch-action: pan-y;
+  touch-action: none;
   user-select: none;
   -webkit-user-select: none;
   -webkit-tap-highlight-color: transparent;
@@ -785,7 +926,8 @@
 
 .dialTrack {
   fill: none;
-  stroke: var(--input);
+  /* 3.56:1 on white; --input is 1.48:1 and fails WCAG 1.4.11 in light mode. */
+  stroke: light-dark(#838a7c, var(--input));
   stroke-width: 3;
 }
 
@@ -813,7 +955,7 @@
 
 .dialCap {
   fill: var(--background);
-  stroke: var(--input);
+  stroke: light-dark(#838a7c, var(--input));
   stroke-width: 1;
 }
 
@@ -835,7 +977,7 @@
 .dialLabel {
   max-width: 100%;
   font:
-    500 10px / 1.25 var(--font-iosevka),
+    500 10.5px / 1.25 var(--font-iosevka),
     monospace;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -850,7 +992,7 @@
   padding-top: 2px;
   border-top: 1px solid var(--hairline);
   font:
-    500 12px / 1.25 var(--font-iosevka),
+    500 11.5px / 1.25 var(--font-iosevka),
     monospace;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
@@ -859,7 +1001,7 @@
 }
 
 .dialCompact .dialLabel {
-  font-size: 9.5px;
+  font-size: 10px;
   letter-spacing: 0.06em;
 }
 
@@ -989,10 +1131,18 @@
 
 .drawerGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
   min-width: 0;
   padding: 0 10px 10px;
+}
+
+.drawerCol {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
 }
 
 .drawerCard {
@@ -1078,6 +1228,14 @@
   border-color: var(--foreground);
 }
 
+.shortcutGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px 14px;
+  align-items: start;
+  min-width: 0;
+}
+
 .shortcutTable {
   width: 100%;
   border-collapse: collapse;
@@ -1134,8 +1292,8 @@
 
 .telemetryList {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr));
-  gap: 4px 12px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -1148,10 +1306,10 @@
 }
 
 .telemetryList li {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(96px, auto) minmax(0, 1fr);
+  gap: 10px;
   align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
   min-width: 0;
   padding: 3px 0;
   border-bottom: 1px solid var(--hairline);
@@ -1162,17 +1320,21 @@
 }
 
 .telemetryList dt,
-.telemetryList span:first-child {
+.telemetryList span:first-child,
+.telemetryKey {
   color: var(--muted-foreground);
   white-space: nowrap;
 }
 
 .telemetryList dd,
-.telemetryList span:last-child {
+.telemetryList span:last-child,
+.telemetryVal {
   margin: 0;
+  min-width: 0;
   color: var(--foreground);
   text-align: right;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .statusAnnounce {
@@ -1217,26 +1379,19 @@
 
 .trayTop {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
   gap: 8px;
   min-width: 0;
 }
 
+/* Slots 1..9 always fit: 3 columns on phones, 5 on tablets, 9 on desktop. */
 .hotbar {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex: 1 1 180px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  width: 100%;
   min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding: 5px;
-  margin: -5px;
-}
-
-.hotbar::-webkit-scrollbar {
-  display: none;
 }
 
 .hotbar:empty {
@@ -1247,12 +1402,13 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  flex: 0 0 auto;
+  min-width: 0;
   min-height: 44px;
   padding: 0 9px 0 5px;
+  overflow: hidden;
   background: var(--surface);
   color: var(--foreground);
-  border: 1px solid var(--hairline);
+  border: 1px solid light-dark(#838a7c, var(--input));
   border-radius: var(--radius);
   font:
     500 11px / 1.2 var(--font-iosevka),
@@ -1301,22 +1457,30 @@
   position: relative;
   display: flex;
   align-items: center;
-  flex: 1 1 180px;
+  flex: none;
+  width: 100%;
   min-width: 0;
   max-width: 340px;
-  margin-left: auto;
+  margin-left: 0;
 }
 
-.traySearchWrap > svg {
+.traySearchWrap > svg,
+.traySearchIcon {
   position: absolute;
-  left: 10px;
+  left: 11px;
   top: 50%;
   z-index: 1;
+  display: inline-flex;
   width: 14px;
   height: 14px;
   transform: translateY(-50%);
-  color: var(--foreground);
+  color: var(--muted-foreground);
   pointer-events: none;
+}
+
+.traySearchIcon svg {
+  width: 14px;
+  height: 14px;
 }
 
 .alchemyPage .traySearchWrap input.traySearch {
@@ -1324,7 +1488,7 @@
   min-width: 0;
   height: 44px;
   margin: 0;
-  padding: 0 48px 0 30px;
+  padding: 0 48px 0 34px;
   background: var(--background);
   color: var(--foreground);
   border: 1px solid var(--muted-foreground);
@@ -1383,26 +1547,21 @@
 
 .familyTabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: stretch;
-  gap: 2px;
+  gap: 2px 4px;
   min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding: 5px 5px 5px;
-  margin: -5px -5px 0;
-}
-
-.familyTabs::-webkit-scrollbar {
-  display: none;
+  padding: 0;
+  margin: 0;
 }
 
 .familyTab {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex: 0 0 auto;
-  min-height: 44px;
-  padding: 0 8px;
+  min-height: 34px;
+  padding: 0 6px;
   background: transparent;
   color: var(--muted-foreground);
   border: 0;
@@ -1478,7 +1637,7 @@
   padding: 6px 6px 5px;
   background: var(--surface);
   color: var(--foreground);
-  border: 1px solid var(--hairline);
+  border: 1px solid light-dark(#838a7c, var(--input));
   border-radius: var(--radius);
   font-family: var(--font-iosevka), monospace;
   text-align: left;
@@ -1544,7 +1703,8 @@
 }
 
 .hotbarChip .specimenName {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .hotbarChip:is(
@@ -1723,8 +1883,8 @@
   }
 
   .toolRail {
-    grid-template-columns: repeat(8, minmax(0, 1fr));
-    gap: 6px 4px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
   }
 
   .dialBank {
@@ -1736,13 +1896,17 @@
     height: 24px;
   }
 
+  .hotbar {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+
   .hotbarChip {
     min-height: 32px;
   }
 
   .alchemyPage .traySearchWrap input.traySearch {
     height: 36px;
-    padding: 0 40px 0 10px;
+    padding: 0 36px 0 34px;
   }
 
   .traySearchClear {
@@ -1755,7 +1919,12 @@
   }
 
   .specimenGrid {
-    grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .shortcutGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .drawerBtn {
@@ -1772,10 +1941,106 @@
   }
 }
 
+@media (min-width: 900px) {
+  .hotbar {
+    grid-template-columns: repeat(9, minmax(0, 1fr));
+  }
+
+  .specimenGrid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .drawerGrid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+    gap: 12px;
+    align-items: start;
+  }
+
+  .drawerGrid > .drawerCard:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+}
+
 @media (min-width: 1001px) {
+  .topStrip {
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 6px;
+    padding-bottom: 8px;
+  }
+
+  .topStrip .topGroup,
+  .topStrip .sceneControl {
+    flex: 0 1 auto;
+  }
+
+  .alchemyPage .sceneSelect {
+    height: 34px;
+    max-width: 176px;
+    font-size: 12px;
+  }
+
+  .iconBtn,
+  .lensBtn,
+  .toggleBtn,
+  .audioVolTrigger {
+    min-height: 32px;
+  }
+
+  .iconBtn {
+    width: 32px;
+    min-width: 32px;
+  }
+
+  .iconBtn svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  .lensBtn {
+    min-width: 32px;
+    padding: 0 7px;
+    font-size: 10.5px;
+  }
+
+  .lensGroup {
+    flex: 0 1 auto;
+    flex-wrap: nowrap;
+    gap: 4px;
+    padding: 3px;
+    margin: -3px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .lensGroup::-webkit-scrollbar {
+    display: none;
+  }
+
+  .topRight {
+    gap: 6px;
+  }
+
+  .audioGroup {
+    gap: 4px;
+  }
+
+  .audioVolTrigger {
+    height: 32px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+
+  /* 368px reserves the real site chrome above the stage (~226px: header, page
+     heading, top strip) plus probe, hint, and a tray peek so the whole vessel
+     and probe stay above the fold at 1440x900 and 1280x720. */
   .stageGrid {
-    grid-template-columns: 512px minmax(0, 1fr);
-    column-gap: 24px;
+    grid-template-columns:
+      minmax(0, min(840px, calc((100dvh - 368px) * 1.6)))
+      256px;
+    justify-content: center;
+    column-gap: 18px;
     row-gap: 0;
     align-items: start;
   }
@@ -1789,9 +2054,28 @@
     padding: 12px;
   }
 
-  .dialCard {
+  .dialBank {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .dialCard:not(.dialCompact) {
     gap: 6px;
     padding: 10px 8px 8px;
+  }
+
+  .bench .dialKnob {
+    max-width: 76px;
+  }
+
+  .bench .dialLabel {
+    font-size: 10.5px;
+    letter-spacing: 0.06em;
+  }
+
+  .bench .dialValue {
+    padding-top: 2px;
+    font-size: 11.5px;
   }
 
   .tray {
@@ -1807,8 +2091,12 @@
   }
 
   .loadingShell {
-    grid-template-columns: 512px minmax(0, 1fr);
-    column-gap: 24px;
+    grid-template-columns:
+      minmax(0, min(840px, calc((100dvh - 368px) * 1.6)))
+      256px;
+    justify-content: center;
+    column-gap: 18px;
+    row-gap: 0;
     align-items: start;
   }
 
@@ -1834,71 +2122,34 @@
   }
 }
 
-/* 1440x900 bench layout: instrument column beside an 896px-max vessel. */
-@media (min-width: 1300px) and (min-height: 840px) {
-  .stageGrid {
-    grid-template-columns: minmax(0, 896px) 208px;
-    column-gap: 24px;
-  }
-
+/* Short desktops (e.g. 1280x720): tighten the bench just enough that the tray
+   top still peeks above the fold without shrinking labels or the 76px dials. */
+@media (min-width: 1001px) and (max-height: 800px) {
   .bench {
-    gap: 10px;
-  }
-
-  .bench .benchSection {
     gap: 8px;
-    padding: 8px;
   }
 
-  .bench .toolRail {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 4px;
+  .benchSection {
+    gap: 5px;
+    padding: 7px;
   }
 
   .bench .toolBtn {
     min-height: 44px;
-    padding: 4px 2px 3px;
+    padding: 4px 4px 3px;
   }
 
   .bench .dialBank {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px;
-  }
-
-  .bench .dialCard {
     gap: 4px;
-    padding: 6px 4px 5px;
   }
 
-  .bench .dialKnob {
-    max-width: 72px;
-  }
-
-  .bench .dialLabel {
-    font-size: 9.5px;
-    letter-spacing: 0.06em;
+  .bench .dialCard:not(.dialCompact) {
+    gap: 3px;
+    padding: 5px 4px 4px;
   }
 
   .bench .dialValue {
     padding-top: 1px;
-    font-size: 11px;
-  }
-
-  .loadingShell {
-    grid-template-columns: minmax(0, 896px) 208px;
-    column-gap: 24px;
-  }
-
-  .loadingBench {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .loadingBench .loadingBar {
-    height: 56px;
-  }
-
-  .loadingBench .loadingBar:first-child {
-    height: 12px;
   }
 }
 
@@ -1933,7 +2184,14 @@
   }
 
   .lensGroup {
-    flex: 1 1 140px;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+    flex: 1 1 100%;
+    width: 100%;
+    overflow: visible;
+    padding: 0;
+    margin: 0;
   }
 
   .lensBtn,
@@ -1942,11 +2200,21 @@
     font-size: 10px;
   }
 
+  .lensBtn {
+    min-width: 0;
+  }
+
+  .audioVolTrigger {
+    height: 44px;
+    padding: 0 10px;
+    font-size: 11px;
+  }
+
   .benchSection {
     padding: 10px;
   }
 
-  .dialCard {
+  .dialCard:not(.dialCompact) {
     padding: 8px 6px 8px;
   }
 
@@ -1972,17 +2240,33 @@
   }
 
   .hotbar {
-    flex: 1 1 100%;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
   }
 
   .traySearchWrap {
-    flex: 1 1 100%;
-    max-width: none;
+    width: 100%;
+    max-width: 340px;
     margin-left: 0;
   }
 
+  .familyTabs {
+    flex-wrap: wrap;
+    gap: 2px 4px;
+    overflow: visible;
+    padding: 0;
+    margin: 0;
+  }
+
   .familyTab {
+    min-height: 34px;
     padding: 0 6px;
+    font-size: 10px;
+  }
+
+  .lensLegend {
+    gap: 6px;
+    padding: 3px 8px;
   }
 
   .specimenGrid {
@@ -1997,7 +2281,7 @@
 
   .probe {
     gap: 1px 8px;
-    min-height: 52px;
+    min-height: 68px;
     padding: 3px 8px;
   }
 
@@ -2048,5 +2332,187 @@
   .loadingBar,
   .loadingVessel {
     animation: none !important;
+  }
+}
+
+/* ----------------------------------------------------------------------------
+   forced colors — keep every control edge, active state, and dial legible
+   ---------------------------------------------------------------------------- */
+
+@media (forced-colors: active) {
+  .alchemyPage :focus-visible,
+  .vesselCanvas:focus-visible,
+  .vesselFrame:has(.vesselCanvas:focus-visible),
+  .dialKnob:focus-visible,
+  .replayProgress:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 3px;
+  }
+
+  .iconBtn,
+  .lensBtn,
+  .toggleBtn,
+  .audioVolTrigger,
+  .toolBtn,
+  .drawerBtn,
+  .hotbarChip,
+  .specimenChip,
+  .vesselError button {
+    background: ButtonFace;
+    color: ButtonText;
+    border: 1px solid ButtonBorder;
+  }
+
+  .alchemyPage .sceneSelect,
+  .alchemyPage .traySearchWrap input.traySearch {
+    background: ButtonFace;
+    color: ButtonText;
+    border: 1px solid ButtonBorder;
+  }
+
+  .audioPopover,
+  .probe,
+  .lensLegend,
+  .benchSection,
+  .tray,
+  .drawer,
+  .drawerCard,
+  .dialCard,
+  .shortcutTable kbd,
+  .drawerSummary::before,
+  .vesselBadge {
+    background: Canvas;
+    color: CanvasText;
+    border-color: ButtonBorder;
+  }
+
+  :is(
+      .iconBtn,
+      .lensBtn,
+      .toggleBtn,
+      .audioVolTrigger,
+      .toolBtn,
+      .drawerBtn,
+      .hotbarChip
+    ):is(
+      [aria-pressed="true"],
+      [aria-checked="true"],
+      [aria-selected="true"],
+      [aria-expanded="true"],
+      [data-active="true"],
+      [data-state="active"],
+      [data-state="on"]
+    ),
+  .specimenChip:is(
+      [aria-selected="true"],
+      [aria-pressed="true"],
+      [data-active="true"]
+    ),
+  .familyTab:is(
+      [aria-selected="true"],
+      [data-active="true"],
+      [aria-current="true"]
+    ) {
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+
+  .familyTab:is(
+      [aria-selected="true"],
+      [data-active="true"],
+      [aria-current="true"]
+    ) {
+    border-bottom-color: Highlight;
+  }
+
+  .familyCount,
+  .hotbarNum {
+    background: Canvas;
+    color: CanvasText;
+    border: 1px solid ButtonBorder;
+  }
+
+  .familyTab:is(
+      [aria-selected="true"],
+      [data-active="true"],
+      [aria-current="true"]
+    )
+    .familyCount,
+  .hotbarChip:is(
+      [aria-pressed="true"],
+      [aria-selected="true"],
+      [data-active="true"]
+    )
+    .hotbarNum {
+    background: Highlight;
+    color: HighlightText;
+    box-shadow: none;
+  }
+
+  .vesselFrame {
+    background: Canvas;
+    border-color: ButtonBorder;
+  }
+
+  .vesselBadge:is(
+      [data-state="live"],
+      [data-state="recording"],
+      [data-live="true"],
+      [data-recording="true"]
+    ) {
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+
+  .dialTrack,
+  .dialCap {
+    stroke: ButtonBorder;
+  }
+
+  .dialActiveArc,
+  .dialNeedle {
+    stroke: Highlight;
+  }
+
+  .dialHomePip {
+    fill: Highlight;
+  }
+
+  .dialTick {
+    stroke: GrayText;
+  }
+
+  .dialTickMajor {
+    stroke: CanvasText;
+  }
+
+  .kbReticle {
+    background: Canvas;
+    border-color: Highlight;
+    box-shadow: none;
+  }
+
+  .lensLegendBar {
+    background: ButtonBorder;
+  }
+
+  .probeSwatch,
+  .specimenSwatch {
+    border-color: ButtonText;
+  }
+
+  .drawerSummary::before,
+  .drawerSummary:hover::before {
+    background: Canvas;
+    color: CanvasText;
+    border-color: ButtonBorder;
+  }
+
+  .drawer[open] > .drawerSummary::before {
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
   }
 }

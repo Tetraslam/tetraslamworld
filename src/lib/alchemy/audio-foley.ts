@@ -8,7 +8,9 @@
  * -> gateGain (lifecycle fade, atk 20 ms, rel 80 ms) -> destination.
  *
  * Zero external assets. The cosmetic PRNG is seeded separately from the
- * simulation PRNG and never touches simulation state.
+ * simulation PRNG and never touches simulation state. The WebAudio graph is
+ * built lazily on first unmute or unlock while unmuted; a muted controller
+ * never creates a context or touches a node.
  */
 
 // ---------------------------------------------------------------------------
@@ -2447,6 +2449,7 @@ export class AlchemyAudioFoley {
   unlock(): Promise<void> {
     if (this.disposed) return Promise.resolve();
     this.attachListeners();
+    if (this.muted) return Promise.resolve();
     if (this.unlockInFlight) return this.unlockInFlight;
 
     const existing = this.ctx;
@@ -2473,8 +2476,32 @@ export class AlchemyAudioFoley {
     if (next === this.muted) return;
     this.muted = next;
     this.writeStorage(this.mutedKey, next ? "true" : "false");
+
+    if (next) {
+      if (this.master) {
+        this.applyMasterGain(0);
+      }
+      const ctx = this.ctx;
+      if (ctx && ctx.state !== "closed") {
+        foleySuspendContext(ctx);
+      }
+      return;
+    }
+
+    let ctx = this.ctx;
+    if (!ctx) {
+      ctx = this.createGraph();
+    } else if (ctx.state === "closed") {
+      this.unlocked = false;
+    }
+    if (ctx && ctx.state !== "closed") {
+      this.unlocked = true;
+    }
     if (this.master) {
-      this.applyMasterGain(next ? 0 : foleyGainForVolume(this.volume));
+      this.applyMasterGain(foleyGainForVolume(this.volume));
+    }
+    if (ctx && (ctx.state === "suspended" || ctx.state === "interrupted")) {
+      void this.trackResume(ctx);
     }
   }
 
@@ -2510,6 +2537,10 @@ export class AlchemyAudioFoley {
 
   renderFrame(nowMs: number): void {
     if (this.disposed) return;
+    if (this.muted) {
+      this.clearAccumulator();
+      return;
+    }
 
     const ctx = this.ctx;
     const pool = this.oneShotPool;
@@ -2652,7 +2683,10 @@ export class AlchemyAudioFoley {
     this.clearHiddenTimer();
     const ctx = this.ctx;
     if (ctx && ctx.state !== "closed") {
-      if (ctx.state === "suspended" || ctx.state === "interrupted") {
+      if (
+        !this.muted &&
+        (ctx.state === "suspended" || ctx.state === "interrupted")
+      ) {
         void foleyResumeContext(ctx);
       }
       if (!this.paused) {
@@ -2732,6 +2766,10 @@ export class AlchemyAudioFoley {
     void tracked.then(() => {
       if (this.unlockInFlight === tracked) {
         this.unlockInFlight = null;
+      }
+      const current = this.ctx;
+      if (this.muted && current && current.state === "running") {
+        foleySuspendContext(current);
       }
     });
     return tracked;

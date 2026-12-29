@@ -1,5 +1,7 @@
 import { fetchQuery } from "convex/nextjs";
 import { NextResponse } from "next/server";
+import { MATERIAL_FAMILIES } from "@/lib/alchemy/materials";
+import { LENSES, SCENES, TOOLS } from "@/lib/alchemy/scenes";
 import { getHomeContent } from "@/lib/home-content";
 import { getDirectionPage, getTasteEntries } from "@/lib/tetrastack/book";
 import { getTetrastackFiles } from "@/lib/tetrastack/load";
@@ -21,6 +23,76 @@ function mdResponse(text: string): NextResponse {
       "Cache-Control": "public, s-maxage=60, stale-while-revalidate=300",
     },
   });
+}
+
+function alchemyMd(): string {
+  const materialCount = MATERIAL_FAMILIES.reduce(
+    (total, family) => total + family.count,
+    0,
+  );
+  const lines: string[] = [];
+
+  lines.push("# alchemy — interactive multi-physics laboratory");
+  lines.push("");
+  lines.push(
+    `> Live laboratory: [tetraslam.world/alchemy](${SITE_URL}/alchemy)`,
+  );
+  lines.push("");
+  lines.push(
+    "Alchemy is a 512×320 falling-sand and multi-physics laboratory that runs cell by cell in the browser. The engine is written in Blood 0.0.19 and compiled to WebAssembly with zero unsafe code. Every run is deterministic from a 64-bit seed, so a scene can be replayed tick for tick and exported or imported as an `.alch` tape.",
+  );
+  lines.push("");
+  lines.push(
+    `- **Simulation**: 512×320 cells, granular, fluid, gas, thermal, electrical, optical, chemical, and ecological solvers`,
+  );
+  lines.push(
+    `- **Catalog**: ${materialCount} materials across ${MATERIAL_FAMILIES.length} families, ${LENSES.length} scientific lenses, ${TOOLS.length} bench tools, and ${SCENES.length} built-in scenes`,
+  );
+  lines.push(
+    "- **Replay**: seeded deterministic stepping, tick-exact replay, and `.alch` export",
+  );
+  lines.push("");
+
+  lines.push("## Material families");
+  lines.push("");
+  for (const family of MATERIAL_FAMILIES) {
+    lines.push(
+      `- **${family.name}** (${family.count} materials): ${family.description}`,
+    );
+  }
+  lines.push("");
+
+  lines.push("## Scientific lenses");
+  lines.push("");
+  for (const lens of LENSES) {
+    lines.push(
+      `- **${lens.name}** (\`${lens.shortcut}\`, \`${lens.slug}\`): ${lens.description}`,
+    );
+  }
+  lines.push("");
+
+  lines.push("## Bench tools");
+  lines.push("");
+  for (const tool of TOOLS) {
+    lines.push(`- **${tool.label}** (\`${tool.key}\`): ${tool.hint}`);
+  }
+  lines.push("");
+
+  lines.push("## Scenes");
+  lines.push("");
+  for (const [index, scene] of SCENES.entries()) {
+    const lens = LENSES[scene.defaultLens];
+    lines.push(`${index + 1}. **${scene.title}** — ${scene.subtitle}`);
+    lines.push(
+      `   - Slug: \`${scene.slug}\`. Default lens: ${lens.name}. Hint: ${scene.hint}`,
+    );
+  }
+  lines.push("");
+
+  lines.push(`See [/llms.txt](${SITE_URL}/llms.txt) for a full directory.`);
+  lines.push("");
+
+  return lines.join("\n");
 }
 
 // Strip HTML tags for plain text extraction from blog content
@@ -117,7 +189,7 @@ function renderItem(
     }
   }
 
-  return out + "\n";
+  return `${out}\n`;
 }
 
 // Page configs: how to fetch and organize each page's data
@@ -327,7 +399,7 @@ async function blogMd(slug?: string): Promise<string> {
     } else if (post.summary) {
       out += post.summary;
     }
-    return out + "\n";
+    return `${out}\n`;
   }
 
   let out = `# blog — thoughts, notes, and ramblings\n\n`;
@@ -467,6 +539,11 @@ export async function GET(
     });
   }
 
+  // alchemy.md: catalog-backed overview of the multi-physics laboratory
+  if (page === "alchemy" && path.length === 1) {
+    return mdResponse(alchemyMd());
+  }
+
   // WET_MODE.md: a single editable markdown blob (not a collection)
   if (page === "WET_MODE") {
     const doc = await fetchQuery(api.wetMode.get, {});
@@ -483,7 +560,7 @@ export async function GET(
   const config = pages[page];
   if (!config) {
     return mdResponse(
-      `# 404\n\nPage \`/${path.join("/")}\` not found.\n\nAvailable pages: /taste, /work, /media, /links, /friends, /gallery, /travel, /blog\n\nSee [/llms.txt](${SITE_URL}/llms.txt) for a full directory.`,
+      `# 404\n\nPage \`/${path.join("/")}\` not found.\n\nAvailable pages: /taste, /work, /media, /links, /friends, /gallery, /travel, /blog, /alchemy\n\nSee [/llms.txt](${SITE_URL}/llms.txt) for a full directory.`,
     );
   }
 

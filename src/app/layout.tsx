@@ -33,8 +33,8 @@ const iosevka = localFont({
     },
   ],
   variable: "--font-iosevka",
-  display: "swap",
-  preload: false,
+  display: "optional",
+  preload: true,
 });
 
 import { Analytics } from "@vercel/analytics/next";
@@ -125,7 +125,7 @@ export default function RootLayout({
         <AppProviders>
           <SiteFrame>{children}</SiteFrame>
         </AppProviders>
-        <Analytics />
+        {process.env.VERCEL ? <Analytics /> : null}
       </body>
     </html>
   );

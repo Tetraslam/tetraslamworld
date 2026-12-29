@@ -67,7 +67,11 @@ export function MicroscopeProbe({
   const lbByte = lightByte(lb);
 
   const symbol = mat.symbol.length > 0 ? mat.symbol : "AIR";
-  const specimenText = `#${String(mat.id).padStart(3, "0")} ${symbol} ${mat.name}`;
+  const idLabel = `#${String(mat.id).padStart(3, "0")}`;
+  const symbolDuplicatesName = symbol.toLowerCase() === mat.name.toLowerCase();
+  const specimenText = symbolDuplicatesName
+    ? `${idLabel} ${mat.name}`
+    : `${idLabel} ${symbol} ${mat.name}`;
   const familyText = isAir ? "ambient" : mat.familyName;
 
   const tempText = formatTempPair(tempDk);

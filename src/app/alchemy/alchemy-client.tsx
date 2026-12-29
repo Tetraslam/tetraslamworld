@@ -13,7 +13,11 @@ import {
   useSyncExternalStore,
 } from "react";
 import { AlchemyAudioFoley } from "@/lib/alchemy/audio-foley";
-import { formatBytes, type InspectReading } from "@/lib/alchemy/format";
+import {
+  formatBytes,
+  formatChecksumHex,
+  type InspectReading,
+} from "@/lib/alchemy/format";
 import { DEFAULT_HOTBAR_IDS, getMaterial } from "@/lib/alchemy/materials";
 import {
   decodeReplayHash,
@@ -72,6 +76,7 @@ import {
   VolumeOnIcon,
   VortexIcon,
 } from "./components/icons";
+import { LensLegendStrip } from "./components/lens-legend";
 import { MicroscopeProbe } from "./components/microscope-probe";
 import { RotaryDial } from "./components/rotary-dial";
 import { SpecimenTray } from "./components/specimen-tray";
@@ -80,9 +85,12 @@ const WASM_URL = "/alchemy/alchemy.wasm";
 const STEP_SECONDS = 1 / 60;
 const MAX_FRAME_DT_MS = 100;
 const MAX_CATCHUP_STEPS = 4;
-const SAMPLE_INTERVAL_MS = 150;
-const INSPECT_INTERVAL_MS = 100;
+const LIVE_COMMIT_INTERVAL_MS = 66;
+const INSPECT_INTERVAL_MS = 33;
+const CHECKSUM_INTERVAL_MS = 500;
 const FPS_WINDOW_MS = 500;
+const KB_STEP = 4;
+const KB_FAST_STEP = 16;
 const MIN_BRUSH = 1;
 const MAX_BRUSH = 24;
 const DEFAULT_BRUSH = 6;
@@ -142,8 +150,11 @@ const SHORTCUT_ROWS: readonly ShortcutRow[] = [
   { keys: "shift+P", label: "save png" },
   { keys: "shift+C", label: "copy share link" },
   { keys: "shift+X", label: "exit replay" },
+  { keys: "Arrows + Enter", label: "move reticle and paint on focused vessel" },
   { keys: "?", label: "open or close this drawer" },
 ];
+
+const SHORTCUT_SPLIT = Math.ceil(SHORTCUT_ROWS.length / 2);
 
 interface LiveSnapshot {
   reading: InspectReading | null;
@@ -271,6 +282,7 @@ interface StudioRuntime {
   lastY: number;
   tick: () => number;
   inspectAt: (x: number, y: number) => InspectReading | null;
+  commitLive: () => void;
   selectMaterial: (id: number) => void;
   resetWorld: (
     scene: SceneSpec,
@@ -590,6 +602,36 @@ function ReplayBar({
   );
 }
 
+function ShortcutTable({
+  rows,
+  caption,
+}: {
+  rows: readonly ShortcutRow[];
+  caption?: string;
+}) {
+  return (
+    <table className={styles.shortcutTable}>
+      {caption ? <caption>{caption}</caption> : null}
+      <thead>
+        <tr>
+          <th scope="col">key</th>
+          <th scope="col">action</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row) => (
+          <tr key={row.keys}>
+            <th scope="row">
+              <kbd>{row.keys}</kbd>
+            </th>
+            <td>{row.label}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
 function EngineTelemetryCard({
   engine,
   store,
@@ -603,44 +645,46 @@ function EngineTelemetryCard({
       <h2>engine telemetry</h2>
       <ul className={styles.telemetryList}>
         <li>
-          <span>compiler</span>
-          <span>Blood 0.0.19, zero unsafe</span>
+          <span className={styles.telemetryKey}>compiler</span>
+          <span className={styles.telemetryVal}>Blood 0.0.19, zero unsafe</span>
         </li>
         <li>
-          <span>wasm</span>
-          <span>
+          <span className={styles.telemetryKey}>wasm</span>
+          <span className={styles.telemetryVal}>
             {`${formatBytes(engine.wasmBytes)} (${formatBytes(engine.wasmGzip)} gzip)`}
           </span>
         </li>
         <li>
-          <span>simd</span>
-          <span>std.simd, 128-bit lanes</span>
+          <span className={styles.telemetryKey}>simd</span>
+          <span className={styles.telemetryVal}>std.simd, 128-bit lanes</span>
         </li>
         <li>
-          <span>properties</span>
-          <span>std.Tape property suite</span>
+          <span className={styles.telemetryKey}>properties</span>
+          <span className={styles.telemetryVal}>std.Tape property suite</span>
         </li>
         <li>
-          <span>invariants</span>
-          <span>pkg/verify</span>
+          <span className={styles.telemetryKey}>invariants</span>
+          <span className={styles.telemetryVal}>pkg/verify</span>
         </li>
         <li>
-          <span>checksum</span>
-          <span>
+          <span className={styles.telemetryKey}>checksum</span>
+          <span className={styles.telemetryVal}>
             <code>{live.checksumHex}</code>
           </span>
         </li>
         <li>
-          <span>reactions/tick</span>
-          <span>{String(live.reactionsTick)}</span>
+          <span className={styles.telemetryKey}>reactions/tick</span>
+          <span className={styles.telemetryVal}>
+            {String(live.reactionsTick)}
+          </span>
         </li>
         <li>
-          <span>rays traced</span>
-          <span>{String(live.raysTraced)}</span>
+          <span className={styles.telemetryKey}>rays traced</span>
+          <span className={styles.telemetryVal}>{String(live.raysTraced)}</span>
         </li>
         <li>
-          <span>arcs fired</span>
-          <span>{String(live.arcsFired)}</span>
+          <span className={styles.telemetryKey}>arcs fired</span>
+          <span className={styles.telemetryVal}>{String(live.arcsFired)}</span>
         </li>
       </ul>
     </div>
@@ -664,6 +708,7 @@ export function AlchemyStudio() {
   const [playing, setPlaying] = useState(true);
   const [audioMuted, setAudioMuted] = useState(true);
   const [volumePct, setVolumePct] = useState(DEFAULT_VOLUME_PCT);
+  const [volumeOpen, setVolumeOpen] = useState(false);
   const [bloomOn, setBloomOn] = useState(true);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -690,6 +735,13 @@ export function AlchemyStudio() {
   const runtimeRef = useRef<StudioRuntime | null>(null);
   const lensButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const toolButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const volumeWrapRef = useRef<HTMLDivElement | null>(null);
+  const kbCursorRef = useRef({
+    x: Math.floor(SIM_W / 2),
+    y: Math.floor(SIM_H / 2),
+    visible: false,
+  });
+  const [kbCursor, setKbCursor] = useState(kbCursorRef.current);
 
   const latestRef = useRef<LatestState>({
     sceneId,
@@ -856,6 +908,7 @@ export function AlchemyStudio() {
     }
     latestRef.current.playing = next;
     setPlaying(next);
+    runtimeRef.current?.commitLive();
     setStatusMessage(next ? "running" : "paused");
   }, []);
 
@@ -895,6 +948,7 @@ export function AlchemyStudio() {
     if (advanced) {
       runtime.dirty = true;
       runtime.requestClockReset = true;
+      runtime.commitLive();
       setStatusMessage(`stepped to tick ${runtime.tick()}`);
     }
   }, []);
@@ -930,10 +984,12 @@ export function AlchemyStudio() {
     }
     if (runtime) {
       try {
+        const clearTick = runtime.tick();
         runtime.bridge.clearVessel();
-        runtime.recorder.recordClear(runtime.tick());
+        runtime.recorder.recordClear(clearTick);
         runtime.dirty = true;
         runtime.lastHoverCell = -1;
+        runtime.commitLive();
       } catch (error) {
         setErrorMessage(`could not clear the vessel: ${describeError(error)}`);
         return;
@@ -1165,14 +1221,9 @@ export function AlchemyStudio() {
       return;
     }
     try {
-      let blob: Blob;
-      try {
-        blob = await runtime.presenter.capturePngBlob();
-      } catch {
-        blob = await runtime.presenter.capturePngBlob(
-          runtime.bridge.getRgbaBytes(),
-        );
-      }
+      const blob = await runtime.presenter.capturePngBlob(
+        runtime.bridge.getRgbaBytes(),
+      );
       const currentScene = getScene(latestRef.current.sceneId);
       const filename = `alchemy-${currentScene.slug}-${runtime.tick()}.png`;
       downloadBlob(blob, filename);
@@ -1274,6 +1325,34 @@ export function AlchemyStudio() {
     };
   }, []);
 
+  // Volume popover closes on Escape or outside pointerdown.
+  useEffect(() => {
+    if (!volumeOpen) {
+      return;
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      const wrap = volumeWrapRef.current;
+      if (!wrap || !(event.target instanceof Node)) {
+        return;
+      }
+      if (!wrap.contains(event.target)) {
+        setVolumeOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setVolumeOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [volumeOpen]);
+
   // Global keyboard shortcuts.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1281,6 +1360,10 @@ export function AlchemyStudio() {
         return;
       }
       if (event.metaKey || event.ctrlKey) {
+        return;
+      }
+      // Text entry wins over F1..F6, Alt+1..6 and every single-key shortcut.
+      if (isTypingTarget(event.target)) {
         return;
       }
       const key = event.key;
@@ -1311,9 +1394,6 @@ export function AlchemyStudio() {
             }
           }
         }
-        return;
-      }
-      if (isTypingTarget(event.target)) {
         return;
       }
       if (
@@ -1681,6 +1761,37 @@ export function AlchemyStudio() {
       const tickNow = (): number =>
         loadedBridge.getFieldsI32()[HEADER_SLOTS.TICK] >>> 0;
 
+      // bridge.checksum() hashes the whole grid, so refresh it every 500 ms
+      // during playback and immediately on discrete events, caching the
+      // formatted digest between calls.
+      let lastChecksumAtMs = -Infinity;
+      let cachedChecksumHex = "0000000000000000";
+      const refreshChecksum = (force: boolean): string => {
+        const nowMs = performance.now();
+        if (
+          !force &&
+          lastChecksumAtMs !== -Infinity &&
+          nowMs - lastChecksumAtMs < CHECKSUM_INTERVAL_MS
+        ) {
+          return cachedChecksumHex;
+        }
+        try {
+          const { lo, hi } = loadedBridge.checksum();
+          cachedChecksumHex = formatChecksumHex(lo, hi);
+        } catch {
+          // keep the last known digest if the hash call fails
+        }
+        lastChecksumAtMs = nowMs;
+        return cachedChecksumHex;
+      };
+
+      const buildCursor = (): PresenterCursor => ({
+        x: currentRuntime.cursor.x,
+        y: currentRuntime.cursor.y,
+        radius: latestRef.current.brushRadius,
+        visible: currentRuntime.cursor.visible,
+      });
+
       let seekChain: Promise<void> | null = null;
 
       const currentRuntime: StudioRuntime = {
@@ -1714,6 +1825,9 @@ export function AlchemyStudio() {
         lastX: 0,
         lastY: 0,
         tick: tickNow,
+        commitLive: () => {
+          publishSample(performance.now(), true);
+        },
         inspectAt: (x, y) => {
           try {
             const reading = loadedBridge.inspect(x, y);
@@ -1755,6 +1869,7 @@ export function AlchemyStudio() {
             replayTick: 0,
             reading: null,
           });
+          publishSample(performance.now(), true);
         },
         startReplay: (recording) => {
           currentRuntime.seekAbort?.abort();
@@ -1800,6 +1915,7 @@ export function AlchemyStudio() {
             ...liveStore.getSnapshot(),
             replayTick: 0,
           });
+          publishSample(performance.now(), true);
           setReplaySession({
             endTick: recording.endTick,
             eventCount: recording.events.length,
@@ -1821,25 +1937,50 @@ export function AlchemyStudio() {
           currentRuntime.runner = null;
           currentRuntime.currentRecording = null;
           currentRuntime.replayDoneNotified = false;
+          currentRuntime.activePointerId = null;
+          currentRuntime.hoverActive = false;
+          currentRuntime.lastHoverCell = -1;
           createdAudio.flushForSceneSwitch();
           const liveScene = getScene(latestRef.current.sceneId);
+          const liveSeed = latestRef.current.seed;
+          const liveAmbientDk = Math.round(latestRef.current.ambientK * 10);
+          const liveSunPct = clampInt(latestRef.current.sunPct, 0, 100);
+          const liveLens = latestRef.current.lens;
           try {
+            // Re-initialize the live bridge deterministically to the active
+            // scene and seed, then anchor a fresh recorder to that exact state.
+            loadedBridge.loadPreset(liveScene.id, liveSeed);
+            loadedBridge.setAmbientTemp(liveAmbientDk);
+            loadedBridge.setSunIntensity(liveSunPct);
+            loadedBridge.setGravity(liveScene.gravityY);
             recorder.start(
               liveScene.id,
-              latestRef.current.seed,
-              Math.round(latestRef.current.ambientK * 10),
-              clampInt(latestRef.current.sunPct, 0, 100),
+              liveSeed,
+              liveAmbientDk,
+              liveSunPct,
               liveScene.gravityY,
             );
-          } catch {
+            loadedBridge.render(liveLens, currentRuntime.darkMode ? 1 : 0);
+            createdPresenter.present(
+              loadedBridge.getRgbaBytes(),
+              buildCursor(),
+            );
+            currentRuntime.dirty = false;
+          } catch (error) {
             recorder.clear();
+            currentRuntime.dirty = true;
+            setErrorMessage(
+              `could not restore live vessel: ${describeError(error)}`,
+            );
           }
-          currentRuntime.dirty = true;
           currentRuntime.requestClockReset = true;
+          currentRuntime.cursorDirty = true;
           liveStore.set({
             ...liveStore.getSnapshot(),
             replayTick: 0,
+            reading: null,
           });
+          publishSample(performance.now(), true);
           setReplaySession(null);
           latestRef.current.playing = true;
           setPlaying(true);
@@ -1865,6 +2006,7 @@ export function AlchemyStudio() {
             ...liveStore.getSnapshot(),
             replayTick: clamped,
           });
+          publishSample(performance.now(), true);
           currentRuntime.seekAbort?.abort();
           beginSeekLoop();
         },
@@ -1915,6 +2057,7 @@ export function AlchemyStudio() {
               ...liveStore.getSnapshot(),
               replayTick: progress.tick,
             });
+            publishSample(performance.now(), true);
             if (progress.done) {
               currentRuntime.replayDoneNotified = true;
               latestRef.current.playing = false;
@@ -1974,13 +2117,6 @@ export function AlchemyStudio() {
       }
 
       // Canvas pointer, context menu, and wheel interactions.
-      const buildCursor = (): PresenterCursor => ({
-        x: currentRuntime.cursor.x,
-        y: currentRuntime.cursor.y,
-        radius: latestRef.current.brushRadius,
-        visible: currentRuntime.cursor.visible,
-      });
-
       const applyBrush = (x0: number, y0: number, x1: number, y1: number) => {
         if (currentRuntime.runner) {
           return;
@@ -2124,6 +2260,14 @@ export function AlchemyStudio() {
         }
         if (lastPoint) {
           updateCursor(lastPoint.x, lastPoint.y, true);
+          const cell = lastPoint.y * SIM_W + lastPoint.x;
+          if (
+            cell !== currentRuntime.lastHoverCell &&
+            performance.now() - currentRuntime.lastInspectAt >=
+              INSPECT_INTERVAL_MS
+          ) {
+            currentRuntime.inspectAt(lastPoint.x, lastPoint.y);
+          }
         }
       };
 
@@ -2186,6 +2330,113 @@ export function AlchemyStudio() {
         currentRuntime.cursorDirty = true;
       };
 
+      // Keyboard-accessible painting: a reticle moves on the canvas and
+      // Enter/Space applies the active tool at the reticle.
+      const updateKbCursor = (next: {
+        x: number;
+        y: number;
+        visible: boolean;
+      }) => {
+        kbCursorRef.current = next;
+        setKbCursor(next);
+      };
+
+      const hideKbCursor = () => {
+        if (kbCursorRef.current.visible) {
+          updateKbCursor({ ...kbCursorRef.current, visible: false });
+        }
+      };
+
+      const handleCanvasFocus = () => {
+        const current = kbCursorRef.current;
+        updateKbCursor({ ...current, visible: true });
+        currentRuntime.hoverActive = false;
+        currentRuntime.inspectAt(current.x, current.y);
+      };
+
+      const handleCanvasKeyDown = (event: KeyboardEvent) => {
+        if (event.metaKey || event.ctrlKey || event.altKey) {
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          hideKbCursor();
+          return;
+        }
+        const isSpace = event.key === " " || event.code === "Space";
+        const isEnter =
+          event.key === "Enter" ||
+          event.code === "Enter" ||
+          event.code === "NumpadEnter";
+        if (isEnter || isSpace) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.repeat) {
+            return;
+          }
+          const cursor = kbCursorRef.current;
+          const x = cursor.x;
+          const y = cursor.y;
+          if (!cursor.visible) {
+            updateKbCursor({ x, y, visible: true });
+          }
+          currentRuntime.hoverActive = false;
+          const activeTool = findTool(latestRef.current.tool);
+          if (activeTool.id === "pipette" || activeTool.engineMode === null) {
+            const reading = currentRuntime.inspectAt(x, y);
+            const readingMat = reading?.valid ? reading.mat : 0;
+            if (readingMat > 0) {
+              currentRuntime.selectMaterial(readingMat);
+            } else {
+              setStatusMessage("sampled air");
+            }
+          } else {
+            applyBrush(x, y, x, y);
+          }
+          try {
+            loadedBridge.render(
+              latestRef.current.lens,
+              currentRuntime.darkMode ? 1 : 0,
+            );
+            createdPresenter.present(
+              loadedBridge.getRgbaBytes(),
+              buildCursor(),
+            );
+            currentRuntime.dirty = false;
+          } catch (error) {
+            setErrorMessage(`render failed: ${describeError(error)}`);
+          }
+          publishSample(performance.now(), true);
+          return;
+        }
+        let dx = 0;
+        let dy = 0;
+        const step = event.shiftKey ? KB_FAST_STEP : KB_STEP;
+        if (event.key === "ArrowLeft") {
+          dx = -step;
+        } else if (event.key === "ArrowRight") {
+          dx = step;
+        } else if (event.key === "ArrowUp") {
+          dy = -step;
+        } else if (event.key === "ArrowDown") {
+          dy = step;
+        } else {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        const current = kbCursorRef.current;
+        const next = {
+          x: clampInt(current.x + dx, 0, SIM_W - 1),
+          y: clampInt(current.y + dy, 0, SIM_H - 1),
+          visible: true,
+        };
+        updateKbCursor(next);
+        currentRuntime.hoverActive = false;
+        currentRuntime.inspectAt(next.x, next.y);
+      };
+
       canvas.addEventListener("pointerdown", handlePointerDown);
       canvas.addEventListener("pointermove", handlePointerMove);
       canvas.addEventListener("pointerup", finishPointer);
@@ -2193,9 +2444,13 @@ export function AlchemyStudio() {
       canvas.addEventListener("lostpointercapture", finishPointer);
       canvas.addEventListener("pointerleave", handlePointerLeave);
       canvas.addEventListener("contextmenu", handleContextMenu);
+      canvas.addEventListener("keydown", handleCanvasKeyDown);
+      canvas.addEventListener("focus", handleCanvasFocus);
+      canvas.addEventListener("blur", hideKbCursor);
       const handleWindowBlur = () => {
         currentRuntime.activePointerId = null;
         currentRuntime.hoverActive = false;
+        hideKbCursor();
         updateCursor(currentRuntime.cursor.x, currentRuntime.cursor.y, false);
       };
       canvas.addEventListener("wheel", handleWheel, { passive: false });
@@ -2209,6 +2464,9 @@ export function AlchemyStudio() {
         canvas.removeEventListener("lostpointercapture", finishPointer);
         canvas.removeEventListener("pointerleave", handlePointerLeave);
         canvas.removeEventListener("contextmenu", handleContextMenu);
+        canvas.removeEventListener("keydown", handleCanvasKeyDown);
+        canvas.removeEventListener("focus", handleCanvasFocus);
+        canvas.removeEventListener("blur", hideKbCursor);
         canvas.removeEventListener("wheel", handleWheel);
         window.removeEventListener("blur", handleWindowBlur);
       };
@@ -2318,15 +2576,20 @@ export function AlchemyStudio() {
       let wasHalted = false;
       let fpsFrames = 0;
       let fpsStart = 0;
-      let lastSample = 0;
+      let lastSample = -Infinity;
 
-      const publishSample = (now: number) => {
+      function publishSample(now: number, forceChecksum = false): void {
         let telemetry: ReturnType<AlchemyWasmBridge["getTelemetry"]>;
         try {
           telemetry = loadedBridge.getTelemetry();
         } catch {
           return;
         }
+        const checksumHex = forceChecksum
+          ? refreshChecksum(true)
+          : latestRef.current.playing
+            ? refreshChecksum(false)
+            : cachedChecksumHex;
         const snapshot = liveStore.getSnapshot();
         let reading = snapshot.reading;
         if (
@@ -2363,13 +2626,13 @@ export function AlchemyStudio() {
           tick: telemetry.tick,
           activeChunks: telemetry.activeChunks,
           activeCells: telemetry.activeCells,
-          checksumHex: telemetry.checksumHex,
+          checksumHex,
           reactionsTick: telemetry.reactionsTick,
           raysTraced: telemetry.raysTraced,
           arcsFired: telemetry.arcsFired,
           replayTick,
         });
-      };
+      }
 
       const frame = (now: number) => {
         if (cancelled) {
@@ -2504,7 +2767,10 @@ export function AlchemyStudio() {
             fpsStart = now;
           }
 
-          if (now - lastSample >= SAMPLE_INTERVAL_MS) {
+          // HUD telemetry commits are throttled to ~15 Hz so the rAF loop can
+          // run at the display refresh rate; discrete events commit via
+          // commitLive().
+          if (now - lastSample >= LIVE_COMMIT_INTERVAL_MS) {
             lastSample = now;
             publishSample(now);
           }
@@ -2512,11 +2778,13 @@ export function AlchemyStudio() {
           accumulator = 0;
           fpsFrames = 0;
           fpsStart = now;
+          lastSample = -Infinity;
         }
 
         createdAudio.renderFrame(now);
       };
 
+      publishSample(performance.now(), true);
       rafId = requestAnimationFrame(frame);
     };
 
@@ -2748,19 +3016,40 @@ export function AlchemyStudio() {
             >
               {audioMuted ? <VolumeOffIcon /> : <VolumeOnIcon />}
             </button>
-            <RotaryDial
-              id="alchemy-volume"
-              label="volume"
-              value={volumePct}
-              min={0}
-              max={100}
-              step={5}
-              defaultValue={DEFAULT_VOLUME_PCT}
-              unit="%"
-              compact
-              onChange={onVolumeChange}
-              onDetent={detent}
-            />
+            <div className={styles.audioPopoverWrap} ref={volumeWrapRef}>
+              <button
+                type="button"
+                className={styles.audioVolTrigger}
+                aria-label="volume control"
+                aria-expanded={volumeOpen}
+                aria-controls="alchemy-volume-popover"
+                onClick={() => setVolumeOpen((open) => !open)}
+              >
+                {audioMuted ? "mute" : `${volumePct}%`}
+              </button>
+              {volumeOpen ? (
+                <div
+                  id="alchemy-volume-popover"
+                  className={styles.audioPopover}
+                  role="dialog"
+                  aria-label="volume"
+                >
+                  <RotaryDial
+                    id="alchemy-volume"
+                    label="volume"
+                    value={volumePct}
+                    min={0}
+                    max={100}
+                    step={5}
+                    defaultValue={DEFAULT_VOLUME_PCT}
+                    unit="%"
+                    compact
+                    onChange={onVolumeChange}
+                    onDetent={detent}
+                  />
+                </div>
+              ) : null}
+            </div>
           </div>
           <button
             type="button"
@@ -2813,6 +3102,16 @@ export function AlchemyStudio() {
               tabIndex={0}
               aria-label={`vessel: ${scene.title}`}
             />
+            {kbCursor.visible ? (
+              <div
+                className={styles.kbReticle}
+                aria-hidden="true"
+                style={{
+                  left: `${(kbCursor.x / SIM_W) * 100}%`,
+                  top: `${(kbCursor.y / SIM_H) * 100}%`,
+                }}
+              />
+            ) : null}
             {loading || loadError ? null : (
               <span
                 className={styles.vesselBadge}
@@ -2837,6 +3136,7 @@ export function AlchemyStudio() {
             ) : null}
           </div>
           <VesselProbe store={liveStore} />
+          <LensLegendStrip lens={lens} />
           <p className={styles.sceneHint}>
             {`${scene.subtitle}. ${scene.hint}.`}
           </p>
@@ -2848,7 +3148,7 @@ export function AlchemyStudio() {
             aria-labelledby="alchemy-tools-heading"
           >
             <h2 className={styles.benchHeading} id="alchemy-tools-heading">
-              tools <span>B S E H C A V I</span>
+              tools <span>9 modes</span>
             </h2>
             <div
               className={styles.toolRail}
@@ -2983,95 +3283,84 @@ export function AlchemyStudio() {
           replay, specs and shortcuts
         </summary>
         <div className={styles.drawerGrid}>
-          <div className={styles.drawerCard}>
-            <h2>deterministic replay</h2>
-            <p>
-              {`seed `}
-              <code>{formatSeed(seed)}</code>
-              {` · scene `}
-              <code>{scene.slug}</code>
-            </p>
-            <div className={styles.drawerActions}>
-              <button
-                type="button"
-                className={styles.drawerBtn}
-                onClick={randomizeSeed}
-              >
-                new seed
-              </button>
-              <button
-                type="button"
-                className={styles.drawerBtn}
-                onClick={() => {
-                  void copyShareUrl();
+          <div className={styles.drawerCol}>
+            <div className={styles.drawerCard}>
+              <h2>deterministic replay</h2>
+              <p>
+                {`seed `}
+                <code>{formatSeed(seed)}</code>
+                {` · scene `}
+                <code>{scene.slug}</code>
+              </p>
+              <div className={styles.drawerActions}>
+                <button
+                  type="button"
+                  className={styles.drawerBtn}
+                  onClick={randomizeSeed}
+                >
+                  new seed
+                </button>
+                <button
+                  type="button"
+                  className={styles.drawerBtn}
+                  onClick={() => {
+                    void copyShareUrl();
+                  }}
+                >
+                  copy #alchemy link
+                </button>
+                <button
+                  type="button"
+                  className={styles.drawerBtn}
+                  onClick={exportAlch}
+                >
+                  export .alch
+                </button>
+                <button
+                  type="button"
+                  className={styles.drawerBtn}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  import .alch
+                </button>
+                <button
+                  type="button"
+                  className={styles.drawerBtn}
+                  onClick={startReplayFromRecorder}
+                >
+                  replay current recording
+                </button>
+              </div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".alch,.json"
+                className={styles.statusAnnounce}
+                aria-label="import replay file"
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  if (file) {
+                    void importAlchFile(file);
+                  }
                 }}
-              >
-                copy #alchemy link
-              </button>
-              <button
-                type="button"
-                className={styles.drawerBtn}
-                onClick={exportAlch}
-              >
-                export .alch
-              </button>
-              <button
-                type="button"
-                className={styles.drawerBtn}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                import .alch
-              </button>
-              <button
-                type="button"
-                className={styles.drawerBtn}
-                onClick={startReplayFromRecorder}
-              >
-                replay current recording
-              </button>
+              />
             </div>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".alch,.json"
-              className={styles.statusAnnounce}
-              aria-label="import replay file"
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                event.target.value = "";
-                if (file) {
-                  void importAlchFile(file);
-                }
-              }}
-            />
+            <EngineTelemetryCard engine={engine} store={liveStore} />
           </div>
 
-          <div className={styles.drawerCard}>
-            <h2>keyboard shortcuts</h2>
-            <table className={styles.shortcutTable}>
-              <caption>
-                single-key shortcuts pause while typing in the specimen search
-              </caption>
-              <thead>
-                <tr>
-                  <th scope="col">key</th>
-                  <th scope="col">action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {SHORTCUT_ROWS.map((row) => (
-                  <tr key={row.keys}>
-                    <th scope="row">
-                      <kbd>{row.keys}</kbd>
-                    </th>
-                    <td>{row.label}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className={styles.drawerCol}>
+            <div className={styles.drawerCard}>
+              <h2>keyboard shortcuts</h2>
+              <div className={styles.shortcutGrid}>
+                <ShortcutTable
+                  rows={SHORTCUT_ROWS.slice(0, SHORTCUT_SPLIT)}
+                  caption="single-key shortcuts pause while typing in the specimen search"
+                />
+                <ShortcutTable rows={SHORTCUT_ROWS.slice(SHORTCUT_SPLIT)} />
+              </div>
+            </div>
           </div>
-
-          <EngineTelemetryCard engine={engine} store={liveStore} />
         </div>
       </details>
 

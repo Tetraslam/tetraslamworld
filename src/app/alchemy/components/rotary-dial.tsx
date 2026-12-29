@@ -113,6 +113,10 @@ function nearestStopIndex(value: number, stops: readonly number[]): number {
   return bestIndex;
 }
 
+function usesLogScale(scale: DialScale, lo: number, hi: number): boolean {
+  return scale.logScale === true && lo > 0 && hi > lo;
+}
+
 export function clampDialValue(value: number, scale: DialScale): number {
   const stops = scale.stops;
   if (stops && stops.length > 0) {
@@ -122,7 +126,9 @@ export function clampDialValue(value: number, scale: DialScale): number {
   const lo = Math.min(scale.min, scale.max);
   const hi = Math.max(scale.min, scale.max);
   if (!Number.isFinite(value)) return lo;
-  if (isUsableStep(scale.step)) {
+  // Log scales step multiplicatively, so their values must not be snapped to
+  // the additive linear step grid; snapping would corrupt step round-trips.
+  if (isUsableStep(scale.step) && !usesLogScale(scale, lo, hi)) {
     const snapped = lo + Math.round((value - lo) / scale.step) * scale.step;
     return clampNumber(roundFloatNoise(snapped), lo, hi);
   }
@@ -156,16 +162,16 @@ export function stepDialValue(
   const lo = Math.min(scale.min, scale.max);
   const hi = Math.max(scale.min, scale.max);
   const step = isUsableStep(scale.step) ? scale.step : 1;
-  if (scale.logScale && lo > 0 && hi > lo) {
+  if (usesLogScale(scale, lo, hi)) {
     // log detents stay multiplicative: the base is clamped to the range but
-    // never snapped to the linear step grid, which would pin repeated steps
-    // to the same value.
-    const logBase = Number.isFinite(value) ? clampNumber(value, lo, hi) : lo;
-    const currentFraction = Math.log(logBase / lo) / Math.log(hi / lo);
+    // never snapped to the linear step grid (see clampDialValue), so repeated
+    // steps round-trip cleanly.
+    const currentFraction = Math.log(base / lo) / Math.log(hi / lo);
     const nextFraction =
       currentFraction + (direction * step * safeMultiplier) / (hi - lo);
     const boundedFraction = clampNumber(nextFraction, 0, 1);
-    return lo * (hi / lo) ** boundedFraction;
+    const stepped = lo * (hi / lo) ** boundedFraction;
+    return clampNumber(roundFloatNoise(stepped), lo, hi);
   }
   const delta = direction * step * safeMultiplier;
   return clampDialValue(base + delta, scale);
@@ -307,8 +313,17 @@ export function RotaryDial({
     const handleWheel = (event: WheelEvent) => {
       const runtime = latestRef.current;
       if (runtime.disabled) return;
+      // ctrl+wheel is browser pinch zoom; leave it to the browser.
+      if (event.ctrlKey) return;
       event.preventDefault();
-      const delta = event.deltaY;
+      // Normalize line and page deltas to pixel equivalents so trackpads,
+      // mice and keyboards all cross the same detent threshold.
+      let delta = event.deltaY;
+      if (event.deltaMode === 1) {
+        delta *= 16;
+      } else if (event.deltaMode === 2) {
+        delta *= 120;
+      }
       if (!Number.isFinite(delta) || delta === 0) return;
       wheelAccumRef.current += delta;
       if (Math.abs(wheelAccumRef.current) < WHEEL_THRESHOLD) return;
@@ -451,6 +466,9 @@ export function RotaryDial({
     TRACK_RADIUS,
   );
   const showActiveArc = fraction > ACTIVE_ARC_MIN_FRACTION;
+  const activeArcClass = [styles.dialActiveArc, styles.dialArc]
+    .filter(Boolean)
+    .join(" ");
 
   const homeValue = clampDialValue(defaultValue, scale);
   const homeFraction = clampNumber(valueToFraction(homeValue, scale), 0, 1);
@@ -534,7 +552,7 @@ export function RotaryDial({
           />
           {showActiveArc ? (
             <path
-              className={styles.dialActiveArc}
+              className={activeArcClass}
               d={activePath}
               fill="none"
               stroke="currentColor"

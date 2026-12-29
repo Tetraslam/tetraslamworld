@@ -524,7 +524,9 @@ export class AlchemyWasmBridge {
     return {
       x: cx,
       y: cy,
-      valid: status === 0,
+      // Blood `alchemy_inspect` returns 1 on success and 0 for invalid
+      // coordinates or buffers; the output buffer is untouched on failure.
+      valid: status !== 0,
       mat: out[0],
       variant: out[1],
       life: out[2],
@@ -561,6 +563,12 @@ export class AlchemyWasmBridge {
     const lo = Number(value & U64_MASK_LO) >>> 0;
     const hi = Number(value >> U64_SHIFT_HI) >>> 0;
     return { lo, hi };
+  }
+
+  /** Canonical 16-character lowercase hex of the current state checksum. */
+  checksumHex(): string {
+    const { lo, hi } = this.checksum();
+    return formatChecksumHex(lo, hi);
   }
 
   loadPreset(presetId: number, seed: number): number {

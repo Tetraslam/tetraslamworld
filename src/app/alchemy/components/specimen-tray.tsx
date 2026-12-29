@@ -318,7 +318,9 @@ export function SpecimenTray({
           })}
         </div>
         <div className={styles.traySearchWrap}>
-          <SearchIcon />
+          <span className={styles.traySearchIcon} aria-hidden="true">
+            <SearchIcon />
+          </span>
           <input
             ref={inputRef}
             className={styles.traySearch}

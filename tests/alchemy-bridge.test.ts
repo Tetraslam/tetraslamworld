@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AlchemyWasmBridge,
@@ -133,7 +135,8 @@ function createFakeWasm(options: FakeWasmOptions = {}): FakeWasm {
       if (handler) {
         return handler(args, fake);
       }
-      return 0;
+      // Real `alchemy_inspect` returns 1 on success and 0 on invalid input.
+      return name === "alchemy_inspect" ? 1 : 0;
     };
   };
 
@@ -590,7 +593,7 @@ describe("memory growth and view rebuild", () => {
           h.grow(1);
           const out = new Int32Array(h.memory.buffer, outPtr, 16);
           out.set(expectedSlots);
-          return 0;
+          return 1;
         },
       },
     });
@@ -836,7 +839,7 @@ describe("call marshalling and clamping", () => {
           const outPtr = Number(args[8]);
           const out = new Int32Array(h.memory.buffer, outPtr, 16);
           out.set(slots);
-          return 0;
+          return 1;
         },
       },
     });
@@ -878,14 +881,14 @@ describe("call marshalling and clamping", () => {
     });
   });
 
-  it("inspect truncates coordinates and decodes fields even with nonzero status", () => {
+  it("inspect truncates coordinates and decodes fields even when status is invalid", () => {
     const slots = [9, 8, 7, 6, 5, -4, -3, -2, 2800, 1, 2, 3, 4, 5, 6, 7];
     const { fake, bridge } = makeBridge({
       handlers: {
         alchemy_inspect: (args, h) => {
           const outPtr = Number(args[8]);
           new Int32Array(h.memory.buffer, outPtr, 16).set(slots);
-          return 7;
+          return 0;
         },
       },
     });
@@ -916,6 +919,19 @@ describe("call marshalling and clamping", () => {
       lightB: 6,
       o2: 7,
     });
+  });
+
+  it("inspect treats any nonzero status as valid and zero as invalid", () => {
+    for (const status of [1, 7, -1]) {
+      const { bridge } = makeBridge({
+        handlers: { alchemy_inspect: () => status },
+      });
+      expect(bridge.inspect(10, 20).valid, `status ${status}`).toBe(true);
+    }
+    const { bridge } = makeBridge({
+      handlers: { alchemy_inspect: () => 0 },
+    });
+    expect(bridge.inspect(10, 20).valid).toBe(false);
   });
 
   it("inspect defaults to a zeroed valid reading when the buffer is untouched", () => {
@@ -959,6 +975,7 @@ describe("call marshalling and clamping", () => {
     });
     expect(fake.calls.alchemy_checksum[0]).toEqual(coreArgs(ptrs));
     expect(fake.calls.alchemy_checksum[0]).toHaveLength(6);
+    expect(bridge.checksumHex()).toBe("0123456789abcdef");
 
     const negative = makeBridge({
       handlers: { alchemy_checksum: () => -1 },
@@ -967,6 +984,7 @@ describe("call marshalling and clamping", () => {
       lo: 0xffffffff,
       hi: 0xffffffff,
     });
+    expect(negative.bridge.checksumHex()).toBe("ffffffffffffffff");
 
     const wrapped = makeBridge({
       handlers: {
@@ -974,6 +992,7 @@ describe("call marshalling and clamping", () => {
       },
     });
     expect(wrapped.bridge.checksum()).toEqual({ lo: 5, hi: 0 });
+    expect(wrapped.bridge.checksumHex()).toBe("0000000000000005");
 
     const numeric = makeBridge({
       handlers: { alchemy_checksum: () => 0x12345678 },
@@ -982,6 +1001,7 @@ describe("call marshalling and clamping", () => {
       lo: 0x12345678,
       hi: 0,
     });
+    expect(numeric.bridge.checksumHex()).toBe("0000000012345678");
   });
 });
 
@@ -1283,6 +1303,7 @@ describe("dispose", () => {
       ["brush", () => bridge.brush(0, 0, 1, 1, 1, 1, 1)],
       ["inspect", () => bridge.inspect(0, 0)],
       ["checksum", () => bridge.checksum()],
+      ["checksumHex", () => bridge.checksumHex()],
       ["loadPreset", () => bridge.loadPreset(0, 0)],
       ["getTelemetry", () => bridge.getTelemetry()],
       ["getRgbaBytes", () => bridge.getRgbaBytes()],
@@ -1365,5 +1386,90 @@ describe("module loading", () => {
       "failed to fetch alchemy wasm: 500 Server Error",
     );
     expect(fetchMock).toHaveBeenCalledWith("/custom/alchemy.wasm");
+  });
+});
+
+const REAL_WASM_CANDIDATES = [
+  // Built artifact served at /alchemy/alchemy.wasm.
+  fileURLToPath(new URL("../public/alchemy/alchemy.wasm", import.meta.url)),
+  // Alternate location named in the task brief.
+  fileURLToPath(new URL("../public/wasm/alchemy.wasm", import.meta.url)),
+] as const;
+
+const ENGINE_MIN_TEMP_DK = 50;
+const ENGINE_MAX_TEMP_DK = 80000;
+
+async function loadRealWasmBytes(): Promise<Uint8Array | null> {
+  for (const candidate of REAL_WASM_CANDIDATES) {
+    try {
+      const bytes = await readFile(candidate);
+      if (bytes.byteLength > 0) {
+        return new Uint8Array(bytes);
+      }
+    } catch {
+      // Try the next candidate; the test skips when none is present.
+    }
+  }
+  return null;
+}
+
+describe("real wasm contract", () => {
+  it("loads the Blood alchemy.wasm artifact and honours the inspect/checksum ABI", async (ctx) => {
+    const bytes = await loadRealWasmBytes();
+    if (bytes === null) {
+      ctx.skip();
+      return;
+    }
+
+    const bridges: AlchemyWasmBridge[] = [];
+    try {
+      const first = await instantiateAlchemyWasm(bytes);
+      bridges.push(first);
+      const second = await instantiateAlchemyWasm(bytes);
+      bridges.push(second);
+      expect(first.loadPreset(0, 1337)).toBe(1);
+      expect(first.step()).toBeGreaterThan(0);
+      expect(second.loadPreset(0, 1337)).toBe(1);
+      expect(second.step()).toBeGreaterThan(0);
+
+      const reading = first.inspect(256, 160);
+      expect(reading.x).toBe(256);
+      expect(reading.y).toBe(160);
+      expect(reading.valid).toBe(true);
+      expect(Number.isInteger(reading.mat)).toBe(true);
+      expect(reading.mat).toBeGreaterThanOrEqual(0);
+      expect(reading.mat).toBeLessThanOrEqual(255);
+      expect(Number.isInteger(reading.tempDk)).toBe(true);
+      expect(reading.tempDk).toBeGreaterThanOrEqual(ENGINE_MIN_TEMP_DK);
+      expect(reading.tempDk).toBeLessThanOrEqual(ENGINE_MAX_TEMP_DK);
+      expect(reading.o2).toBeGreaterThanOrEqual(0);
+      expect(reading.o2).toBeLessThanOrEqual(255);
+
+      // Out-of-bounds coordinates are clamped in-bounds before the call, so
+      // the real ABI sees valid coords and reports success.
+      const clamped = first.inspect(-10, 999);
+      expect(clamped.x).toBe(0);
+      expect(clamped.y).toBe(319);
+      expect(clamped.valid).toBe(true);
+
+      const checksumA = first.checksum();
+      const checksumB = second.checksum();
+      expect(checksumA).toEqual(checksumB);
+      expect(checksumA.lo !== 0 || checksumA.hi !== 0).toBe(true);
+
+      const hexA = first.checksumHex();
+      const hexB = second.checksumHex();
+      expect(hexA).toMatch(/^[0-9a-f]{16}$/);
+      expect(hexA).not.toBe("0000000000000000");
+      expect(hexA).toBe(hexB);
+      const expectedHex = `${checksumA.hi.toString(16).padStart(8, "0")}${checksumA.lo
+        .toString(16)
+        .padStart(8, "0")}`;
+      expect(hexA).toBe(expectedHex);
+    } finally {
+      for (const bridge of bridges) {
+        bridge.dispose();
+      }
+    }
   });
 });

@@ -148,6 +148,19 @@ function copyEvent(event: ReplayEvent): ReplayEvent {
   }
 }
 
+function cloneRecording(rec: ReplayRecording): ReplayRecording {
+  return {
+    version: rec.version,
+    presetId: rec.presetId,
+    seed: rec.seed,
+    endTick: rec.endTick,
+    ambientDk: rec.ambientDk,
+    sun: rec.sun,
+    gravityY: rec.gravityY,
+    events: rec.events.map(copyEvent),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // ALCH v1 binary primitives
 //
@@ -976,8 +989,8 @@ export class ReplayRunner {
       }
       previousTick = event.tick;
     }
-    this.recording = recording;
-    this.events = events.slice();
+    this.recording = cloneRecording(recording);
+    this.events = this.recording.events.slice();
     this.target = target;
   }
 
@@ -1087,6 +1100,14 @@ export class ReplayRunner {
 
   getEndTick(): number {
     return this.recording.endTick;
+  }
+
+  getRecording(): ReplayRecording {
+    return cloneRecording(this.recording);
+  }
+
+  getRecordingAt(tick: number): ReplayRecording {
+    return replayRecordingAtTick(this.recording, tick);
   }
 
   isDone(): boolean {
@@ -1567,6 +1588,36 @@ export function validateReplayRecording(value: unknown): ReplayRecording {
     ambientDk,
     sun,
     gravityY,
+    events,
+  };
+}
+
+export function replayRecordingAtTick(
+  recording: ReplayRecording,
+  tick: number,
+): ReplayRecording {
+  const normalized = validateReplayRecording(recording);
+  assertFinite(tick, "tick");
+  const clampedTick = Math.min(
+    REPLAY_LIMITS.MAX_TICKS,
+    Math.max(0, Math.floor(tick)),
+  );
+  const endTick = Math.min(normalized.endTick, clampedTick);
+  const events: ReplayEvent[] = [];
+  for (const event of normalized.events) {
+    if (event.tick > endTick) {
+      break;
+    }
+    events.push(copyEvent(event));
+  }
+  return {
+    version: normalized.version,
+    presetId: normalized.presetId,
+    seed: normalized.seed,
+    endTick,
+    ambientDk: normalized.ambientDk,
+    sun: normalized.sun,
+    gravityY: normalized.gravityY,
     events,
   };
 }

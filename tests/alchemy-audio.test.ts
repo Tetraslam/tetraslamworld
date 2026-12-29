@@ -911,7 +911,7 @@ describe("createOneShotPool", () => {
 // ---------------------------------------------------------------------------
 
 describe("AlchemyAudioFoley", () => {
-  test("starts muted and builds the audio graph on unlock", async () => {
+  test("unlock() while muted constructs 0 AudioContext instances and 0 oscillators", async () => {
     const ctx = new FakeAudioContext();
     const { foley, factory } = makeFoley(ctx);
     expect(foley.getState()).toEqual({
@@ -923,19 +923,55 @@ describe("AlchemyAudioFoley", () => {
 
     const unlocking = foley.unlock();
     expect(unlocking).toBeInstanceOf(Promise);
-    await unlocking;
-    expect(factory).toHaveBeenCalledTimes(1);
-    expect(ctx.resume).toHaveBeenCalledTimes(1);
-    expect(ctx.state).toBe("running");
+    await expect(unlocking).resolves.toBeUndefined();
+    expect(factory).not.toHaveBeenCalled();
+    expect(ctx.gains).toHaveLength(0);
+    expect(ctx.oscillators).toHaveLength(0);
+    expect(ctx.bufferSources).toHaveLength(0);
+    expect(ctx.buffers).toHaveLength(0);
+    expect(ctx.resume).not.toHaveBeenCalled();
+    expect(ctx.paramEventCount()).toBe(0);
     expect(foley.getState()).toEqual({
       muted: true,
       volume: 0.75,
       running: false,
+      unlocked: false,
+    });
+
+    // Repeat unlock and listener attachment stay harmless while muted.
+    const withListeners = makeFoley(new FakeAudioContext(), {
+      autoListeners: true,
+    });
+    await expect(foley.unlock()).resolves.toBeUndefined();
+    await expect(withListeners.foley.unlock()).resolves.toBeUndefined();
+    expect(factory).not.toHaveBeenCalled();
+    expect(withListeners.factory).not.toHaveBeenCalled();
+    expect(withListeners.foley.getState().muted).toBe(true);
+  });
+
+  test("setMuted(false) lazily creates and resumes AudioContext", async () => {
+    const ctx = new FakeAudioContext();
+    const { foley, factory } = makeFoley(ctx);
+    await foley.unlock();
+    expect(factory).not.toHaveBeenCalled();
+
+    foley.setMuted(false);
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
+    expect(ctx.state).toBe("running");
+    expect(foley.getState()).toEqual({
+      muted: false,
+      volume: 0.75,
+      running: true,
       unlocked: true,
     });
 
     const buses = foleyBuses(ctx);
-    expect(buses.masterGain.gain.value).toBe(0);
+    expect(buses.masterGain.gain.value).toBeCloseTo(0.75 ** 1.5, 10);
+    const masterInit = findEvents(buses.masterGain.gain, "setValueAtTime");
+    expect(masterInit).toHaveLength(1);
+    expect(masterInit[0].value).toBeCloseTo(0.75 ** 1.5, 10);
+    expect(masterInit[0].time).toBe(0);
     expect(buses.noiseBedGains).toHaveLength(5);
     expect(buses.electricBedGain).toBeDefined();
     expect(buses.laserBedGain).toBeDefined();
@@ -947,9 +983,65 @@ describe("AlchemyAudioFoley", () => {
     expect(gateOpen[0].time).toBeCloseTo(0.02, 10);
     expect(ctx.buffers).toHaveLength(2);
     expect(ctx.buffers[0].duration).toBe(3);
+    expect(ctx.buffers[1].duration).toBe(3);
+    expect(ctx.oscillators.length).toBeGreaterThan(0);
+    expect(ctx.bufferSources.length).toBeGreaterThan(0);
+    for (const osc of ctx.oscillators) {
+      expect(osc.startTimes.length).toBeGreaterThan(0);
+    }
+    for (const source of ctx.bufferSources) {
+      expect(source.startTimes.length).toBeGreaterThan(0);
+    }
 
+    // A second unmute is a no-op and does not construct another context.
     foley.setMuted(false);
-    expect(foley.getState().running).toBe(true);
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
+  });
+
+  test("unlock() while unmuted builds the graph and resumes a suspended context", async () => {
+    const storage = new MemoryStorage();
+    storage.setItem("alchemy.audio.muted", "false");
+    const ctx = new FakeAudioContext();
+    const { foley, factory } = makeFoley(ctx, { storage });
+    expect(foley.getState().muted).toBe(false);
+    expect(foley.getState().unlocked).toBe(false);
+    expect(factory).not.toHaveBeenCalled();
+
+    const unlocking = foley.unlock();
+    expect(unlocking).toBeInstanceOf(Promise);
+    await unlocking;
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
+    expect(ctx.state).toBe("running");
+    expect(foley.getState()).toEqual({
+      muted: false,
+      volume: 0.75,
+      running: true,
+      unlocked: true,
+    });
+    const buses = foleyBuses(ctx);
+    expect(buses.masterGain.gain.value).toBeCloseTo(0.75 ** 1.5, 10);
+    const gateOpen = findEvents(buses.gateGain.gain, "linearRampToValueAtTime");
+    expect(gateOpen).toHaveLength(1);
+    expect(gateOpen[0].value).toBe(1);
+    expect(gateOpen[0].time).toBeCloseTo(0.02, 10);
+
+    // After unmuting and a suspend, unlock resumes the existing context.
+    const secondCtx = new FakeAudioContext();
+    const second = makeFoley(secondCtx);
+    second.foley.setMuted(false);
+    expect(secondCtx.state).toBe("running");
+    expect(secondCtx.resume).toHaveBeenCalledTimes(1);
+    // Let the tracked resume promise settle before driving another unlock.
+    await second.foley.unlock();
+    expect(secondCtx.resume).toHaveBeenCalledTimes(1);
+    secondCtx.state = "suspended";
+    await second.foley.unlock();
+    expect(second.factory).toHaveBeenCalledTimes(1);
+    expect(secondCtx.resume).toHaveBeenCalledTimes(2);
+    expect(secondCtx.state).toBe("running");
+    expect(second.foley.getState().running).toBe(true);
   });
 
   test("persists mute and volume and restores them in a new instance", () => {
@@ -1010,25 +1102,26 @@ describe("AlchemyAudioFoley", () => {
 
   test("applies master gain only while unmuted and skips tiny deltas", async () => {
     const ctx = new FakeAudioContext();
-    const { foley } = makeFoley(ctx);
+    const { foley, factory } = makeFoley(ctx);
     await foley.unlock();
-    const { masterGain } = foleyBuses(ctx);
-    masterGain.gain.events.length = 0;
+    expect(factory).not.toHaveBeenCalled();
 
     foley.setVolume(0.5);
-    expect(masterGain.gain.events).toHaveLength(0);
+    expect(factory).not.toHaveBeenCalled();
 
     foley.setMuted(false);
-    let targetEvents = findEvents(masterGain.gain, "setTargetAtTime");
-    expect(targetEvents).toHaveLength(1);
-    expect(targetEvents[0].target).toBeCloseTo(0.5 ** 1.5, 10);
-    expect(targetEvents[0].startTime).toBe(0);
-    expect(targetEvents[0].timeConstant).toBeCloseTo(0.012, 10);
-
+    expect(factory).toHaveBeenCalledTimes(1);
+    const { masterGain } = foleyBuses(ctx);
+    expect(masterGain.gain.value).toBeCloseTo(0.5 ** 1.5, 10);
+    const initialMaster = findEvents(masterGain.gain, "setValueAtTime");
+    expect(initialMaster).toHaveLength(1);
+    expect(initialMaster[0].value).toBeCloseTo(0.5 ** 1.5, 10);
+    expect(initialMaster[0].time).toBe(0);
     masterGain.gain.events.length = 0;
+
     ctx.currentTime = 1.25;
     foley.setVolume(0.8);
-    targetEvents = findEvents(masterGain.gain, "setTargetAtTime");
+    let targetEvents = findEvents(masterGain.gain, "setTargetAtTime");
     expect(targetEvents).toHaveLength(1);
     expect(targetEvents[0].target).toBeCloseTo(0.8 ** 1.5, 10);
     expect(targetEvents[0].startTime).toBe(1.25);
@@ -1046,10 +1139,95 @@ describe("AlchemyAudioFoley", () => {
     expect(targetEvents).toHaveLength(1);
     expect(targetEvents[0].target).toBe(0);
     expect(targetEvents[0].startTime).toBe(2);
+    expect(targetEvents[0].timeConstant).toBeCloseTo(0.012, 10);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    expect(ctx.state).toBe("suspended");
     expect(foley.getState().running).toBe(false);
 
     foley.setMuted(true);
     expect(findEvents(masterGain.gain, "setTargetAtTime")).toHaveLength(1);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+
+    masterGain.gain.events.length = 0;
+    foley.setVolume(0.4);
+    expect(foley.getState().volume).toBe(0.4);
+    expect(masterGain.gain.events).toHaveLength(0);
+  });
+
+  test("setMuted(true) suspends the running AudioContext", () => {
+    const ctx = new FakeAudioContext();
+    const { foley } = makeFoley(ctx);
+    foley.setMuted(false);
+    expect(ctx.state).toBe("running");
+    const { masterGain, gateGain } = foleyBuses(ctx);
+
+    // Start a voice so we can check muting leaves active voices alone.
+    foley.ingestTick(telemetryFields({ 17: 50 }), 0.05);
+    foley.renderFrame(1000);
+    expect(ctx.oscillators.length).toBeGreaterThan(0);
+    const oscStopCounts = ctx.oscillators.map((osc) => osc.stopTimes.length);
+    const sourceStopCounts = ctx.bufferSources.map(
+      (source) => source.stopTimes.length,
+    );
+
+    ctx.currentTime = 1.5;
+    masterGain.gain.events.length = 0;
+    const gateEventsBefore = gateGain.gain.events.map((event) => ({
+      ...event,
+    }));
+    const oscCount = ctx.oscillators.length;
+    const bufCount = ctx.bufferSources.length;
+    const gainCount = ctx.gains.length;
+
+    foley.setMuted(true);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    expect(ctx.state).toBe("suspended");
+    expect(foley.getState()).toMatchObject({
+      muted: true,
+      running: false,
+      unlocked: true,
+    });
+    const targetEvents = findEvents(masterGain.gain, "setTargetAtTime");
+    expect(targetEvents).toHaveLength(1);
+    expect(targetEvents[0].target).toBe(0);
+    expect(targetEvents[0].startTime).toBe(1.5);
+    expect(targetEvents[0].timeConstant).toBeCloseTo(0.012, 10);
+
+    // Gate automation and existing voices are untouched by muting.
+    expect(gateGain.gain.events).toEqual(gateEventsBefore);
+    expect(ctx.oscillators.length).toBe(oscCount);
+    expect(ctx.bufferSources.length).toBe(bufCount);
+    expect(ctx.gains.length).toBe(gainCount);
+    expect(ctx.oscillators.map((osc) => osc.stopTimes.length)).toEqual(
+      oscStopCounts,
+    );
+    expect(ctx.bufferSources.map((source) => source.stopTimes.length)).toEqual(
+      sourceStopCounts,
+    );
+
+    // A repeat call is a no-op.
+    foley.setMuted(true);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    expect(findEvents(masterGain.gain, "setTargetAtTime")).toHaveLength(1);
+  });
+
+  test("setMuted(true) catches a rejected suspend", async () => {
+    const ctx = new FakeAudioContext();
+    const { foley } = makeFoley(ctx);
+    foley.setMuted(false);
+    expect(ctx.state).toBe("running");
+
+    ctx.suspend.mockImplementationOnce(() =>
+      Promise.reject(new Error("suspend denied")),
+    );
+    expect(() => foley.setMuted(true)).not.toThrow();
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    expect(ctx.state).toBe("running");
+    expect(foley.getState()).toMatchObject({ muted: true, running: false });
+    // Let the microtask queue drain; an unhandled rejection would fail here.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(foley.getState().muted).toBe(true);
   });
 
   test("writes nothing on a zero-tick frame and clears the accumulator", async () => {
@@ -1195,30 +1373,62 @@ describe("AlchemyAudioFoley", () => {
     expect(ctx.oscillators.length).toBeGreaterThan(oscBefore);
   });
 
-  test("mute suppresses one-shots while beds still track activity", async () => {
+  test("renderFrame() while muted does zero WebAudio work", async () => {
     const ctx = new FakeAudioContext();
-    const { foley } = makeFoley(ctx);
+    const { foley, factory } = makeFoley(ctx);
     await foley.unlock();
-    const { noiseBedGains } = foleyBuses(ctx);
-    const sandGain = noiseBedGains[0];
-    sandGain.gain.events.length = 0;
-    ctx.clearParamEvents();
-    const oscBefore = ctx.oscillators.length;
-    const bufBefore = ctx.bufferSources.length;
+    expect(factory).not.toHaveBeenCalled();
 
+    // Before any context exists, a muted frame does nothing.
     foley.ingestTick(telemetryFields({ 10: 900, 17: 50 }), 0.05);
     foley.renderFrame(1000);
-    expect(ctx.oscillators.length).toBe(oscBefore);
-    expect(ctx.bufferSources.length).toBe(bufBefore);
-    const mutedTargets = findEvents(sandGain.gain, "setTargetAtTime");
-    expect(mutedTargets).toHaveLength(1);
-    expect(mutedTargets[0].target).toBeGreaterThan(0);
+    expect(factory).not.toHaveBeenCalled();
+    expect(ctx.gains).toHaveLength(0);
+    expect(ctx.oscillators).toHaveLength(0);
+    expect(ctx.bufferSources).toHaveLength(0);
+    expect(ctx.paramEventCount()).toBe(0);
 
+    // Unmuting after a muted frame does not replay the cleared activity.
     foley.setMuted(false);
+    expect(factory).toHaveBeenCalledTimes(1);
+    ctx.clearParamEvents();
+    const oscAfterUnmute = ctx.oscillators.length;
+    const bufAfterUnmute = ctx.bufferSources.length;
+    const gainAfterUnmute = ctx.gains.length;
+    foley.renderFrame(1100);
+    expect(ctx.paramEventCount()).toBe(0);
+    expect(ctx.oscillators.length).toBe(oscAfterUnmute);
+    expect(ctx.bufferSources.length).toBe(bufAfterUnmute);
+    expect(ctx.gains.length).toBe(gainAfterUnmute);
+
+    // Fresh telemetry after unmuting produces normal WebAudio work.
     foley.ingestTick(telemetryFields({ 10: 900, 17: 50 }), 0.05);
-    foley.renderFrame(1500);
-    expect(ctx.oscillators.length).toBe(oscBefore + 1);
-    expect(ctx.bufferSources.length).toBe(bufBefore + 1);
+    foley.renderFrame(1200);
+    expect(ctx.paramEventCount()).toBeGreaterThan(0);
+    expect(ctx.oscillators.length).toBeGreaterThan(oscAfterUnmute);
+    expect(ctx.bufferSources.length).toBeGreaterThan(bufAfterUnmute);
+
+    // Muting with a running-looking context still yields zero WebAudio work.
+    foley.setMuted(true);
+    ctx.state = "running";
+    ctx.clearParamEvents();
+    const oscMuted = ctx.oscillators.length;
+    const bufMuted = ctx.bufferSources.length;
+    const gainMuted = ctx.gains.length;
+    foley.ingestTick(telemetryFields({ 10: 900, 17: 50 }), 0.05);
+    foley.renderFrame(1300);
+    expect(ctx.paramEventCount()).toBe(0);
+    expect(ctx.oscillators.length).toBe(oscMuted);
+    expect(ctx.bufferSources.length).toBe(bufMuted);
+    expect(ctx.gains.length).toBe(gainMuted);
+
+    // The activity ingested while muted was discarded, not replayed on unmute.
+    foley.setMuted(false);
+    ctx.clearParamEvents();
+    foley.renderFrame(1400);
+    expect(ctx.paramEventCount()).toBe(0);
+    expect(ctx.oscillators.length).toBe(oscMuted);
+    expect(ctx.bufferSources.length).toBe(bufMuted);
   });
 
   test("gates one-shots on the activity threshold", async () => {
@@ -1307,32 +1517,56 @@ describe("AlchemyAudioFoley", () => {
 
   test("controller detent clicks are silent until audible and respect pause", async () => {
     const ctx = new FakeAudioContext();
-    const { foley } = makeFoley(ctx);
+    const { foley, factory } = makeFoley(ctx);
+    expect(() => {
+      foley.playDetentClick(1234);
+      foley.detentTick(1);
+    }).not.toThrow();
+    expect(factory).not.toHaveBeenCalled();
+    expect(ctx.oscillators).toHaveLength(0);
+    expect(ctx.gains).toHaveLength(0);
+    expect(ctx.paramEventCount()).toBe(0);
+
+    await foley.unlock();
+    expect(factory).not.toHaveBeenCalled();
     expect(() => {
       foley.playDetentClick(1234);
       foley.detentTick(1);
     }).not.toThrow();
     expect(ctx.oscillators).toHaveLength(0);
 
-    await foley.unlock();
-    const muteOscCount = ctx.oscillators.length;
-    foley.playDetentClick(1234);
-    foley.detentTick(1);
-    expect(ctx.oscillators.length).toBe(muteOscCount);
+    foley.setMuted(false);
+    expect(factory).toHaveBeenCalledTimes(1);
+    const baseOscCount = ctx.oscillators.length;
+    expect(baseOscCount).toBeGreaterThan(0);
+
+    // Muting with a running-looking context keeps detent clicks silent.
+    foley.setMuted(true);
+    ctx.state = "running";
+    ctx.clearParamEvents();
+    const mutedOscCount = ctx.oscillators.length;
+    const mutedGainCount = ctx.gains.length;
+    expect(() => {
+      foley.playDetentClick(1234);
+      foley.detentTick(1);
+    }).not.toThrow();
+    expect(ctx.oscillators.length).toBe(mutedOscCount);
+    expect(ctx.gains.length).toBe(mutedGainCount);
+    expect(ctx.paramEventCount()).toBe(0);
 
     foley.setMuted(false);
+    expect(ctx.state).toBe("running");
+    const clickBase = ctx.oscillators.length;
     foley.playDetentClick(1234);
-    expect(ctx.oscillators.length).toBe(muteOscCount + 1);
+    expect(ctx.oscillators.length).toBe(clickBase + 1);
     expect(
-      findEvents(ctx.oscillators[muteOscCount].frequency, "setValueAtTime")[0]
+      findEvents(ctx.oscillators[clickBase].frequency, "setValueAtTime")[0]
         .value,
     ).toBe(1234);
     foley.playDetentClick();
     expect(
-      findEvents(
-        ctx.oscillators[muteOscCount + 1].frequency,
-        "setValueAtTime",
-      )[0].value,
+      findEvents(ctx.oscillators[clickBase + 1].frequency, "setValueAtTime")[0]
+        .value,
     ).toBe(1980);
 
     nowMs = 1000;
@@ -1547,12 +1781,18 @@ describe("AlchemyAudioFoley", () => {
     expect(ctx.state).toBe("suspended");
   });
 
-  test("hides before unlock and schedules suspend after unlock", async () => {
+  test("hides before unlock and schedules suspend after the graph is built", async () => {
     vi.useFakeTimers();
     const ctx = new FakeAudioContext();
-    const { foley } = makeFoley(ctx);
+    const { foley, factory } = makeFoley(ctx);
     expect(() => foley.setHidden(true)).not.toThrow();
+    expect(factory).not.toHaveBeenCalled();
     await foley.unlock();
+    expect(factory).not.toHaveBeenCalled();
+    expect(ctx.state).toBe("suspended");
+
+    foley.setMuted(false);
+    expect(factory).toHaveBeenCalledTimes(1);
     expect(ctx.state).toBe("running");
     expect(foley.getState().unlocked).toBe(true);
     const { gateGain } = foleyBuses(ctx);
@@ -1623,6 +1863,9 @@ describe("AlchemyAudioFoley", () => {
     const ctx = new FakeAudioContext();
     const { foley, factory } = makeFoley(ctx);
     await foley.unlock();
+    expect(factory).not.toHaveBeenCalled();
+    foley.setMuted(false);
+    expect(factory).toHaveBeenCalledTimes(1);
     const buses = foleyBuses(ctx);
 
     foley.dispose();
@@ -1639,9 +1882,11 @@ describe("AlchemyAudioFoley", () => {
     });
   });
 
-  test("dispose before unlock is safe", () => {
+  test("dispose before unlock is safe", async () => {
     const ctx = new FakeAudioContext();
     const { foley, factory } = makeFoley(ctx);
+    await foley.unlock();
+    expect(factory).not.toHaveBeenCalled();
     expect(() => foley.dispose()).not.toThrow();
     expect(factory).not.toHaveBeenCalled();
     expect(ctx.close).not.toHaveBeenCalled();
@@ -1656,6 +1901,9 @@ describe("AlchemyAudioFoley", () => {
     const ctx = new FakeAudioContext();
     const { foley, factory } = makeFoley(ctx, { storage: new MemoryStorage() });
     await foley.unlock();
+    expect(factory).not.toHaveBeenCalled();
+    foley.setMuted(false);
+    expect(factory).toHaveBeenCalledTimes(1);
     foley.dispose();
     const oscCount = ctx.oscillators.length;
     const bufCount = ctx.bufferSources.length;

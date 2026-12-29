@@ -17,6 +17,7 @@ import {
   test,
   vi,
 } from "vitest";
+import { LensLegendStrip } from "@/app/alchemy/components/lens-legend";
 import { MicroscopeProbe } from "@/app/alchemy/components/microscope-probe";
 import {
   clampDialValue,
@@ -695,12 +696,10 @@ describe("RotaryDial rendering and interaction", () => {
     );
     expect(onDetent).toHaveBeenLastCalledWith(1);
 
-    // The handler snaps the previous non-grid value to the step grid (101)
-    // before the logarithmic step.
+    // Stepping back must undo the multiplicative step cleanly instead of
+    // snapping the previous value onto the additive grid first.
     fireEvent.keyDown(slider, { key: "ArrowDown" });
-    expect(onChange).toHaveBeenLastCalledWith(
-      expect.closeTo(101 * 1000 ** (-1 / 999), 6),
-    );
+    expect(onChange).toHaveBeenLastCalledWith(expect.closeTo(100, 6));
     expect(onDetent).toHaveBeenLastCalledWith(-1);
   });
 
@@ -779,6 +778,49 @@ describe("RotaryDial rendering and interaction", () => {
 
     fireEvent.wheel(slider, { deltaY: -16, shiftKey: true });
     expect(onChange).toHaveBeenLastCalledWith(50.25);
+    expect(onDetent).toHaveBeenLastCalledWith(1);
+  });
+
+  test("wheel normalizes line-mode and page-mode deltas", () => {
+    const { onChange, onDetent } = renderDial({
+      min: 0,
+      max: 100,
+      step: 10,
+      initialValue: 50,
+    });
+    const slider = screen.getByRole("slider", { name: "temperature" });
+
+    // DOM_DELTA_LINE: one notch is sixteen pixels, clearing the threshold.
+    fireEvent.wheel(slider, { deltaY: -1, deltaMode: 1 });
+    expect(onChange).toHaveBeenLastCalledWith(60);
+    expect(onDetent).toHaveBeenLastCalledWith(1);
+
+    // DOM_DELTA_PAGE: one page is 120 pixels, still a single detent.
+    fireEvent.wheel(slider, { deltaY: 1, deltaMode: 2 });
+    expect(onChange).toHaveBeenLastCalledWith(50);
+    expect(onDetent).toHaveBeenLastCalledWith(-1);
+  });
+
+  test("wheel ignores ctrl-key pinch zoom gestures", () => {
+    const { onChange, onDetent } = renderDial({
+      min: 0,
+      max: 100,
+      step: 10,
+      initialValue: 50,
+    });
+    const slider = screen.getByRole("slider", { name: "temperature" });
+
+    fireEvent.wheel(slider, { deltaY: -16, ctrlKey: true });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(onDetent).not.toHaveBeenCalled();
+
+    // The ignored gesture must not accumulate into the next real wheel.
+    fireEvent.wheel(slider, { deltaY: -100, ctrlKey: true });
+    fireEvent.wheel(slider, { deltaY: -8 });
+    expect(onChange).not.toHaveBeenCalled();
+
+    fireEvent.wheel(slider, { deltaY: -8 });
+    expect(onChange).toHaveBeenLastCalledWith(60);
     expect(onDetent).toHaveBeenLastCalledWith(1);
   });
 
@@ -1363,7 +1405,7 @@ describe("MicroscopeProbe", () => {
     const probe = screen.getByRole("group", { name: "microscope probe" });
     expect(probe.getAttribute("data-valid")).toBe("false");
     const text = probe.textContent ?? "";
-    expect(text).toContain("#000 AIR air");
+    expect(text).toContain("#000 air");
     expect(text).toContain("ambient");
     expect(text).toContain("295.0 K / +21.9 C");
     expect(text).toContain("101.3 kPa");
@@ -1389,7 +1431,7 @@ describe("MicroscopeProbe", () => {
     const probe = screen.getByRole("group", { name: "microscope probe" });
     expect(probe.getAttribute("data-valid")).toBe("false");
     const text = probe.textContent ?? "";
-    expect(text).toContain("#000 AIR air");
+    expect(text).toContain("#000 air");
     expect(text).toContain("ambient");
     expect(text).toContain("295.0 K / +21.9 C");
     expect(text).toContain("101.3 kPa");
@@ -1450,6 +1492,76 @@ describe("MicroscopeProbe", () => {
       "ch 002 · 000100 cells · 030 fps · tick 0000042 · chk 01234567",
     );
     expect(probe.querySelector('[title="0123456789abcdef"]')).not.toBeNull();
+  });
+});
+
+describe("LensLegendStrip", () => {
+  test("renders nothing for the natural lens", () => {
+    const { container } = render(createElement(LensLegendStrip, { lens: 0 }));
+    expect(container.firstChild).toBeNull();
+    expect(container.textContent).toBe("");
+  });
+
+  test("renders scientific scale legends for lenses 1 through 5", () => {
+    const legends: ReadonlyArray<{
+      lens: 1 | 2 | 3 | 4 | 5;
+      label: string;
+      ticks: readonly string[];
+      unit: string;
+    }> = [
+      {
+        lens: 1,
+        label: "thermal",
+        ticks: ["70 K", "295 K", "1500 K", "4000 K+"],
+        unit: "blackbody",
+      },
+      {
+        lens: 2,
+        label: "pressure",
+        ticks: ["-kPa", "0 (101.3)", "+kPa"],
+        unit: "ΔP",
+      },
+      {
+        lens: 3,
+        label: "optics",
+        ticks: ["0", "mid", "4095"],
+        unit: "lux",
+      },
+      {
+        lens: 4,
+        label: "electric",
+        ticks: ["-12.8 V", "GND", "+12.7 V"],
+        unit: "potential",
+      },
+      {
+        lens: 5,
+        label: "ecology",
+        ticks: ["inert", "soil", "flora", "O2 rich"],
+        unit: "biome",
+      },
+    ];
+
+    for (const legend of legends) {
+      const { unmount } = render(
+        createElement(LensLegendStrip, { lens: legend.lens }),
+      );
+      const note = screen.getByRole("note", {
+        name: `${legend.label} lens scale legend`,
+      });
+      expect(note.children).toHaveLength(4);
+      expect(note.children[0].textContent).toBe(legend.label);
+
+      const bar = note.children[1];
+      expect(bar.getAttribute("aria-hidden")).toBe("true");
+      expect(bar.getAttribute("style")).toContain("linear-gradient(90deg");
+
+      const ticks = Array.from(note.children[2].children).map(
+        (tick) => tick.textContent,
+      );
+      expect(ticks).toEqual([...legend.ticks]);
+      expect(note.children[3].textContent).toBe(legend.unit);
+      unmount();
+    }
   });
 });
 

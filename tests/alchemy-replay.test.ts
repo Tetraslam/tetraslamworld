@@ -15,6 +15,7 @@ import {
   type ReplayRecording,
   ReplayRunner,
   type ReplayTarget,
+  replayRecordingAtTick,
   validateReplayRecording,
 } from "../src/lib/alchemy/replay";
 
@@ -2061,5 +2062,628 @@ describe("ReplayRunner", () => {
     expect(runner.getTick()).toBe(200000);
     expect(runner.isDone()).toBe(true);
     expect(stepCount).toBe(200000);
+  });
+});
+
+describe("ReplayRunner isolation and replayRecordingAtTick", () => {
+  function cloneRecording(recording: ReplayRecording): ReplayRecording {
+    return JSON.parse(JSON.stringify(recording)) as ReplayRecording;
+  }
+
+  function isolationRecording(): ReplayRecording {
+    return makeRecording({
+      presetId: 4,
+      seed: 777,
+      endTick: 6,
+      ambientDk: 3100,
+      sun: 65,
+      gravityY: -9,
+      events: [
+        {
+          type: "brush",
+          tick: 0,
+          x0: 10,
+          y0: 20,
+          x1: 30,
+          y1: 40,
+          radius: 5,
+          mat: 12,
+          mode: 3,
+        },
+        { type: "param", tick: 2, paramId: 0, value: 120 },
+        { type: "preset", tick: 4, presetId: 2 },
+        { type: "clear", tick: 6 },
+      ],
+    });
+  }
+
+  function truncationRecording(): ReplayRecording {
+    return makeRecording({
+      presetId: 6,
+      seed: 777,
+      endTick: 100,
+      ambientDk: 3100,
+      sun: 65,
+      gravityY: -9,
+      events: [
+        { type: "clear", tick: 0 },
+        { type: "param", tick: 5, paramId: 0, value: 2000 },
+        {
+          type: "brush",
+          tick: 10,
+          x0: 10,
+          y0: 20,
+          x1: 30,
+          y1: 40,
+          radius: 5,
+          mat: 12,
+          mode: 3,
+        },
+        { type: "preset", tick: 100, presetId: 8 },
+      ],
+    });
+  }
+
+  test("constructor deep-clones the recording against caller mutations", async () => {
+    const recording = isolationRecording();
+    const original = cloneRecording(recording);
+    const { target, calls } = makeTarget();
+    const runner = new ReplayRunner(recording, target);
+
+    // Mutate caller-owned header fields, events, and event list after construction.
+    recording.presetId = 11;
+    recording.seed = 1;
+    recording.endTick = 99;
+    recording.ambientDk = 0;
+    recording.sun = 0;
+    recording.gravityY = 5;
+    const brush = recording.events[0];
+    if (brush?.type === "brush") {
+      brush.x0 = 999;
+      brush.radius = 24;
+      brush.mat = 0;
+    }
+    const param = recording.events[1];
+    if (param?.type === "param") {
+      param.value = -5;
+    }
+    const preset = recording.events[2];
+    if (preset?.type === "preset") {
+      preset.presetId = 11;
+    }
+    recording.events.push({ type: "clear", tick: 8 });
+    const mutatedByCaller = cloneRecording(recording);
+
+    expect(runner.getRecording()).toEqual(original);
+
+    const headerCalls: unknown[][] = [
+      ["init", 777, 4],
+      ["setAmbientTemp", 3100],
+      ["setSunIntensity", 65],
+      ["setGravity", -9],
+    ];
+    runner.reset();
+    expect(calls).toEqual(headerCalls);
+
+    for (let i = 0; i < 6; i += 1) {
+      expect(runner.stepOne()).toBe(true);
+    }
+    expect(runner.getTick()).toBe(6);
+    expect(runner.isDone()).toBe(false);
+    expect(runner.stepOne()).toBe(false);
+    expect(runner.isDone()).toBe(true);
+    expect(calls).toEqual([
+      ...headerCalls,
+      ["brush", 10, 20, 30, 40, 5, 12, 3],
+      ["step"],
+      ["step"],
+      ["setAmbientTemp", 120],
+      ["step"],
+      ["step"],
+      ["loadPreset", 2, 777],
+      ["step"],
+      ["step"],
+      ["clearVessel"],
+    ]);
+
+    const beforeSeek = calls.length;
+    await runner.seekTo(2);
+    expect(runner.getTick()).toBe(2);
+    expect(runner.isDone()).toBe(false);
+    expect(calls.slice(beforeSeek)).toEqual([
+      ...headerCalls,
+      ["brush", 10, 20, 30, 40, 5, 12, 3],
+      ["step"],
+      ["step"],
+      ["setAmbientTemp", 120],
+    ]);
+
+    expect(runner.getRecording()).toEqual(original);
+    expect(recording).toEqual(mutatedByCaller);
+  });
+
+  test("getRecording returns a fresh deep copy every call", () => {
+    const recording = isolationRecording();
+    const { target } = makeTarget();
+    const runner = new ReplayRunner(recording, target);
+    const original = cloneRecording(recording);
+
+    const first = runner.getRecording();
+    const expected = cloneRecording(first);
+    expect(first).toEqual(original);
+    expect(first).not.toBe(original);
+    expect(first).not.toBe(recording);
+    expect(first.events).not.toBe(recording.events);
+    expect(first.events[0]).not.toBe(recording.events[0]);
+
+    first.presetId = 0;
+    first.seed = 0;
+    first.endTick = 0;
+    first.ambientDk = 1;
+    first.sun = 2;
+    first.gravityY = 3;
+    const firstBrush = first.events[0];
+    if (firstBrush?.type === "brush") {
+      firstBrush.x0 = -123;
+      firstBrush.mat = 0;
+    }
+    first.events.push({ type: "clear", tick: 0 });
+
+    const second = runner.getRecording();
+    expect(second).toEqual(expected);
+    expect(second).not.toBe(first);
+    expect(second.events).not.toBe(first.events);
+    expect(second.events[0]).not.toBe(first.events[0]);
+    expect(second.events[0]).not.toBe(expected.events[0]);
+
+    // Mutating the returned copy does not affect runner playback either.
+    const { target: freshTarget, calls } = makeTarget();
+    const freshRunner = new ReplayRunner(second, freshTarget);
+    const returned = freshRunner.getRecording();
+    returned.presetId = 1;
+    returned.events.pop();
+    expect(freshRunner.getRecording()).toEqual(expected);
+    freshRunner.reset();
+    expect(calls).toEqual([
+      ["init", 777, 4],
+      ["setAmbientTemp", 3100],
+      ["setSunIntensity", 65],
+      ["setGravity", -9],
+    ]);
+  });
+
+  test("replayRecordingAtTick truncates, clamps, and preserves the header", () => {
+    const recording = truncationRecording();
+    const original = cloneRecording(recording);
+    const header = {
+      version: 1,
+      presetId: 6,
+      seed: 777,
+      ambientDk: 3100,
+      sun: 65,
+      gravityY: -9,
+    };
+    const clearEvent = { type: "clear" as const, tick: 0 };
+    const paramEvent = {
+      type: "param" as const,
+      tick: 5,
+      paramId: 0 as const,
+      value: 2000,
+    };
+    const brushEvent = {
+      type: "brush" as const,
+      tick: 10,
+      x0: 10,
+      y0: 20,
+      x1: 30,
+      y1: 40,
+      radius: 5,
+      mat: 12,
+      mode: 3,
+    };
+    const presetEvent = {
+      type: "preset" as const,
+      tick: 100,
+      presetId: 8,
+    };
+
+    const atZero = replayRecordingAtTick(recording, 0);
+    expect(atZero).toEqual({
+      ...header,
+      endTick: 0,
+      events: [clearEvent],
+    });
+    expect(atZero.presetId).toBe(6);
+    expect(atZero.seed).toBe(777);
+    expect(atZero.ambientDk).toBe(3100);
+    expect(atZero.sun).toBe(65);
+    expect(atZero.gravityY).toBe(-9);
+
+    const atTen = replayRecordingAtTick(recording, 10);
+    expect(atTen).toEqual({
+      ...header,
+      endTick: 10,
+      events: [clearEvent, paramEvent, brushEvent],
+    });
+    expect(atTen.events.map((event) => event.tick)).toEqual([0, 5, 10]);
+
+    const atFractional = replayRecordingAtTick(recording, 10.9);
+    expect(atFractional).toEqual(atTen);
+
+    const atPastEnd = replayRecordingAtTick(recording, 150);
+    expect(atPastEnd).toEqual({
+      ...header,
+      endTick: 100,
+      events: [clearEvent, paramEvent, brushEvent, presetEvent],
+    });
+    expect(atPastEnd.events.map((event) => event.tick)).toEqual([
+      0, 5, 10, 100,
+    ]);
+
+    const atNegative = replayRecordingAtTick(recording, -5);
+    expect(atNegative).toEqual({
+      ...header,
+      endTick: 0,
+      events: [clearEvent],
+    });
+
+    const longRecording = makeRecording({
+      endTick: REPLAY_LIMITS.MAX_TICKS,
+      events: [{ type: "clear", tick: 5 }],
+    });
+    const atOverflow = replayRecordingAtTick(
+      longRecording,
+      REPLAY_LIMITS.MAX_TICKS + 123,
+    );
+    expect(atOverflow.endTick).toBe(REPLAY_LIMITS.MAX_TICKS);
+    expect(atOverflow.events).toEqual([{ type: "clear", tick: 5 }]);
+
+    for (const badTick of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      const error = expectSyncReject(
+        () => replayRecordingAtTick(recording, badTick),
+        /^alch: tick must be finite$/,
+      );
+      expect(error).toBeInstanceOf(TypeError);
+    }
+
+    expect(recording).toEqual(original);
+    expect(validateReplayRecording(atTen)).toEqual(atTen);
+  });
+
+  test("replayRecordingAtTick returns fresh objects and rejects invalid input", () => {
+    const recording = truncationRecording();
+    const original = cloneRecording(recording);
+    const truncated = replayRecordingAtTick(recording, 10);
+    const expected = cloneRecording(truncated);
+
+    expect(truncated).not.toBe(recording);
+    expect(truncated.events).not.toBe(recording.events);
+    expect(truncated.events[0]).not.toBe(recording.events[0]);
+    expect(
+      recording.events.some((event) => truncated.events.includes(event)),
+    ).toBe(false);
+
+    truncated.presetId = 11;
+    truncated.events[1].tick = 55;
+    truncated.events.push({ type: "clear", tick: 10 });
+    expect(recording).toEqual(original);
+    expect(replayRecordingAtTick(recording, 10)).toEqual(expected);
+
+    expectSyncReject(() => replayRecordingAtTick(truncated, 10), /^alch: /);
+
+    const decreasing = makeRecording({
+      endTick: 10,
+      events: [
+        { type: "clear", tick: 5 },
+        { type: "clear", tick: 3 },
+      ],
+    });
+    expect(() => validateReplayRecording(decreasing)).toThrow(/^alch: /);
+    expectSyncReject(
+      () => replayRecordingAtTick(decreasing, 5),
+      /replay event ticks must be non-decreasing/,
+    );
+
+    const tooLate = makeRecording({
+      endTick: 10,
+      events: [{ type: "clear", tick: 11 }],
+    });
+    expect(() => validateReplayRecording(tooLate)).toThrow(/^alch: /);
+    expectSyncReject(() => replayRecordingAtTick(tooLate, 5), /^alch: /);
+  });
+
+  test("getRecordingAt delegates to replayRecordingAtTick without aliasing", () => {
+    const recording = truncationRecording();
+    const original = cloneRecording(recording);
+    const { target } = makeTarget();
+    const runner = new ReplayRunner(recording, target);
+
+    const atTen = runner.getRecordingAt(10);
+    expect(atTen).toEqual(replayRecordingAtTick(recording, 10));
+    const expectedAtTen = cloneRecording(atTen);
+    expect(atTen.events[0]).not.toBe(recording.events[0]);
+
+    atTen.endTick = 0;
+    atTen.presetId = 11;
+    atTen.events.pop();
+    atTen.events[0].tick = 77;
+    expect(runner.getRecordingAt(10)).toEqual(expectedAtTen);
+    expect(runner.getRecording()).toEqual(original);
+    expect(runner.getRecordingAt(150)).toEqual(
+      replayRecordingAtTick(recording, 150),
+    );
+    expect(runner.getRecordingAt(-5)).toEqual(
+      replayRecordingAtTick(recording, -5),
+    );
+
+    expectSyncReject(
+      () => runner.getRecordingAt(Number.NaN),
+      /^alch: tick must be finite$/,
+    );
+    expect(recording).toEqual(original);
+  });
+
+  test("independent runners and repeated resets are deterministic", async () => {
+    const recording = makeRecording({
+      presetId: 5,
+      seed: 42,
+      endTick: 12,
+      ambientDk: 3000,
+      sun: 40,
+      gravityY: 6,
+      events: [
+        { type: "clear", tick: 0 },
+        {
+          type: "brush",
+          tick: 3,
+          x0: 1,
+          y0: 2,
+          x1: 3,
+          y1: 4,
+          radius: 2,
+          mat: 5,
+          mode: 1,
+        },
+        { type: "param", tick: 3, paramId: 1, value: 300 },
+        { type: "preset", tick: 7, presetId: 9 },
+        { type: "param", tick: 10, paramId: 2, value: -25 },
+        { type: "clear", tick: 12 },
+      ],
+    });
+    const original = cloneRecording(recording);
+    const first = makeTarget();
+    const second = makeTarget();
+    const firstRunner = new ReplayRunner(recording, first.target);
+    const secondRunner = new ReplayRunner(
+      firstRunner.getRecording(),
+      second.target,
+    );
+
+    for (let i = 0; i < 5; i += 1) {
+      expect(firstRunner.stepOne()).toBe(true);
+      expect(secondRunner.stepOne()).toBe(true);
+      expect(firstRunner.getProgress()).toEqual(secondRunner.getProgress());
+    }
+    expect(first.calls).toEqual(second.calls);
+    expect(firstRunner.getTick()).toBe(5);
+
+    await firstRunner.seekTo(9);
+    await secondRunner.seekTo(9);
+    expect(first.calls).toEqual(second.calls);
+    expect(firstRunner.getProgress()).toEqual(secondRunner.getProgress());
+    expect(firstRunner.getProgress()).toMatchObject({
+      tick: 9,
+      endTick: 12,
+      eventIndex: 4,
+      eventCount: 6,
+      done: false,
+      started: true,
+    });
+    const fullRunCalls = first.calls.slice();
+
+    firstRunner.reset();
+    secondRunner.reset();
+    expect(firstRunner.getProgress()).toEqual(secondRunner.getProgress());
+    for (let i = 0; i < 5; i += 1) {
+      expect(firstRunner.stepOne()).toBe(true);
+      expect(secondRunner.stepOne()).toBe(true);
+      expect(firstRunner.getProgress()).toEqual(secondRunner.getProgress());
+    }
+    await firstRunner.seekTo(9);
+    await secondRunner.seekTo(9);
+    expect(first.calls).toEqual([...fullRunCalls, ...fullRunCalls]);
+    expect(second.calls).toEqual(first.calls);
+    expect(firstRunner.getProgress()).toEqual(secondRunner.getProgress());
+
+    expect(recording).toEqual(original);
+    expect(firstRunner.getRecording()).toEqual(original);
+    expect(secondRunner.getRecording()).toEqual(original);
+  });
+
+  test("truncated recordings round-trip through JSON, binary, and hash codecs", async () => {
+    const recording = makeRecording({
+      presetId: 6,
+      seed: 777,
+      endTick: 20,
+      ambientDk: 3100,
+      sun: 65,
+      gravityY: -9,
+      events: [
+        { type: "clear", tick: 0 },
+        {
+          type: "brush",
+          tick: 4,
+          x0: 1,
+          y0: 2,
+          x1: 3,
+          y1: 4,
+          radius: 6,
+          mat: 7,
+          mode: 2,
+        },
+        { type: "param", tick: 8, paramId: 1, value: 250 },
+        { type: "preset", tick: 12, presetId: 9 },
+        { type: "clear", tick: 16 },
+        { type: "param", tick: 20, paramId: 2, value: -25 },
+      ],
+    });
+    const original = cloneRecording(recording);
+    const truncated = replayRecordingAtTick(recording, 10);
+
+    expect(truncated).toMatchObject({
+      version: 1,
+      presetId: 6,
+      seed: 777,
+      endTick: 10,
+      ambientDk: 3100,
+      sun: 65,
+      gravityY: -9,
+    });
+    expect(truncated.events.map((event) => event.tick)).toEqual([0, 4, 8]);
+    expect(truncated.events.map((event) => event.type)).toEqual([
+      "clear",
+      "brush",
+      "param",
+    ]);
+    expect(validateReplayRecording(truncated)).toEqual(truncated);
+
+    const jsonRoundTrip = importReplayJson(exportReplayJson(truncated));
+    expect(jsonRoundTrip).toEqual(truncated);
+    expect(jsonRoundTrip).toMatchObject({
+      presetId: 6,
+      seed: 777,
+      ambientDk: 3100,
+      sun: 65,
+      gravityY: -9,
+    });
+
+    const binaryRoundTrip = decodeReplayBinary(encodeReplayBinary(truncated));
+    expect(binaryRoundTrip).toEqual(truncated);
+    expect(binaryRoundTrip.events.map((event) => event.tick)).toEqual([
+      0, 4, 8,
+    ]);
+
+    const hashRoundTrip = await decodeReplayHash(
+      await encodeReplayHash(truncated),
+    );
+    expect(hashRoundTrip).toEqual(truncated);
+    expect(hashRoundTrip).toMatchObject({
+      presetId: 6,
+      seed: 777,
+      ambientDk: 3100,
+      sun: 65,
+      gravityY: -9,
+    });
+
+    expect(recording).toEqual(original);
+    expect(truncated.events.map((event) => event.tick)).toEqual([0, 4, 8]);
+  });
+
+  test("ReplayRecorder snapshots restore deterministically through truncation", async () => {
+    const recorder = new ReplayRecorder();
+    recorder.start(4, 777, 3100, 65, -9);
+    recorder.recordBrush(2, 10, 20, 30, 40, 5, 12, 3);
+    recorder.recordParam(5, 0, 120);
+
+    const snapshot = recorder.snapshot(5);
+    const expectedSnapshot = {
+      version: 1 as const,
+      presetId: 4,
+      seed: 777,
+      endTick: 5,
+      ambientDk: 3100,
+      sun: 65,
+      gravityY: -9,
+      events: [
+        {
+          type: "brush" as const,
+          tick: 2,
+          x0: 10,
+          y0: 20,
+          x1: 30,
+          y1: 40,
+          radius: 5,
+          mat: 12,
+          mode: 3,
+        },
+        {
+          type: "param" as const,
+          tick: 5,
+          paramId: 0 as const,
+          value: 120,
+        },
+      ],
+    };
+    expect(snapshot).toEqual(expectedSnapshot);
+    expect(validateReplayRecording(snapshot)).toEqual(expectedSnapshot);
+
+    const truncatedSnapshot = replayRecordingAtTick(snapshot, 5);
+    expect(truncatedSnapshot).toEqual(snapshot);
+    expect(truncatedSnapshot).not.toBe(snapshot);
+    expect(truncatedSnapshot.events).not.toBe(snapshot.events);
+    expect(truncatedSnapshot.events[0]).not.toBe(snapshot.events[0]);
+
+    // Mutating a snapshot copy does not leak back into the recorder.
+    snapshot.seed = 1;
+    snapshot.events[0].type = "clear";
+    snapshot.events.push({ type: "clear", tick: 9 });
+    const nextSnapshot = recorder.snapshot(5);
+    expect(nextSnapshot).toEqual(expectedSnapshot);
+    expect(nextSnapshot.events[0]).not.toBe(snapshot.events[0]);
+
+    const replayFrom = async (recording: ReplayRecording) => {
+      const { target, calls } = makeTarget();
+      const runner = new ReplayRunner(recording, target);
+      await runner.seekTo(5);
+      return {
+        calls,
+        progress: runner.getProgress(),
+        recording: runner.getRecording(),
+      };
+    };
+    const firstRun = await replayFrom(nextSnapshot);
+    const secondRun = await replayFrom(truncatedSnapshot);
+    expect(firstRun).toEqual(secondRun);
+    expect(firstRun.recording).toEqual(expectedSnapshot);
+    expect(firstRun.progress).toMatchObject({
+      tick: 5,
+      endTick: 5,
+      eventIndex: 2,
+      eventCount: 2,
+      fraction: 1,
+      done: true,
+      started: true,
+    });
+    expect(firstRun.calls).toEqual([
+      ["init", 777, 4],
+      ["setAmbientTemp", 3100],
+      ["setSunIntensity", 65],
+      ["setGravity", -9],
+      ["step"],
+      ["step"],
+      ["brush", 10, 20, 30, 40, 5, 12, 3],
+      ["step"],
+      ["step"],
+      ["step"],
+      ["setAmbientTemp", 120],
+    ]);
+
+    // Recorder snapshot endTick follows lastTick; the helper still truncates.
+    const laterRecorder = new ReplayRecorder();
+    laterRecorder.start(4, 777, 3100, 65, -9);
+    laterRecorder.recordClear(9);
+    const laterSnapshot = laterRecorder.snapshot(5);
+    expect(laterSnapshot.endTick).toBe(9);
+    expect(laterSnapshot.events).toEqual([{ type: "clear", tick: 9 }]);
+    const laterTruncated = replayRecordingAtTick(laterSnapshot, 5);
+    expect(laterTruncated).toEqual({
+      ...expectedSnapshot,
+      endTick: 5,
+      events: [],
+    });
   });
 });

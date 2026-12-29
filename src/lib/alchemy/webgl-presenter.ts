@@ -4,18 +4,22 @@
 // selective-bloom emission mask (0 = never blooms), not opacity. WebGL2 uploads
 // that buffer zero-copy into an immutable texStorage2D texture and draws one
 // fullscreen triangle through the GLSL ES 3.00 shader pair from
-// spec/lenses/palettes (always emitting alpha 1.0). When WebGL2 is unavailable
-// or shader setup fails, a Canvas2D fallback draws the same frame with every
-// alpha byte forced to 255 and a crisp 2D cursor ring.
+// spec/lenses/palettes (always emitting alpha 1.0). Smooth selective bloom runs
+// through a half-res separable Gaussian FBO pipeline strictly gated by the
+// emission mask, with a single-pass smooth Gaussian fallback when FBOs or the
+// bloom programs are unavailable. When WebGL2 is unavailable or shader setup
+// fails, a Canvas2D fallback draws the same frame with every alpha byte forced
+// to 255 and a crisp 2D cursor ring.
 //
 // SSR safe: no window/document access at module scope.
 
 export const SIM_W = 512;
 export const SIM_H = 320;
 export const FRAME_BYTES = SIM_W * SIM_H * 4;
+export const BLOOM_W = SIM_W / 2;
+export const BLOOM_H = SIM_H / 2;
 
 const MAX_DPR = 2;
-const SPILL_ATTENUATION = 0.35;
 const BLOOM_STRENGTH_MIN = 0;
 const BLOOM_STRENGTH_MAX = 2;
 const BLOOM_STRENGTH_DEFAULT = 0.55;
@@ -44,12 +48,19 @@ void main() {
 }
 `;
 
+// Composite pass: crisp texelFetch base pixel + smooth selective bloom. When
+// u_bloomMode > 0.5 the bloom comes from the half-res blurred FBO texture; when
+// it is 0 the same shader evaluates a single-pass 5x5 Gaussian fallback so a
+// constrained GPU still gets a smooth halo (never a discrete ghost ring).
+// Emissive gating smoothstep(EMISSIVE_LOW, EMISSIVE_HIGH, tex.a) makes every
+// alpha-0 mineral solid contribute exactly zero bloom.
 export const FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
 
 uniform sampler2D u_tex;          // 512x320 RGBA8; tex.a = emission mask (0=never blooms)
+uniform sampler2D u_bloomTex;     // 256x160 blurred emission (u_bloomMode = 1)
 uniform vec2  u_simSize;          // (512.0, 320.0)
 uniform vec2  u_resolution;       // drawing buffer px
 uniform vec2  u_cursor;           // sim pixel coords, top-left origin
@@ -59,17 +70,23 @@ uniform vec3  u_ringColor;        // theme accent (e.g. #d5a186)
 uniform vec3  u_keyColor;         // #0e1315
 uniform float u_bloomRadius;      // sim px (1.0)
 uniform float u_bloomStrength;    // 0.55 normal, 0.0 when prefers-reduced-motion or disabled
-uniform float u_spillAtten;       // 0.35
+uniform float u_bloomMode;        // 1 = FBO bloom texture, 0 = inline smooth Gaussian
 
 out vec4 fragColor;
 
-const float W_CENTER = 0.25;
-const float W_AXIAL  = 0.125;
-const float W_DIAG   = 0.0625;
+const float BLOOM_KNEE = 0.55;
+const float EMISSIVE_LOW = 0.08;
+const float EMISSIVE_HIGH = 0.9;
+// 2D Gaussian tap weight falloff for the 5x5 inline fallback (sigma ~1.25 taps).
+const float FALLBACK_FALLOFF = 0.32;
 
 vec4 fetchSim(ivec2 p) {
   ivec2 sz = ivec2(u_simSize);
   return texelFetch(u_tex, clamp(p, ivec2(0), sz - ivec2(1)), 0);
+}
+
+vec3 softKnee(vec3 bloom) {
+  return bloom / (1.0 + BLOOM_KNEE * max(bloom, vec3(0.0)));
 }
 
 void main() {
@@ -80,16 +97,26 @@ void main() {
   vec3 rgb = base.rgb;
 
   if (u_bloomStrength > 0.001) {
-    int R = max(int(floor(u_bloomRadius + 0.5)), 1);
-    vec3 bloom = W_CENTER * (base.rgb * base.a);
-    vec4 tL = fetchSim(sp + ivec2(-R, 0)), tR = fetchSim(sp + ivec2(R, 0));
-    vec4 tU = fetchSim(sp + ivec2(0, -R)), tD = fetchSim(sp + ivec2(0, R));
-    bloom += W_AXIAL * (tL.rgb*tL.a + tR.rgb*tR.a + tU.rgb*tU.a + tD.rgb*tD.a);
-    vec4 tLU = fetchSim(sp + ivec2(-R,-R)), tRU = fetchSim(sp + ivec2(R,-R));
-    vec4 tLD = fetchSim(sp + ivec2(-R, R)), tRD = fetchSim(sp + ivec2(R, R));
-    bloom += W_DIAG * (tLU.rgb*tLU.a + tRU.rgb*tRU.a + tLD.rgb*tLD.a + tRD.rgb*tRD.a);
-    float targetAtten = mix(u_spillAtten, 1.0, base.a);
-    rgb += bloom * u_bloomStrength * targetAtten;
+    vec3 bloom;
+    if (u_bloomMode > 0.5) {
+      bloom = texture(u_bloomTex, simPos / u_simSize).rgb;
+    } else {
+      int stepPx = max(int(floor(u_bloomRadius + 0.5)), 1);
+      vec3 acc = vec3(0.0);
+      float wsum = 0.0;
+      for (int j = -2; j <= 2; j++) {
+        for (int i = -2; i <= 2; i++) {
+          vec4 t = fetchSim(sp + ivec2(i * stepPx, j * stepPx));
+          float gate = smoothstep(EMISSIVE_LOW, EMISSIVE_HIGH, t.a);
+          float w = exp(-float(i * i + j * j) * FALLBACK_FALLOFF);
+          acc += t.rgb * gate * w;
+          wsum += w;
+        }
+      }
+      bloom = acc / max(wsum, 0.0001);
+    }
+    bloom = softKnee(bloom) * u_bloomStrength;
+    rgb += bloom;
   }
 
   float vis = step(0.5, u_cursorVisible);
@@ -101,6 +128,67 @@ void main() {
   rgb = mix(rgb, u_ringColor, ring * vis);
 
   fragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+}
+`;
+
+// Bloom pass 1: 2x2 box downsample of the full-res sim frame, weighted by the
+// smooth emission gate. Writes into the 256x160 half-res target.
+export const BLOOM_EXTRACT_SHADER = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+
+uniform sampler2D u_tex;
+uniform vec2 u_simSize;
+
+out vec4 fragColor;
+
+const float EMISSIVE_LOW = 0.08;
+const float EMISSIVE_HIGH = 0.9;
+
+void main() {
+  ivec2 full = ivec2(floor(gl_FragCoord.xy)) * 2;
+  ivec2 maxp = ivec2(u_simSize) - ivec2(1);
+  vec3 acc = vec3(0.0);
+  for (int dy = 0; dy < 2; dy++) {
+    for (int dx = 0; dx < 2; dx++) {
+      vec4 t = texelFetch(u_tex, clamp(full + ivec2(dx, dy), ivec2(0), maxp), 0);
+      float gate = smoothstep(EMISSIVE_LOW, EMISSIVE_HIGH, t.a);
+      acc += t.rgb * gate;
+    }
+  }
+  fragColor = vec4(acc * 0.25, 1.0);
+}
+`;
+
+// Bloom passes 2/3: separable 9-tap Gaussian blur at half-res texel spacing.
+// Weights sum to 1.0, so the blur preserves energy.
+export const BLOOM_BLUR_SHADER = `#version 300 es
+precision highp float;
+precision highp sampler2D;
+
+uniform sampler2D u_tex;
+uniform vec2 u_texelSize;
+uniform vec2 u_dir;
+uniform float u_spread;
+
+out vec4 fragColor;
+
+const float W0 = 0.227027;
+const float W1 = 0.1945946;
+const float W2 = 0.1216216;
+const float W3 = 0.054054;
+const float W4 = 0.016216;
+
+void main() {
+  vec2 uv = gl_FragCoord.xy * u_texelSize;
+  vec2 off = u_dir * u_texelSize * u_spread;
+  vec4 acc = texture(u_tex, uv) * W0;
+  acc += (texture(u_tex, uv + off) + texture(u_tex, uv - off)) * W1;
+  acc += (texture(u_tex, uv + off * 2.0) + texture(u_tex, uv - off * 2.0)) * W2;
+  acc += (texture(u_tex, uv + off * 3.0) + texture(u_tex, uv - off * 3.0)) * W3;
+  acc += (texture(u_tex, uv + off * 4.0) + texture(u_tex, uv - off * 4.0)) * W4;
+  fragColor = vec4(acc.rgb, 1.0);
 }
 `;
 
@@ -354,7 +442,9 @@ export class AlchemyPresenter {
   private readonly backendKind: BackendKind;
   private options: ResolvedPresenterOptions;
   private cursor: PresenterCursor = { ...HIDDEN_CURSOR };
-  private lastFrame: Uint8Array | null = null;
+  // Tracks whether a valid-length frame has been presented. Frames are never
+  // retained here: the WebGL2 path uploads zero-copy and captures on demand.
+  private frameUploaded = false;
   private disposed = false;
 
   constructor(canvas: HTMLCanvasElement, options: PresenterOptions = {}) {
@@ -396,7 +486,7 @@ export class AlchemyPresenter {
   }
 
   hasFrame(): boolean {
-    return this.lastFrame !== null;
+    return this.frameUploaded;
   }
 
   getCursor(): PresenterCursor {
@@ -436,7 +526,7 @@ export class AlchemyPresenter {
     }
     this.options = resolveOptions(this.options, options);
     this.backend.setStyle(toStyleState(this.options));
-    if (this.lastFrame !== null && !this.backend.contextLost) {
+    if (this.frameUploaded && !this.backend.contextLost) {
       this.backend.presentCursor(this.cursor);
     }
   }
@@ -460,10 +550,7 @@ export class AlchemyPresenter {
     if (cursor !== undefined) {
       this.cursor = normalizeCursor(cursor);
     }
-    if (this.lastFrame === null) {
-      this.lastFrame = new Uint8Array(FRAME_BYTES);
-    }
-    this.lastFrame.set(rgbaBytes);
+    this.frameUploaded = true;
     if (this.backend.contextLost) {
       return;
     }
@@ -479,7 +566,7 @@ export class AlchemyPresenter {
       return;
     }
     this.cursor = normalizeCursor(cursor);
-    if (this.lastFrame === null || this.backend.contextLost) {
+    if (!this.frameUploaded || this.backend.contextLost) {
       return;
     }
     this.backend.presentCursor(this.cursor);
@@ -501,15 +588,15 @@ export class AlchemyPresenter {
   }
 
   /**
-   * 512x320 PNG snapshot.
-   *
-   * Without rgbaBytes: captures the displayed frame (bloom + palette, never the
-   * cursor ring) by synchronously copying the WebGL drawing buffer right after
-   * a fresh draw in the same task, so preserveDrawingBuffer: false never yields
-   * blank pixels. Falls back to the opaque raw sim frame if the context is lost.
+   * 512x320 PNG snapshot, encoded on demand (no per-frame frame retention).
    *
    * With rgbaBytes: composites those bytes directly (alpha forced to 255, no
    * bloom, no ring) and works even before any present().
+   *
+   * Without rgbaBytes: captures the displayed frame (bloom + palette, never the
+   * cursor ring) by synchronously redrawing and copying the WebGL drawing
+   * buffer in the same task, so preserveDrawingBuffer: false never yields blank
+   * pixels. The Canvas2D backend snapshots its retained offscreen buffer.
    */
   capturePngBlob(rgbaBytes?: Uint8Array): Promise<Blob> {
     if (this.disposed) {
@@ -522,7 +609,7 @@ export class AlchemyPresenter {
       if (!rgbaBytes || rgbaBytes.byteLength !== FRAME_BYTES) {
         return Promise.reject(new Error(FRAME_BYTES_ERROR));
       }
-    } else if (this.lastFrame === null) {
+    } else if (!this.frameUploaded) {
       return Promise.reject(new Error("no frame to capture"));
     }
     const targetCanvas = document.createElement("canvas");
@@ -538,10 +625,6 @@ export class AlchemyPresenter {
       composeRawFrame(target, rgbaBytes);
       return encodePng(targetCanvas);
     }
-    const frame = this.lastFrame;
-    if (frame === null) {
-      return Promise.reject(new Error("no frame to capture"));
-    }
     let captured = false;
     if (!this.backend.contextLost) {
       try {
@@ -551,15 +634,15 @@ export class AlchemyPresenter {
       }
     }
     if (!captured) {
-      composeRawFrame(target, frame);
+      return Promise.reject(new Error("frame unavailable"));
     }
     return encodePng(targetCanvas);
   }
 
   /**
    * Idempotent teardown, safe for React Strict Mode double cleanup. Removes
-   * context listeners, releases GL resources, drops the retained frame and
-   * clears callbacks. Later calls are ignored (capturePngBlob rejects).
+   * context listeners, releases GL resources, drops frame state and clears
+   * callbacks. Later calls are ignored (capturePngBlob rejects).
    */
   dispose(): void {
     if (this.disposed) {
@@ -571,7 +654,7 @@ export class AlchemyPresenter {
     } catch {
       // dispose must never throw (Strict Mode cleanup)
     }
-    this.lastFrame = null;
+    this.frameUploaded = false;
     this.cursor = { ...HIDDEN_CURSOR };
     this.options.onContextLost = undefined;
     this.options.onContextRestored = undefined;
@@ -731,6 +814,7 @@ class NullBackend implements PresenterBackend {
 
 interface UniformLocations {
   tex: WebGLUniformLocation | null;
+  bloomTex: WebGLUniformLocation | null;
   simSize: WebGLUniformLocation | null;
   resolution: WebGLUniformLocation | null;
   cursor: WebGLUniformLocation | null;
@@ -740,8 +824,30 @@ interface UniformLocations {
   keyColor: WebGLUniformLocation | null;
   bloomRadius: WebGLUniformLocation | null;
   bloomStrength: WebGLUniformLocation | null;
-  spillAtten: WebGLUniformLocation | null;
+  bloomMode: WebGLUniformLocation | null;
 }
+
+interface BloomExtractUniforms {
+  tex: WebGLUniformLocation | null;
+  simSize: WebGLUniformLocation | null;
+}
+
+interface BloomBlurUniforms {
+  tex: WebGLUniformLocation | null;
+  texelSize: WebGLUniformLocation | null;
+  dir: WebGLUniformLocation | null;
+  spread: WebGLUniformLocation | null;
+}
+
+interface BloomTarget {
+  texture: WebGLTexture;
+  framebuffer: WebGLFramebuffer;
+}
+
+const RGBA8 = 0x8058;
+const RGBA16F = 0x881a;
+const BLOOM_SPREAD_BASE = 0.75;
+const BLOOM_SPREAD_PER_RADIUS = 0.25;
 
 function compileShader(
   gl: WebGL2RenderingContext,
@@ -797,6 +903,18 @@ class WebGL2Backend implements PresenterBackend {
   private uniforms: UniformLocations | null = null;
   private texture: WebGLTexture | null = null;
   private vao: WebGLVertexArrayObject | null = null;
+
+  // Half-res separable bloom resources. Absent on constrained GPUs; the main
+  // shader then evaluates its inline smooth Gaussian fallback.
+  private bloomExtractShader: WebGLShader | null = null;
+  private bloomBlurShader: WebGLShader | null = null;
+  private bloomExtractProgram: WebGLProgram | null = null;
+  private bloomBlurProgram: WebGLProgram | null = null;
+  private bloomExtractUniforms: BloomExtractUniforms | null = null;
+  private bloomBlurUniforms: BloomBlurUniforms | null = null;
+  private bloomTargetA: BloomTarget | null = null;
+  private bloomTargetB: BloomTarget | null = null;
+  private bloomPipelineReady = false;
 
   private disposed = false;
   private lost = false;
@@ -922,10 +1040,15 @@ class WebGL2Backend implements PresenterBackend {
     }
     const visible = this.cursorVisible;
     this.cursorVisible = false;
-    this.draw();
-    target.drawImage(this.canvas, 0, 0, SIM_W, SIM_H);
-    this.cursorVisible = visible;
-    this.draw();
+    try {
+      this.draw();
+      target.drawImage(this.canvas, 0, 0, SIM_W, SIM_H);
+    } finally {
+      this.cursorVisible = visible;
+      if (this.isUsable()) {
+        this.draw();
+      }
+    }
     return true;
   }
 
@@ -985,6 +1108,7 @@ class WebGL2Backend implements PresenterBackend {
     this.program = program;
     this.uniforms = {
       tex: gl.getUniformLocation(program, "u_tex"),
+      bloomTex: gl.getUniformLocation(program, "u_bloomTex"),
       simSize: gl.getUniformLocation(program, "u_simSize"),
       resolution: gl.getUniformLocation(program, "u_resolution"),
       cursor: gl.getUniformLocation(program, "u_cursor"),
@@ -994,7 +1118,7 @@ class WebGL2Backend implements PresenterBackend {
       keyColor: gl.getUniformLocation(program, "u_keyColor"),
       bloomRadius: gl.getUniformLocation(program, "u_bloomRadius"),
       bloomStrength: gl.getUniformLocation(program, "u_bloomStrength"),
-      spillAtten: gl.getUniformLocation(program, "u_spillAtten"),
+      bloomMode: gl.getUniformLocation(program, "u_bloomMode"),
     };
 
     const texture = gl.createTexture();
@@ -1028,6 +1152,189 @@ class WebGL2Backend implements PresenterBackend {
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.STENCIL_TEST);
     gl.colorMask(true, true, true, true);
+
+    this.buildBloomResources();
+  }
+
+  /**
+   * Builds the half-res separable bloom pipeline. Any failure (unsupported
+   * render target, incomplete FBO, shader or link error) is swallowed so the
+   * main renderer keeps working through the inline smooth Gaussian fallback.
+   */
+  private buildBloomResources(): void {
+    const gl = this.gl;
+    if (
+      typeof gl.createFramebuffer !== "function" ||
+      typeof gl.framebufferTexture2D !== "function" ||
+      typeof gl.checkFramebufferStatus !== "function"
+    ) {
+      return;
+    }
+    const vertexShader = this.vertexShader;
+    if (!vertexShader) {
+      return;
+    }
+
+    let extractFragment: WebGLShader | null = null;
+    let blurFragment: WebGLShader | null = null;
+    let extractProgram: WebGLProgram | null = null;
+    let blurProgram: WebGLProgram | null = null;
+    try {
+      extractFragment = compileShader(
+        gl,
+        gl.FRAGMENT_SHADER,
+        BLOOM_EXTRACT_SHADER,
+      );
+      blurFragment = compileShader(gl, gl.FRAGMENT_SHADER, BLOOM_BLUR_SHADER);
+      extractProgram = linkProgram(gl, vertexShader, extractFragment);
+      blurProgram = linkProgram(gl, vertexShader, blurFragment);
+
+      let halfFloat = false;
+      try {
+        halfFloat =
+          typeof gl.getExtension === "function" &&
+          gl.getExtension("EXT_color_buffer_float") !== null;
+      } catch {
+        halfFloat = false;
+      }
+      let targets: [BloomTarget, BloomTarget] | null = halfFloat
+        ? this.createBloomTargetPair(RGBA16F)
+        : null;
+      if (targets === null) {
+        targets = this.createBloomTargetPair(RGBA8);
+      }
+      if (targets === null) {
+        throw new Error("bloom framebuffer incomplete");
+      }
+
+      this.bloomExtractShader = extractFragment;
+      this.bloomBlurShader = blurFragment;
+      this.bloomExtractProgram = extractProgram;
+      this.bloomBlurProgram = blurProgram;
+      this.bloomExtractUniforms = {
+        tex: gl.getUniformLocation(extractProgram, "u_tex"),
+        simSize: gl.getUniformLocation(extractProgram, "u_simSize"),
+      };
+      this.bloomBlurUniforms = {
+        tex: gl.getUniformLocation(blurProgram, "u_tex"),
+        texelSize: gl.getUniformLocation(blurProgram, "u_texelSize"),
+        dir: gl.getUniformLocation(blurProgram, "u_dir"),
+        spread: gl.getUniformLocation(blurProgram, "u_spread"),
+      };
+      this.bloomTargetA = targets[0];
+      this.bloomTargetB = targets[1];
+      this.bloomPipelineReady = true;
+    } catch {
+      const cleanup = this.gl;
+      try {
+        if (extractProgram) {
+          cleanup.deleteProgram(extractProgram);
+        }
+        if (blurProgram) {
+          cleanup.deleteProgram(blurProgram);
+        }
+        if (extractFragment) {
+          cleanup.deleteShader(extractFragment);
+        }
+        if (blurFragment) {
+          cleanup.deleteShader(blurFragment);
+        }
+      } catch {
+        // Ignore cleanup failures while falling back.
+      }
+      this.bloomPipelineReady = false;
+    }
+  }
+
+  private createBloomTargetPair(
+    internalFormat: number,
+  ): [BloomTarget, BloomTarget] | null {
+    const first = this.createBloomTarget(internalFormat);
+    if (first === null) {
+      return null;
+    }
+    const second = this.createBloomTarget(internalFormat);
+    if (second === null) {
+      this.deleteBloomTarget(first);
+      return null;
+    }
+    return [first, second];
+  }
+
+  private createBloomTarget(internalFormat: number): BloomTarget | null {
+    const gl = this.gl;
+    let texture: WebGLTexture | null = null;
+    let framebuffer: WebGLFramebuffer | null = null;
+    try {
+      texture = gl.createTexture();
+      if (!texture) {
+        return null;
+      }
+      framebuffer = gl.createFramebuffer();
+      if (!framebuffer) {
+        gl.deleteTexture(texture);
+        return null;
+      }
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, BLOOM_W, BLOOM_H);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+      gl.framebufferTexture2D(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D,
+        texture,
+        0,
+      );
+      const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      if (status !== gl.FRAMEBUFFER_COMPLETE) {
+        gl.deleteFramebuffer(framebuffer);
+        gl.deleteTexture(texture);
+        return null;
+      }
+      return { texture, framebuffer };
+    } catch {
+      try {
+        if (framebuffer) {
+          gl.deleteFramebuffer(framebuffer);
+        }
+        if (texture) {
+          gl.deleteTexture(texture);
+        }
+      } catch {
+        // Ignore cleanup failures while falling back.
+      }
+      return null;
+    }
+  }
+
+  private deleteBloomTarget(target: BloomTarget | null): void {
+    if (!target) {
+      return;
+    }
+    try {
+      this.gl.deleteFramebuffer(target.framebuffer);
+      this.gl.deleteTexture(target.texture);
+    } catch {
+      // Ignore cleanup failures on a dying context.
+    }
+  }
+
+  private forgetBloomResources(): void {
+    this.bloomExtractShader = null;
+    this.bloomBlurShader = null;
+    this.bloomExtractProgram = null;
+    this.bloomBlurProgram = null;
+    this.bloomExtractUniforms = null;
+    this.bloomBlurUniforms = null;
+    this.bloomTargetA = null;
+    this.bloomTargetB = null;
+    this.bloomPipelineReady = false;
   }
 
   /** Drops handles without delete calls (used after context loss). */
@@ -1039,6 +1346,7 @@ class WebGL2Backend implements PresenterBackend {
     this.texture = null;
     this.vao = null;
     this.frameInTexture = false;
+    this.forgetBloomResources();
   }
 
   private releaseResources(): void {
@@ -1059,9 +1367,23 @@ class WebGL2Backend implements PresenterBackend {
       if (this.vao) {
         gl.deleteVertexArray(this.vao);
       }
+      if (this.bloomExtractProgram) {
+        gl.deleteProgram(this.bloomExtractProgram);
+      }
+      if (this.bloomBlurProgram) {
+        gl.deleteProgram(this.bloomBlurProgram);
+      }
+      if (this.bloomExtractShader) {
+        gl.deleteShader(this.bloomExtractShader);
+      }
+      if (this.bloomBlurShader) {
+        gl.deleteShader(this.bloomBlurShader);
+      }
     } catch {
       // Ignore cleanup failures on a dying context.
     }
+    this.deleteBloomTarget(this.bloomTargetA);
+    this.deleteBloomTarget(this.bloomTargetB);
     this.forgetResources();
   }
 
@@ -1082,6 +1404,70 @@ class WebGL2Backend implements PresenterBackend {
     );
   }
 
+  private renderBloomPasses(): void {
+    const gl = this.gl;
+    const simTexture = this.texture;
+    const extractProgram = this.bloomExtractProgram;
+    const blurProgram = this.bloomBlurProgram;
+    const extractUniforms = this.bloomExtractUniforms;
+    const blurUniforms = this.bloomBlurUniforms;
+    const targetA = this.bloomTargetA;
+    const targetB = this.bloomTargetB;
+    const vao = this.vao;
+    if (
+      !simTexture ||
+      !extractProgram ||
+      !blurProgram ||
+      !extractUniforms ||
+      !blurUniforms ||
+      !targetA ||
+      !targetB ||
+      !vao
+    ) {
+      return;
+    }
+
+    const spread =
+      BLOOM_SPREAD_BASE + BLOOM_SPREAD_PER_RADIUS * this.bloomRadius;
+    const texelX = 1 / BLOOM_W;
+    const texelY = 1 / BLOOM_H;
+
+    gl.bindVertexArray(vao);
+    // Make sure the bloom target on unit 1 (if left bound by a prior composite)
+    // is not sampled while it is attached to the active framebuffer.
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+
+    // Pass 1: extract emissive contribution + 2x2 downsample into target A.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
+    gl.viewport(0, 0, BLOOM_W, BLOOM_H);
+    // biome-ignore lint/correctness/useHookAtTopLevel: gl.useProgram is the WebGL2 call, not a React hook.
+    gl.useProgram(extractProgram);
+    gl.bindTexture(gl.TEXTURE_2D, simTexture);
+    gl.uniform1i(extractUniforms.tex, 0);
+    gl.uniform2f(extractUniforms.simSize, SIM_W, SIM_H);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Pass 2: horizontal 9-tap Gaussian blur from target A into target B.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetB.framebuffer);
+    // biome-ignore lint/correctness/useHookAtTopLevel: gl.useProgram is the WebGL2 call, not a React hook.
+    gl.useProgram(blurProgram);
+    gl.bindTexture(gl.TEXTURE_2D, targetA.texture);
+    gl.uniform1i(blurUniforms.tex, 0);
+    gl.uniform2f(blurUniforms.texelSize, texelX, texelY);
+    gl.uniform2f(blurUniforms.dir, 1, 0);
+    gl.uniform1f(blurUniforms.spread, spread);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Pass 3: vertical 9-tap Gaussian blur from target B back into target A.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
+    gl.bindTexture(gl.TEXTURE_2D, targetB.texture);
+    gl.uniform1i(blurUniforms.tex, 0);
+    gl.uniform2f(blurUniforms.dir, 0, 1);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
   private draw(): void {
     if (!this.isUsable()) {
       return;
@@ -1094,14 +1480,39 @@ class WebGL2Backend implements PresenterBackend {
       return;
     }
 
+    const bloomActive =
+      this.bloomPipelineReady &&
+      this.texture !== null &&
+      this.bloomStrength > 0.001 &&
+      this.bloomExtractProgram !== null &&
+      this.bloomBlurProgram !== null &&
+      this.bloomExtractUniforms !== null &&
+      this.bloomBlurUniforms !== null &&
+      this.bloomTargetA !== null &&
+      this.bloomTargetB !== null;
+
+    if (bloomActive) {
+      this.renderBloomPasses();
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.backingWidth, this.backingHeight);
     // biome-ignore lint/correctness/useHookAtTopLevel: gl.useProgram is the WebGL2 call, not a React hook.
     gl.useProgram(program);
     gl.bindVertexArray(vao);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(
+      gl.TEXTURE_2D,
+      bloomActive && this.bloomTargetA
+        ? this.bloomTargetA.texture
+        : this.texture,
+    );
+    gl.activeTexture(gl.TEXTURE0);
 
     gl.uniform1i(uniforms.tex, 0);
+    gl.uniform1i(uniforms.bloomTex, 1);
     gl.uniform2f(uniforms.simSize, SIM_W, SIM_H);
     gl.uniform2f(uniforms.resolution, this.backingWidth, this.backingHeight);
     gl.uniform2f(uniforms.cursor, this.cursorX, this.cursorY);
@@ -1121,7 +1532,7 @@ class WebGL2Backend implements PresenterBackend {
     );
     gl.uniform1f(uniforms.bloomRadius, this.bloomRadius);
     gl.uniform1f(uniforms.bloomStrength, this.bloomStrength);
-    gl.uniform1f(uniforms.spillAtten, SPILL_ATTENUATION);
+    gl.uniform1f(uniforms.bloomMode, bloomActive ? 1 : 0);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
@@ -1142,11 +1553,20 @@ class WebGL2Backend implements PresenterBackend {
       return;
     }
     // Every GL object died with the old context: drop stale handles without
-    // calling delete*, then rebuild program, shaders, VAO and texStorage2D.
+    // calling delete*, then rebuild programs, shaders, VAO, textures and FBOs.
     this.forgetResources();
     try {
       this.buildResources();
-      this.lost = false;
+    } catch {
+      // Rebuild failed: unrecoverable. Surface it as lost.
+      this.fatal = true;
+      this.lost = true;
+      this.releaseResources();
+      this.onContextLost?.();
+      return;
+    }
+    this.lost = false;
+    try {
       const last = this.lastRgbaBytes;
       if (last !== null && last.byteLength >= FRAME_BYTES) {
         this.uploadTexture(last);
@@ -1157,12 +1577,8 @@ class WebGL2Backend implements PresenterBackend {
         this.draw();
       }
     } catch {
-      // Rebuild failed: unrecoverable. Surface it as lost.
-      this.fatal = true;
-      this.lost = true;
-      this.releaseResources();
-      this.onContextLost?.();
-      return;
+      // Stale/detached retained view; the next present() re-uploads normally.
+      this.frameInTexture = false;
     }
     this.onContextRestored?.();
   };
