@@ -512,6 +512,7 @@ test "geom fill_terrain_noise columns run y_base to y_bottom deterministically" 
 
     // amp=8 varies the top within [y_base, y_base+amp]; each column is a solid
     // contiguous run from its top through y_bottom.
+    clear_world(mut c8b, mut c32b, mut fb, mut sb, 1u64)
     fill_terrain_noise(mut c8b, mut c32b, mut fb, 20, 59, 100, 129, 8, 777, MAT_STONE, 0, 2950)
     let noisy = c8_count_mat(c8b, MAT_STONE)
     assert noisy >= 880u64
@@ -1387,4 +1388,66 @@ test "scene 11 blank vessel has intact 4px wall floor and 155448 open air cells"
         }
     }
     assert open_air == 155448u64
+}
+
+test "upper seed bits change initialization, scatter and tick randomness" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let words = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let scratch = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let a = bytes.view_of_mut()
+    let t = words.view_of_mut()
+    let f = fields.view_of_mut()
+    let s = scratch.view_of_mut()
+    alchemy_init(mut a, mut t, mut f, mut s, 1337, 8)
+    let digest = alchemy_checksum(a, t, f)
+    let roll = hash_cell(read_seed(f), 1, 20, 4, 77)
+    let stream = next_seed_rng(mut f)
+    let bed: [u8; 108] = [0; 108]
+    for x in 0u64..108 { bed[x] = a[260 * W + 202 + x] }
+    alchemy_init(mut a, mut t, mut f, mut s, 4294968633, 8)
+    assert read_seed(f) == 4294968633u64
+    assert digest != alchemy_checksum(a, t, f)
+    assert roll != hash_cell(read_seed(f), 1, 20, 4, 77)
+    assert stream != next_seed_rng(mut f)
+    let changed = false
+    for x in 0u64..108 { if bed[x] != a[260 * W + 202 + x] { changed = true } }
+    assert changed
+}
+
+test "furnace focus persists at tick 85" {
+    let a = Vec.zeroed_u8(CELLS_U8_LEN)
+    let t = Vec.filled(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let s = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    alchemy_init(mut a, mut t, mut f, mut s, 0xa1c40009, 8)
+    assert c8_count_mat(a, MAT_MOLTEN_GLASS) == 0
+    for _ in 0u64..85 { alchemy_step(mut a, mut t, mut f, mut s) }
+    assert c8_count_mat(a, MAT_MOLTEN_GLASS) > 100
+    let rgba = Vec.filled(RGBA_LEN, 0u32)
+    for lens in [0u32, 1] {
+        assert render_frame(a, t, f, s, mut rgba, lens, 1) == 1
+        let focus = 0u64
+        for y in 230u64..260 {
+            for x in 210u64..303 {
+                let i = y * W + x
+                if a[i] == MAT_AIR && s[i] != 0 && (rgba[i] & 255) > 120 { focus += 1 }
+            }
+        }
+        assert focus > 100
+    }
+}
+
+test "tesla foundry retains all five spark gaps" {
+    let a = Vec.zeroed_u8(CELLS_U8_LEN)
+    let t = Vec.filled(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let s = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    alchemy_init(mut a, mut t, mut f, mut s, 0xa1c40003, 2)
+    for _ in 0u64..5 {
+        alchemy_step(mut a, mut t, mut f, mut s)
+        assert f[HDR_ARCS_FIRED] >= 5
+        for x in [41u64, 83] { assert (s[60 * W + x] & 0x01000000) != 0 }
+        for y in [100u64, 140, 178] { assert (s[y * W + 393] & 0x01000000) != 0 }
+    }
 }

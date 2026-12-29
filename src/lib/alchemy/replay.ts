@@ -48,6 +48,9 @@ export interface ReplayRecording {
   events: ReplayEvent[];
 }
 
+/** Preset id for the blank vessel: the target state after a vessel clear. */
+export const BLANK_VESSEL_PRESET_ID = 11;
+
 export const REPLAY_LIMITS = {
   MAX_URL_CHARS: 32768,
   MAX_COMPRESSED_BYTES: 1500000,
@@ -61,6 +64,7 @@ const I32_MAX = 2147483647;
 const U32_MAX = 4294967295;
 const TWO_POW_32 = 4294967296;
 const MAX_U16 = 65535;
+// Format upper bound on preset ids; the blank vessel is preset 11.
 const MAX_PRESET_ID = 11;
 const MAX_PARAM_ID = 2;
 const MAX_MAT = 120;
@@ -712,6 +716,11 @@ export class ReplayRecorder {
   private ambientDk = 2950;
   private sun = 50;
   private gravityY = 0;
+  // Live parameter state, tracked across recordParam calls so syncPreset /
+  // syncClear can snapshot the current values into a fresh recording header.
+  private currentAmbientDk = 2950;
+  private currentSun = 50;
+  private currentGravityY = 0;
   private events: ReplayEvent[] = [];
   private lastTick = 0;
   private dropped = 0;
@@ -735,6 +744,9 @@ export class ReplayRecorder {
     this.ambientDk = ambientDk;
     this.sun = sun;
     this.gravityY = gravityY;
+    this.currentAmbientDk = ambientDk;
+    this.currentSun = sun;
+    this.currentGravityY = gravityY;
     this.events = [];
     this.lastTick = 0;
     this.dropped = 0;
@@ -790,12 +802,23 @@ export class ReplayRecorder {
     // paramId 0: ambient 0..65535, paramId 1: sun 0..65535, paramId 2: i32.
     const min = paramId === 2 ? I32_MIN : 0;
     const max = paramId === 2 ? I32_MAX : MAX_U16;
+    const clamped = roundAndClamp(value, min, max);
+    const accepted = this.events.length < REPLAY_LIMITS.MAX_COMMANDS;
     this.append({
       type: "param",
       tick: this.nextTick(tick),
       paramId,
-      value: roundAndClamp(value, min, max),
+      value: clamped,
     });
+    if (accepted) {
+      if (paramId === 0) {
+        this.currentAmbientDk = clamped;
+      } else if (paramId === 1) {
+        this.currentSun = clamped;
+      } else {
+        this.currentGravityY = clamped;
+      }
+    }
   }
 
   recordPreset(tick: number, presetId: number): void {
@@ -817,6 +840,47 @@ export class ReplayRecorder {
 
     assertFinite(tick, "tick");
     this.append({ type: "clear", tick: this.nextTick(tick) });
+  }
+
+  /**
+   * Restarts recording at tick 0 with the given header, defaulting omitted
+   * fields to the current live state (or the blank-vessel defaults when not
+   * started). Used after engine-side preset loads and vessel clears, which
+   * reset the simulation tick and invalidate earlier events.
+   */
+  syncPreset(
+    presetId: number,
+    seed?: number,
+    ambientDk?: number,
+    sun?: number,
+    gravityY?: number,
+  ): void {
+    const nextSeed = seed === undefined ? (this.started ? this.seed : 0) : seed;
+    const nextAmbientDk =
+      ambientDk === undefined
+        ? this.started
+          ? this.currentAmbientDk
+          : 2950
+        : ambientDk;
+    const nextSun =
+      sun === undefined ? (this.started ? this.currentSun : 50) : sun;
+    const nextGravityY =
+      gravityY === undefined
+        ? this.started
+          ? this.currentGravityY
+          : 0
+        : gravityY;
+    this.start(presetId, nextSeed, nextAmbientDk, nextSun, nextGravityY);
+  }
+
+  /** Restarts recording at tick 0 on the blank vessel preset. */
+  syncClear(
+    seed?: number,
+    ambientDk?: number,
+    sun?: number,
+    gravityY?: number,
+  ): void {
+    this.syncPreset(BLANK_VESSEL_PRESET_ID, seed, ambientDk, sun, gravityY);
   }
 
   snapshot(endTick: number): ReplayRecording {
@@ -858,6 +922,9 @@ export class ReplayRecorder {
     this.ambientDk = 2950;
     this.sun = 50;
     this.gravityY = 0;
+    this.currentAmbientDk = 2950;
+    this.currentSun = 50;
+    this.currentGravityY = 0;
     this.events = [];
     this.lastTick = 0;
     this.dropped = 0;

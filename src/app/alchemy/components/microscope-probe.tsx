@@ -37,9 +37,10 @@ function lightByte(channel: number): number {
   return Math.round((channel * 255) / LIGHT_CHANNEL_MAX);
 }
 
+/** Space-padded tabular counter; catalog-style codes stay zero-padded. */
 function padCount(value: number, width: number): string {
   const safe = Number.isFinite(value) ? Math.round(value) : 0;
-  return String(Math.max(0, safe)).padStart(width, "0");
+  return String(Math.max(0, safe)).padStart(width, " ");
 }
 
 export function MicroscopeProbe({

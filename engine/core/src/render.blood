@@ -635,6 +635,15 @@ pub fn render_frame(cells_u8: [u8], cells_i32: [i32], fields_i32: [i32], scratch
                     4 => electric_pixel(cells_u8, i, m, t, scratch_i32[OFF_OPT_OVERLAY + i]),
                     _ => ecology_pixel(cells_u8, cells_i32, fields_i32, i, m, x, y, tick),
                 }
+                // Show the optical path in air without masking the thermal
+                // reading of the absorber or adding heat to the simulation.
+                if lens == 1 && m == MAT_AIR {
+                    let beam = scratch_i32[OFF_OPT_OVERLAY + i].to_u32()
+                    if beam != 0 && beam <= 0x00ffffff {
+                        let p = base[lane]
+                        base[lane] = pixel(red(p) + red(beam) / 2, green(p) + green(beam) / 2, blue(p) + blue(beam) / 2, 0)
+                    }
+                }
                 if lens == 3 {
                     let beam = scratch_i32[OFF_OPT_OVERLAY + i].to_u32() & 0x00ffffff
                     // Leave room for the instrument surface under broadband

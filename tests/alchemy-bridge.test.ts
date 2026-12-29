@@ -170,12 +170,16 @@ function makeBridge(
   options: FakeWasmOptions = {},
   wasmByteLength?: number,
   wasmGzipEstimate?: number,
+  wasmBrotliEstimate?: number,
+  wasmTransferBytes?: number,
 ): { fake: FakeWasm; bridge: AlchemyWasmBridge } {
   const fake = createFakeWasm(options);
   const bridge = new AlchemyWasmBridge(
     fake.instance,
     wasmByteLength,
     wasmGzipEstimate,
+    wasmBrotliEstimate,
+    wasmTransferBytes,
   );
   return { fake, bridge };
 }
@@ -458,46 +462,151 @@ describe("construction and arena allocation", () => {
     expect(uniquePtrs.size).toBe(6);
   });
 
-  it("derives wasmByteLength and wasmGzipEstimate", () => {
+  it("derives wasmByteLength and measured gzip/brotli estimates", () => {
+    const GZIP_MEASURED_RATIO = 102826 / 424658;
+    const BROTLI_MEASURED_RATIO = 75082 / 424658;
+    const expectedGzip = (size: number): number =>
+      size > 0 ? Math.round(size * GZIP_MEASURED_RATIO) : 0;
+    const expectedBrotli = (size: number): number =>
+      size > 0 ? Math.round(size * BROTLI_MEASURED_RATIO) : 0;
     const cases: Array<{
       byteLength?: number;
       gzip?: number;
+      brotli?: number;
+      transfer?: number;
       expectedBytes: number;
       expectedGzip: number;
+      expectedBrotli: number;
+      expectedTransfer: number;
     }> = [
-      { expectedBytes: 0, expectedGzip: 0 },
-      { byteLength: 1000, expectedBytes: 1000, expectedGzip: 380 },
+      {
+        expectedBytes: 0,
+        expectedGzip: 0,
+        expectedBrotli: 0,
+        expectedTransfer: 0,
+      },
+      {
+        byteLength: 1000,
+        expectedBytes: 1000,
+        expectedGzip: 242,
+        expectedBrotli: 177,
+        expectedTransfer: 0,
+      },
       {
         byteLength: 1000,
         gzip: 100.4,
         expectedBytes: 1000,
         expectedGzip: 100,
+        expectedBrotli: 177,
+        expectedTransfer: 0,
       },
-      { byteLength: 1000, gzip: -5, expectedBytes: 1000, expectedGzip: 0 },
+      {
+        byteLength: 1000,
+        gzip: -5,
+        expectedBytes: 1000,
+        expectedGzip: 0,
+        expectedBrotli: 177,
+        expectedTransfer: 0,
+      },
       {
         byteLength: 1000,
         gzip: Number.NaN,
         expectedBytes: 1000,
-        expectedGzip: 380,
+        expectedGzip: 242,
+        expectedBrotli: 177,
+        expectedTransfer: 0,
       },
-      { byteLength: -5, expectedBytes: 0, expectedGzip: 0 },
+      {
+        byteLength: -5,
+        expectedBytes: 0,
+        expectedGzip: 0,
+        expectedBrotli: 0,
+        expectedTransfer: 0,
+      },
       {
         byteLength: Number.POSITIVE_INFINITY,
         expectedBytes: 0,
         expectedGzip: 0,
+        expectedBrotli: 0,
+        expectedTransfer: 0,
       },
-      { byteLength: Number.NaN, expectedBytes: 0, expectedGzip: 0 },
-      { byteLength: 1000.9, expectedBytes: 1000, expectedGzip: 380 },
-      { byteLength: 1000, gzip: 0, expectedBytes: 1000, expectedGzip: 0 },
+      {
+        byteLength: Number.NaN,
+        expectedBytes: 0,
+        expectedGzip: 0,
+        expectedBrotli: 0,
+        expectedTransfer: 0,
+      },
+      {
+        byteLength: 1000.9,
+        expectedBytes: 1000,
+        expectedGzip: 242,
+        expectedBrotli: 177,
+        expectedTransfer: 0,
+      },
+      {
+        byteLength: 1000,
+        gzip: 0,
+        expectedBytes: 1000,
+        expectedGzip: 0,
+        expectedBrotli: 177,
+        expectedTransfer: 0,
+      },
+      {
+        byteLength: 424658,
+        expectedBytes: 424658,
+        expectedGzip: 102826,
+        expectedBrotli: 75082,
+        expectedTransfer: 0,
+      },
+      {
+        byteLength: 1000,
+        brotli: 88.6,
+        transfer: 123.9,
+        expectedBytes: 1000,
+        expectedGzip: 242,
+        expectedBrotli: 89,
+        expectedTransfer: 123,
+      },
+      {
+        byteLength: 1000,
+        brotli: -3,
+        transfer: Number.NaN,
+        expectedBytes: 1000,
+        expectedGzip: 242,
+        expectedBrotli: 0,
+        expectedTransfer: 0,
+      },
+      {
+        byteLength: 1000,
+        brotli: Number.NaN,
+        transfer: Number.POSITIVE_INFINITY,
+        expectedBytes: 1000,
+        expectedGzip: 242,
+        expectedBrotli: 177,
+        expectedTransfer: 0,
+      },
     ];
     for (const testCase of cases) {
-      const { bridge } = makeBridge({}, testCase.byteLength, testCase.gzip);
+      const { bridge } = makeBridge(
+        {},
+        testCase.byteLength,
+        testCase.gzip,
+        testCase.brotli,
+        testCase.transfer,
+      );
       expect(bridge.wasmByteLength).toBe(testCase.expectedBytes);
       expect(bridge.wasmGzipEstimate).toBe(testCase.expectedGzip);
+      expect(bridge.wasmBrotliEstimate).toBe(testCase.expectedBrotli);
+      expect(bridge.wasmTransferBytes).toBe(testCase.expectedTransfer);
       const telemetry = bridge.getTelemetry();
       expect(telemetry.wasmByteLength).toBe(testCase.expectedBytes);
       expect(telemetry.wasmGzipEstimate).toBe(testCase.expectedGzip);
+      expect(telemetry.wasmBrotliEstimate).toBe(testCase.expectedBrotli);
+      expect(telemetry.wasmTransferBytes).toBe(testCase.expectedTransfer);
     }
+    expect(expectedGzip(424658)).toBe(102826);
+    expect(expectedBrotli(424658)).toBe(75082);
   });
 
   it("rebuilds views correctly when memory grows during allocation", () => {
@@ -717,11 +826,12 @@ describe("call marshalling and clamping", () => {
     ]);
 
     const seedCases: Array<[number, bigint]> = [
-      [-1, BigInt(4294967295)],
+      [-1, BigInt.asUintN(64, BigInt(-1))],
       [0x12345678, BigInt(0x12345678)],
       [Number.NaN, BigInt(0)],
-      [2 ** 32 + 5, BigInt(5)],
+      [2 ** 32 + 5, BigInt(4294967301)],
       [Number.POSITIVE_INFINITY, BigInt(0)],
+      [Number.NEGATIVE_INFINITY, BigInt(0)],
       [7.9, BigInt(7)],
       [0, BigInt(0)],
     ];
@@ -732,6 +842,57 @@ describe("call marshalling and clamping", () => {
       expect(args[8]).toBe(expectedSeed);
       expect(args[9]).toBe(4294967295);
     }
+  });
+
+  it("init preserves distinct 53-bit numeric and full 64-bit bigint seeds", () => {
+    const { fake, bridge } = makeBridge();
+    const bigintSeed = BigInt("0x123456789abcdef0");
+
+    bridge.init(1337, 0);
+    bridge.init(4294968633, 0);
+    bridge.init(bigintSeed, 0);
+    bridge.init(BigInt(-1), 0);
+
+    const seeds = fake.calls.alchemy_init.map((args) => args[8]);
+    expect(seeds).toEqual([
+      BigInt(1337),
+      BigInt(4294968633),
+      bigintSeed,
+      BigInt.asUintN(64, BigInt(-1)),
+    ]);
+    expect(seeds[0]).not.toBe(seeds[1]);
+    expect(seeds[0].toString()).toBe("1337");
+    expect(seeds[1].toString()).toBe("4294968633");
+    expect(seeds[2].toString(16)).toBe("123456789abcdef0");
+    for (const seed of seeds) {
+      expect(typeof seed).toBe("bigint");
+    }
+  });
+
+  it("loadPreset preserves distinct 53-bit numeric and full 64-bit bigint seeds", () => {
+    const { fake, bridge } = makeBridge({
+      handlers: { alchemy_preset: () => 31 },
+    });
+    const bigintSeed = BigInt("0x123456789abcdef0");
+
+    expect(bridge.loadPreset(0, 1337)).toBe(31);
+    expect(bridge.loadPreset(0, 4294968633)).toBe(31);
+    expect(bridge.loadPreset(1, bigintSeed)).toBe(31);
+    expect(bridge.loadPreset(2, BigInt(-1))).toBe(31);
+    expect(bridge.loadPreset(3, 2 ** 53 - 1)).toBe(31);
+
+    const calls = fake.calls.alchemy_preset;
+    expect(calls[0][8]).toBe(0);
+    expect(calls[0][9]).toBe(BigInt(1337));
+    expect(calls[1][8]).toBe(0);
+    expect(calls[1][9]).toBe(BigInt(4294968633));
+    expect(calls[0][9]).not.toBe(calls[1][9]);
+    expect(calls[2][8]).toBe(1);
+    expect(calls[2][9]).toBe(bigintSeed);
+    expect(calls[3][8]).toBe(2);
+    expect(calls[3][9]).toBe(BigInt.asUintN(64, BigInt(-1)));
+    expect(calls[4][8]).toBe(3);
+    expect(calls[4][9]).toBe(BigInt(2 ** 53 - 1));
   });
 
   it("step passes arena slices and returns the wasm result", () => {
@@ -778,7 +939,7 @@ describe("call marshalling and clamping", () => {
     expect(fake.calls.alchemy_preset[0]).toEqual([
       ...sliceArgs(ptrs),
       4294967295,
-      BigInt(4294967295),
+      BigInt.asUintN(64, BigInt(-1)),
     ]);
     expect(fake.calls.alchemy_preset[0]).toHaveLength(10);
 
@@ -1109,7 +1270,9 @@ describe("setters and header", () => {
     expect(telemetry.stepUs).toBe(14);
     expect(telemetry.version).toBe(31);
     expect(telemetry.wasmByteLength).toBe(1000);
-    expect(telemetry.wasmGzipEstimate).toBe(380);
+    expect(telemetry.wasmGzipEstimate).toBe(242);
+    expect(telemetry.wasmBrotliEstimate).toBe(177);
+    expect(telemetry.wasmTransferBytes).toBe(0);
   });
 
   it("getTelemetry formats negative checksum words as unsigned hex", () => {
@@ -1387,6 +1550,259 @@ describe("module loading", () => {
     );
     expect(fetchMock).toHaveBeenCalledWith("/custom/alchemy.wasm");
   });
+
+  describe("measured WASM transfer telemetry", () => {
+    interface ResourceEntry {
+      name: string;
+      encodedBodySize?: number;
+    }
+
+    interface StubFetchOptions {
+      entries?: ResourceEntry[];
+      headers?: Record<string, string>;
+      responseUrl?: string;
+      withPerformance?: boolean;
+      withEntriesApi?: boolean;
+      arrayBufferFails?: boolean;
+    }
+
+    function stubWasmFetch(
+      wasmByteLength: number,
+      options: StubFetchOptions = {},
+    ): FakeWasm {
+      const fake = createFakeWasm();
+      const headers = options.headers ?? {};
+      const body = new ArrayBuffer(wasmByteLength);
+      const response = {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        url: options.responseUrl ?? "",
+        headers: {
+          get: (name: string) => {
+            const value = headers[name.toLowerCase()];
+            return value === undefined ? null : value;
+          },
+        },
+        clone: () => response,
+        arrayBuffer: async () => {
+          if (options.arrayBufferFails) {
+            throw new Error("body unavailable");
+          }
+          return body.slice(0);
+        },
+      };
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => response as unknown as Response),
+      );
+      vi.spyOn(WebAssembly, "instantiateStreaming").mockResolvedValue({
+        instance: fake.instance,
+        module: {} as WebAssembly.Module,
+      });
+      if (options.withPerformance === false) {
+        vi.stubGlobal("performance", undefined);
+      } else if (options.withEntriesApi === false) {
+        vi.stubGlobal("performance", {});
+      } else {
+        const entries = options.entries ?? [];
+        vi.stubGlobal("performance", {
+          getEntriesByType: vi.fn((type: string) =>
+            type === "resource" ? entries : [],
+          ),
+        });
+      }
+      return fake;
+    }
+
+    it("uses PerformanceResourceTiming encodedBodySize when a relative URL matches by suffix", async () => {
+      stubWasmFetch(424658, {
+        entries: [
+          {
+            name: "http://localhost:3000/alchemy/alchemy.wasm",
+            encodedBodySize: 75082,
+          },
+        ],
+      });
+
+      const bridge = await loadAlchemyWasm();
+      try {
+        expect(bridge.wasmByteLength).toBe(424658);
+        expect(bridge.wasmGzipEstimate).toBe(102826);
+        expect(bridge.wasmBrotliEstimate).toBe(75082);
+        expect(bridge.wasmTransferBytes).toBe(75082);
+        const telemetry = bridge.getTelemetry();
+        expect(telemetry.wasmBrotliEstimate).toBe(75082);
+        expect(telemetry.wasmTransferBytes).toBe(75082);
+      } finally {
+        bridge.dispose();
+      }
+    });
+
+    it("matches by response.url, by exact requested URL, and prefers the newest entry", async () => {
+      const fromResponseUrl = "https://cdn.example/alchemy/alchemy.wasm";
+      stubWasmFetch(424658, {
+        responseUrl: fromResponseUrl,
+        entries: [
+          {
+            name: "http://localhost:3000/alchemy/alchemy.wasm",
+            encodedBodySize: 102826,
+          },
+          { name: fromResponseUrl, encodedBodySize: 75082 },
+        ],
+      });
+      const first = await loadAlchemyWasm();
+      try {
+        expect(first.wasmTransferBytes).toBe(75082);
+      } finally {
+        first.dispose();
+      }
+
+      const absoluteUrl = "https://static.example/alchemy.wasm";
+      stubWasmFetch(424658, {
+        entries: [
+          { name: absoluteUrl, encodedBodySize: 70000 },
+          { name: absoluteUrl, encodedBodySize: 65000.9 },
+        ],
+      });
+      const second = await loadAlchemyWasm(absoluteUrl);
+      try {
+        expect(second.wasmTransferBytes).toBe(65000);
+      } finally {
+        second.dispose();
+      }
+    });
+
+    it("rejects zero or non-compressed encodedBodySize and falls back to content-encoding headers", async () => {
+      stubWasmFetch(424658, {
+        entries: [
+          {
+            name: "http://localhost:3000/alchemy/alchemy.wasm",
+            encodedBodySize: 0,
+          },
+        ],
+      });
+      const zero = await loadAlchemyWasm();
+      try {
+        expect(zero.wasmTransferBytes).toBe(0);
+        expect(zero.wasmGzipEstimate).toBe(102826);
+      } finally {
+        zero.dispose();
+      }
+
+      stubWasmFetch(424658, {
+        entries: [
+          {
+            name: "http://localhost:3000/alchemy/alchemy.wasm",
+            encodedBodySize: 0,
+          },
+        ],
+        headers: { "content-encoding": "br", "content-length": "75082" },
+      });
+      const headerFallback = await loadAlchemyWasm();
+      try {
+        expect(headerFallback.wasmTransferBytes).toBe(75082);
+      } finally {
+        headerFallback.dispose();
+      }
+
+      // Uncompressed transfer: encodedBodySize equals raw length, so it must
+      // not masquerade as a compressed transfer.
+      stubWasmFetch(424658, {
+        entries: [
+          {
+            name: "http://localhost:3000/alchemy/alchemy.wasm",
+            encodedBodySize: 424658,
+          },
+        ],
+      });
+      const uncompressed = await loadAlchemyWasm();
+      try {
+        expect(uncompressed.wasmTransferBytes).toBe(0);
+      } finally {
+        uncompressed.dispose();
+      }
+
+      // Larger than raw is likewise rejected, but a truthful content-length
+      // header still supplies the compressed transfer size.
+      stubWasmFetch(424658, {
+        entries: [
+          {
+            name: "http://localhost:3000/alchemy/alchemy.wasm",
+            encodedBodySize: 500000,
+          },
+        ],
+        headers: { "content-encoding": "gzip", "content-length": "102826" },
+      });
+      const overstated = await loadAlchemyWasm();
+      try {
+        expect(overstated.wasmTransferBytes).toBe(102826);
+      } finally {
+        overstated.dispose();
+      }
+    });
+
+    it("returns zero transfer bytes when Resource Timing is missing or unavailable", async () => {
+      stubWasmFetch(424658, { withPerformance: false });
+      const noPerformance = await loadAlchemyWasm();
+      try {
+        expect(noPerformance.wasmTransferBytes).toBe(0);
+        expect(noPerformance.wasmGzipEstimate).toBe(102826);
+        expect(noPerformance.wasmBrotliEstimate).toBe(75082);
+      } finally {
+        noPerformance.dispose();
+      }
+
+      stubWasmFetch(424658, {
+        withEntriesApi: false,
+        entries: [
+          {
+            name: "http://localhost:3000/alchemy/alchemy.wasm",
+            encodedBodySize: 75082,
+          },
+        ],
+      });
+      const noEntriesApi = await loadAlchemyWasm();
+      try {
+        expect(noEntriesApi.wasmTransferBytes).toBe(0);
+      } finally {
+        noEntriesApi.dispose();
+      }
+
+      stubWasmFetch(424658, {
+        entries: [
+          { name: "http://localhost:3000/other.wasm", encodedBodySize: 1 },
+        ],
+      });
+      const unrelated = await loadAlchemyWasm();
+      try {
+        expect(unrelated.wasmTransferBytes).toBe(0);
+      } finally {
+        unrelated.dispose();
+      }
+    });
+
+    it("accepts any positive encodedBodySize when the decoded byte length is unknown", async () => {
+      stubWasmFetch(424658, {
+        arrayBufferFails: true,
+        entries: [
+          {
+            name: "http://localhost:3000/alchemy/alchemy.wasm",
+            encodedBodySize: 75082,
+          },
+        ],
+      });
+      const bridge = await loadAlchemyWasm();
+      try {
+        expect(bridge.wasmByteLength).toBe(0);
+        expect(bridge.wasmTransferBytes).toBe(75082);
+        expect(bridge.wasmGzipEstimate).toBe(0);
+        expect(bridge.wasmBrotliEstimate).toBe(0);
+      } finally {
+        bridge.dispose();
+      }
+    });
+  });
 });
 
 const REAL_WASM_CANDIDATES = [
@@ -1466,6 +1882,57 @@ describe("real wasm contract", () => {
         .toString(16)
         .padStart(8, "0")}`;
       expect(hexA).toBe(expectedHex);
+    } finally {
+      for (const bridge of bridges) {
+        bridge.dispose();
+      }
+    }
+  });
+
+  it("keeps 64-bit seeds distinct through alchemy_preset and alchemy_init", async (ctx) => {
+    const bytes = await loadRealWasmBytes();
+    if (bytes === null) {
+      ctx.skip();
+      return;
+    }
+
+    const bridges: AlchemyWasmBridge[] = [];
+    try {
+      const low = await instantiateAlchemyWasm(bytes);
+      bridges.push(low);
+      const high = await instantiateAlchemyWasm(bytes);
+      bridges.push(high);
+
+      expect(low.loadPreset(0, 1337)).toBe(1);
+      expect(high.loadPreset(0, 4294968633)).toBe(1);
+
+      const lowFields = low.getFieldsI32();
+      const highFields = high.getFieldsI32();
+      expect(lowFields[HEADER_SLOTS.SEED_LO] >>> 0).toBe(1337);
+      expect(lowFields[HEADER_SLOTS.SEED_HI] >>> 0).toBe(0);
+      expect(highFields[HEADER_SLOTS.SEED_LO] >>> 0).toBe(1337);
+      expect(highFields[HEADER_SLOTS.SEED_HI] >>> 0).toBe(1);
+
+      expect(low.step()).toBeGreaterThan(0);
+      expect(high.step()).toBeGreaterThan(0);
+      expect(low.getFieldsI32()[HEADER_SLOTS.SEED_HI] >>> 0).toBe(0);
+      expect(high.getFieldsI32()[HEADER_SLOTS.SEED_HI] >>> 0).toBe(1);
+      expect(low.checksum()).not.toEqual(high.checksum());
+
+      // The init path routes through the same u64 seed handling.
+      expect(low.init(1337, 0)).toBe(1);
+      expect(high.init(4294968633, 0)).toBe(1);
+      expect(low.getFieldsI32()[HEADER_SLOTS.SEED_HI] >>> 0).toBe(0);
+      expect(high.getFieldsI32()[HEADER_SLOTS.SEED_HI] >>> 0).toBe(1);
+      expect(low.step()).toBeGreaterThan(0);
+      expect(high.step()).toBeGreaterThan(0);
+      expect(low.checksum()).not.toEqual(high.checksum());
+
+      // A full 64-bit bigint seed lands verbatim in the header slots.
+      expect(low.loadPreset(0, BigInt("0x123456789abcdef0"))).toBe(1);
+      const fullFields = low.getFieldsI32();
+      expect(fullFields[HEADER_SLOTS.SEED_LO] >>> 0).toBe(0x9abcdef0);
+      expect(fullFields[HEADER_SLOTS.SEED_HI] >>> 0).toBe(0x12345678);
     } finally {
       for (const bridge of bridges) {
         bridge.dispose();

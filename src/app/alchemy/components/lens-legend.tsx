@@ -7,49 +7,72 @@ export interface LensLegendStripProps {
   lens: LensId;
 }
 
-interface LensLegendSpec {
+interface RampLensLegendSpec {
+  readonly kind: "ramp";
   readonly label: string;
   readonly gradient: string;
   readonly ticks: readonly string[];
   readonly unit: string;
 }
 
+interface SwatchLensLegendSpec {
+  readonly kind: "swatches";
+  readonly label: string;
+  readonly swatches: readonly {
+    readonly label: string;
+    readonly color: string;
+  }[];
+  readonly unit: string;
+}
+
+type LensLegendSpec = RampLensLegendSpec | SwatchLensLegendSpec;
+
 type LegendLensId = Exclude<LensId, 0>;
 
 const LENS_LEGENDS: Record<LegendLensId, LensLegendSpec> = {
   1: {
+    kind: "ramp",
     label: "thermal",
     gradient:
-      "linear-gradient(90deg, #182a4a 0%, #4f2c68 28%, #b83a2d 56%, #e89c31 82%, #fff5d6 100%)",
-    ticks: ["70 K", "295 K", "1500 K", "4000 K+"],
+      "linear-gradient(90deg, #0e0f4b 0%, #312235 19%, #ad263e 41%, #fa9a21 71%, #fffbd9 100%)",
+    ticks: ["50 K", "295 K", "1500 K", "3500 K+"],
     unit: "blackbody",
   },
   2: {
+    kind: "ramp",
     label: "pressure",
     gradient:
-      "linear-gradient(90deg, #1e4e79 0%, #5c8db8 25%, #c8c5bc 50%, #cf7c44 75%, #8f2d1e 100%)",
-    ticks: ["-kPa", "0 (101.3)", "+kPa"],
-    unit: "ΔP",
+      "linear-gradient(90deg, #28a6b8 0%, #1c6a7d 25%, #23303b 50%, #c85c34 75%, #f09c5a 100%)",
+    ticks: ["-kPa (teal)", "0 (slate)", "+kPa (terracotta)"],
+    unit: "arrows = flow",
   },
   3: {
+    kind: "ramp",
     label: "optics",
     gradient:
-      "linear-gradient(90deg, #14181e 0%, #3a5fa8 30%, #45a887 58%, #e2b842 82%, #f5f2e8 100%)",
-    ticks: ["0", "mid", "4095"],
-    unit: "lux",
+      "linear-gradient(90deg, #080c0e 0%, #e64545 28%, #48d960 54%, #4f98ff 78%, #fff6de 100%)",
+    ticks: ["R / G / B rays", "caustics"],
+    unit: "darkroom optical bench",
   },
   4: {
+    kind: "ramp",
     label: "electric",
     gradient:
-      "linear-gradient(90deg, #2b5ca8 0%, #6994d6 28%, #222634 50%, #d97a36 72%, #f7d36a 100%)",
-    ticks: ["-12.8 V", "GND", "+12.7 V"],
-    unit: "potential",
+      "linear-gradient(90deg, #2563c9 0%, #1d418e 22%, #3ca38b 50%, #e08b2c 76%, #45e4ff 100%)",
+    ticks: ["-V (blue)", "GND (mint conductors)", "+V (amber)"],
+    unit: "cyan arcs",
   },
   5: {
+    kind: "swatches",
     label: "ecology",
-    gradient:
-      "linear-gradient(90deg, #2c241b 0%, #6b4e33 25%, #4b7a47 55%, #78a85a 78%, #d9d066 100%)",
-    ticks: ["inert", "soil", "flora", "O2 rich"],
+    swatches: [
+      { label: "plant", color: "#4e9b4a" },
+      { label: "moss", color: "#4f7352" },
+      { label: "algae", color: "#3c9175" },
+      { label: "coral", color: "#c87068" },
+      { label: "fungus", color: "#a47a58" },
+      { label: "fauna", color: "#dcc45c" },
+    ],
     unit: "biome",
   },
 };
@@ -65,16 +88,49 @@ export function LensLegendStrip({ lens }: LensLegendStripProps) {
       aria-label={`${spec.label} lens scale legend`}
     >
       <span className={styles.lensLegendLabel}>{spec.label}</span>
-      <span
-        className={styles.lensLegendBar}
-        style={{ background: spec.gradient }}
-        aria-hidden="true"
-      />
-      <span className={styles.lensLegendTicks}>
-        {spec.ticks.map((tick) => (
-          <span key={tick}>{tick}</span>
-        ))}
-      </span>
+      {spec.kind === "ramp" ? (
+        <div className={styles.lensLegendRamp}>
+          <span
+            className={styles.lensLegendBar}
+            style={{ background: spec.gradient }}
+            aria-hidden="true"
+          >
+            {spec.ticks.map((tick, index) => (
+              <span
+                key={tick}
+                className={styles.lensLegendPip}
+                style={{
+                  left:
+                    spec.ticks.length > 1
+                      ? `${(index / (spec.ticks.length - 1)) * 100}%`
+                      : "0%",
+                }}
+              />
+            ))}
+          </span>
+          <span className={styles.lensLegendTicks}>
+            {spec.ticks.map((tick) => (
+              <span key={tick}>{tick}</span>
+            ))}
+          </span>
+        </div>
+      ) : (
+        <ul
+          className={styles.lensLegendSwatches}
+          aria-label="ecology biome swatches"
+        >
+          {spec.swatches.map((swatch) => (
+            <li key={swatch.label} className={styles.lensLegendSwatchItem}>
+              <span
+                className={styles.lensLegendSwatch}
+                style={{ background: swatch.color }}
+                aria-hidden="true"
+              />
+              <span>{swatch.label}</span>
+            </li>
+          ))}
+        </ul>
+      )}
       <span className={styles.lensLegendUnit}>{spec.unit}</span>
     </div>
   );

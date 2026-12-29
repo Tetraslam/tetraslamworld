@@ -953,11 +953,11 @@ priv fn build_scene_8(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     fill_rect(mut c8, mut c32, mut f, 310, 254, 311, 283, MAT_INSULATOR, 0u8, 2950)
     fill_rect(mut c8, mut c32, mut f, 200, 282, 311, 283, MAT_INSULATOR, 0u8, 2950)
     // Crucible charge: Sand bed, Iron layer, Iron Filings scatter
-    fill_rect(mut c8, mut c32, mut f, 202, 260, 309, 281, MAT_SAND, 0u8, 2950)
-    fill_rect(mut c8, mut c32, mut f, 202, 274, 309, 281, MAT_IRON, 0u8, 2950)
-    scatter_rect(mut c8, mut c32, mut f, 202, 260, 309, 273, MAT_IRON_FILINGS, 30, 0x8A11, 2950)
+    fill_rect(mut c8, mut c32, mut f, 202, 260, 309, 281, MAT_SAND, 0u8, 14500)
+    fill_rect(mut c8, mut c32, mut f, 202, 274, 309, 281, MAT_IRON, 0u8, 11200)
+    scatter_rect(mut c8, mut c32, mut f, 202, 260, 309, 273, MAT_IRON_FILINGS, 30, 0x8A11, 14500)
     // Preheated, sub-melting charge; the light supplies the latent heat.
-    fill_triangle(mut c8, mut c32, mut f, 246, 261, 266, 261, 256, 251, MAT_SAND, 0u8, 16800)
+    fill_triangle(mut c8, mut c32, mut f, 232, 261, 280, 261, 256, 251, MAT_SAND, 0u8, 16800)
     fill_rect(mut c8, mut c32, mut f, 254, 256, 258, 273, MAT_IRON, 0u8, 17600)
     fill_rect(mut c8, mut c32, mut f, 192, 254, 201, 259, MAT_AIR, 0, 2950)
     // Rim notch on right lip (x=310..319, y=254..259) for Molten Glass & Molten Metal overflow

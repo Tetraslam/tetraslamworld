@@ -49,7 +49,7 @@ priv fn placement_store(mat: u8) -> i32 {
 pub fn place_cell(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], x: u64, y: u64, mat: u8, variant: u8, temp_override: i32) {
     if x >= W || y >= H || mat > MAT_DRAIN || !core_buffers_valid(cells_u8, cells_i32, fields_i32) { return }
     let i = y * W + x
-    let seed = fields_i32[HDR_SEED_LO].to_u32().to_u64() | (fields_i32[HDR_SEED_HI].to_u32().to_u64() << 32)
+    let seed = read_seed(fields_i32)
     let tick = fields_i32[HDR_TICK].to_u32().to_u64()
     let grain = hash_cell(seed, tick, x, y, mat.to_u64()).to_u8() & GRAIN_MASK
     let initial = if temp_override > 0 { temp_override } else { placement_temp(mat, fields_i32[HDR_AMBIENT_TEMP]) }
@@ -360,7 +360,7 @@ pub fn alchemy_brush(
     let mat_u8: u8 = mat.to_u8()
 
     let tick: u64 = fields_i32[HDR_TICK].to_u32().to_u64()
-    let seed: u64 = fields_i32[HDR_SEED_LO].to_u32().to_u64() | (fields_i32[HDR_SEED_HI].to_u32().to_u64() << 32)
+    let seed: u64 = read_seed(fields_i32)
 
     let seen: [u64; 2560] = [0u64; 2560]
     let affected: u64 = 0u64

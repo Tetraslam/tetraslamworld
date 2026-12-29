@@ -40,6 +40,11 @@ pub fn isqrt_u64(n: u64) -> u64 {
     res
 }
 
+// Mix the full world seed once per primitive, outside the per-cell loop.
+priv fn geom_salt(fields_i32: [i32], salt: u32) -> u32 {
+    salt ^ (mix64(read_seed(fields_i32)) >> 32).to_u32()
+}
+
 // Deterministic 32-bit hash of an integer cell coordinate and salt. Every
 // multiply/add wraps by declaration so negative coordinates, the i32 extremes,
 // and any salt produce a defined value on both native and wasm builds.
@@ -741,6 +746,7 @@ pub fn fill_terrain_noise(
     let by: i32 = if y_base <= y_bottom { y_bottom } else { y_base }
     let cy_base: i32 = std.num.clamp(ay, 0, 319)
     let cy_bottom: i32 = std.num.clamp(by, 0, 319)
+    let key = geom_salt(fields_i32, salt)
     let amp_c: i64 = if amp < 0i32 { 0i64 } else if amp > 1024i32 { GEOM_NOISE_AMP_MAX } else { amp.to_i64() }
     let lo: i64 = cy_base.to_i64()
     let hi: i64 = cy_bottom.to_i64()
@@ -748,8 +754,8 @@ pub fn fill_terrain_noise(
     while x <= cx1 {
         let k0: i32 = x / 16
         let frac: i64 = (x % 16).to_i64()
-        let o0: i64 = geom_knot_offset(k0, salt, amp_c)
-        let o1: i64 = geom_knot_offset(k0 + 1i32, salt, amp_c)
+        let o0: i64 = geom_knot_offset(k0, key, amp_c)
+        let o1: i64 = geom_knot_offset(k0 + 1i32, key, amp_c)
         let off: i64 = o0 + ((o1 - o0) * frac) / GEOM_NOISE_K
         let raw_top: i64 = lo + off
         let top: i32 = geom_clamp_i64(raw_top, lo, hi).to_i32()
@@ -765,7 +771,7 @@ pub fn fill_terrain_noise(
 }
 
 // Scatter cells over the inclusive rect with exact hash test
-// geom_hash_cell(x, y, salt) % 100 < density_pct. Corners are normalized and
+// geom_hash_cell(x, y, seeded salt) % 100 < density_pct. Corners are normalized and
 // clipped to the grid; a rect entirely outside is a no-op. density_pct >= 100
 // selects every cell, 0 selects none. Sparse cells keep default variant 0 and
 // the caller's temp override.
@@ -791,12 +797,13 @@ pub fn scatter_rect(
     let cx1: i32 = std.num.clamp(bx, 0, 511)
     let cy0: i32 = std.num.clamp(ay, 0, 319)
     let cy1: i32 = std.num.clamp(by, 0, 319)
+    let key = geom_salt(fields_i32, salt)
     let variant: u8 = 0u8
     let yy: i32 = cy0
     while yy <= cy1 {
         let xx: i32 = cx0
         while xx <= cx1 {
-            let h: u32 = geom_hash_cell(xx, yy, salt)
+            let h: u32 = geom_hash_cell(xx, yy, key)
             if h % 100u32 < density_pct {
                 let x64: u64 = xx.to_u64()
                 let y64: u64 = yy.to_u64()
@@ -827,7 +834,7 @@ pub fn scatter_mat(
 
 // Scatter inside an integer disc. Negative radius is a no-op. The bounding box
 // is computed and clipped in i64; a cell is selected when dx*dx + dy*dy <= r*r
-// and geom_hash_cell(x, y, salt) % 100 < density_pct. The squared-distance
+// and geom_hash_cell(x, y, seeded salt) % 100 < density_pct. The squared-distance
 // test is split (dx2 <= r2 && dy2 <= r2 - dx2) so i64 cannot overflow at the
 // i32 coordinate and radius extremes.
 pub fn scatter_circle(
@@ -856,6 +863,7 @@ pub fn scatter_circle(
     let by0: i32 = geom_clamp_i64(ry0, 0i64, 319i64).to_i32()
     let by1: i32 = geom_clamp_i64(ry1, 0i64, 319i64).to_i32()
     let r2: i64 = r64 * r64
+    let key = geom_salt(fields_i32, salt)
     let variant: u8 = 0u8
     let yy: i32 = by0
     while yy <= by1 {
@@ -866,7 +874,7 @@ pub fn scatter_circle(
             let dx: i64 = xx.to_i64() - cx64
             let dx2: i64 = dx * dx
             if dx2 <= r2 && dy2 <= (r2 - dx2) {
-                let h: u32 = geom_hash_cell(xx, yy, salt)
+                let h: u32 = geom_hash_cell(xx, yy, key)
                 if h % 100u32 < density_pct {
                     let x64: u64 = xx.to_u64()
                     let y64: u64 = yy.to_u64()

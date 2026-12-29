@@ -463,6 +463,8 @@ priv fn burn_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, tick: u64, 
         wake_chunk_xy(mut f, x, y)
         return
     }
+    // Dedicated pyrotechnic recipes own these fuels, including fuse timing.
+    if m == MAT_FUSE || m == MAT_THERMITE { return }
     let ignition = BURN_IGNITE[m.to_u64()]
     if ignition == 0 { return }
     let flags = a[OFF_FLAGS + i]
@@ -478,7 +480,8 @@ priv fn burn_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, tick: u64, 
         return
     }
     f[b] -= 1
-    a[OFF_FLAGS + i] = flags | FLAG_BURNING
+    // This packet has spent its oxygen. Skip chemical ignition this tick.
+    a[OFF_FLAGS + i] = flags | FLAG_BURNING | FLAG_REACTED
     let fuel = if store < 500i32 { store } else { 500i32 }
     let remaining = store - fuel
     t[OFF_STORE + i] = remaining

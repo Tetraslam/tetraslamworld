@@ -306,3 +306,30 @@ test "falling water sheet stays contiguous and conserves mass" {
     }
     assert passed
 }
+
+test "one tick spends one wood oxygen and one fire life" {
+    let passed = physics_case() { mut a, mut t, mut f, mut s =>
+        place_cell(mut a, mut t, mut f, 20, 4, MAT_WOOD, 0, 8000)
+        alchemy_step(mut a, mut t, mut f, mut s)
+        assert f[OFF_O2 + CW + 5] == 79 && f[HDR_SND_FIRE] == 1
+        clear_world(mut a, mut t, mut f, mut s, 7)
+        place_cell(mut a, mut t, mut f, 32, 32, MAT_FIRE, 0, 0)
+        assert get_life(a, 32 * W + 32) == 36
+        alchemy_step(mut a, mut t, mut f, mut s)
+        for i in 0..N {
+            if a[i] == MAT_FIRE { return get_life(a, i) == 35 }
+        }
+        false
+    }
+    assert passed
+}
+
+test "thermal fuel guard leaves fuse countdown to pyrotechnics" {
+    let passed = physics_case() { mut a, mut t, mut f, mut s =>
+        place_cell(mut a, mut t, mut f, 4, 4, MAT_FUSE, 0, 8000)
+        alchemy_step(mut a, mut t, mut f, mut s)
+        assert get_life(a, 4 * W + 4) == 4 && f[HDR_SND_FIRE] == 1
+        f[OFF_O2 + CW + 1] == 80
+    }
+    assert passed
+}

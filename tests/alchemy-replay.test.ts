@@ -1,5 +1,8 @@
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 import {
+  BLANK_VESSEL_PRESET_ID,
   ByteWriter,
   decodeBase64Url,
   decodeReplayBinary,
@@ -18,6 +21,10 @@ import {
   replayRecordingAtTick,
   validateReplayRecording,
 } from "../src/lib/alchemy/replay";
+import {
+  type AlchemyWasmBridge,
+  instantiateAlchemyWasm,
+} from "../src/lib/alchemy/wasm-bridge";
 
 const OP_BRUSH = 0x01;
 const OP_PARAM = 0x02;
@@ -481,6 +488,224 @@ describe("ReplayRecorder", () => {
       gravityY: 5,
       events: [],
     });
+  });
+
+  test("BLANK_VESSEL_PRESET_ID is the blank vessel preset", () => {
+    expect(BLANK_VESSEL_PRESET_ID).toBe(11);
+  });
+
+  test("recordClear keeps cumulative events while syncClear restarts at tick 0", () => {
+    const recorder = new ReplayRecorder();
+    recorder.start(3, 0xa1c40001, 2950, 45, 100);
+    recorder.recordBrush(30, 240, 120, 270, 150, 6, 1, 0);
+    recorder.recordClear(30);
+
+    // recordClear keeps the pre-clear timeline intact and monotonic.
+    const before = recorder.snapshot(30);
+    expect(before.presetId).toBe(3);
+    expect(before.events.map((event) => event.tick)).toEqual([30, 30]);
+    expect(recorder.getLastTick()).toBe(30);
+
+    recorder.syncClear(0xa1c40001, 2950, 45, 100);
+    expect(recorder.isStarted()).toBe(true);
+    expect(recorder.getEventCount()).toBe(0);
+    expect(recorder.getLastTick()).toBe(0);
+    expect(recorder.getDropped()).toBe(0);
+
+    // Post-clear events land at their own ticks, not clamped to the old 30.
+    recorder.recordBrush(5, 240, 120, 270, 150, 6, 1, 0);
+    expect(recorder.getLastTick()).toBe(5);
+    expect(recorder.snapshot(15)).toEqual({
+      version: 1,
+      presetId: BLANK_VESSEL_PRESET_ID,
+      seed: 0xa1c40001,
+      endTick: 15,
+      ambientDk: 2950,
+      sun: 45,
+      gravityY: 100,
+      events: [
+        {
+          type: "brush",
+          tick: 5,
+          x0: 240,
+          y0: 120,
+          x1: 270,
+          y1: 150,
+          radius: 6,
+          mat: 1,
+          mode: 0,
+        },
+      ],
+    });
+  });
+
+  test("syncPreset defaults to the live seed and tracked params", () => {
+    const recorder = new ReplayRecorder();
+    recorder.start(4, 777, 1000, 20, 5);
+    recorder.recordParam(3, 0, 3300);
+    recorder.recordParam(4, 1, 85);
+    recorder.recordParam(5, 2, -40);
+    recorder.recordClear(30);
+    recorder.recordBrush(30, 1, 2, 3, 4, 5, 1, 0);
+
+    recorder.syncPreset(2);
+    expect(recorder.isStarted()).toBe(true);
+    expect(recorder.getEventCount()).toBe(0);
+    expect(recorder.getLastTick()).toBe(0);
+    expect(recorder.snapshot(12)).toEqual({
+      version: 1,
+      presetId: 2,
+      seed: 777,
+      endTick: 12,
+      ambientDk: 3300,
+      sun: 85,
+      gravityY: -40,
+      events: [],
+    });
+
+    recorder.recordParam(4, 0, 2500);
+    expect(recorder.getLastTick()).toBe(4);
+  });
+
+  test("recordParam tracks the clamped value for later sync calls", () => {
+    const recorder = new ReplayRecorder();
+    recorder.start(4, 777, 1000, 20, 5);
+    recorder.recordParam(1, 0, 70000);
+    recorder.recordParam(2, 1, -10);
+    recorder.recordParam(3, 2, I32_MAX + 1);
+    recorder.recordParam(4, 2, -42.6);
+
+    recorder.syncPreset(6);
+    expect(recorder.snapshot(10)).toEqual({
+      version: 1,
+      presetId: 6,
+      seed: 777,
+      endTick: 10,
+      ambientDk: 65535,
+      sun: 0,
+      gravityY: -43,
+      events: [],
+    });
+
+    // syncClear with omitted args also inherits the tracked live params.
+    recorder.recordParam(2, 0, 3000);
+    recorder.syncClear();
+    expect(recorder.snapshot(6)).toEqual({
+      version: 1,
+      presetId: BLANK_VESSEL_PRESET_ID,
+      seed: 777,
+      endTick: 6,
+      ambientDk: 3000,
+      sun: 0,
+      gravityY: -43,
+      events: [],
+    });
+  });
+
+  test("syncPreset and syncClear on an unstarted recorder use blank defaults", () => {
+    const preset = new ReplayRecorder();
+    preset.syncPreset(5);
+    expect(preset.isStarted()).toBe(true);
+    expect(preset.getLastTick()).toBe(0);
+    expect(preset.snapshot(10)).toEqual({
+      version: 1,
+      presetId: 5,
+      seed: 0,
+      endTick: 10,
+      ambientDk: 2950,
+      sun: 50,
+      gravityY: 0,
+      events: [],
+    });
+
+    const cleared = new ReplayRecorder();
+    cleared.syncClear();
+    expect(cleared.isStarted()).toBe(true);
+    expect(cleared.snapshot(0)).toEqual({
+      version: 1,
+      presetId: BLANK_VESSEL_PRESET_ID,
+      seed: 0,
+      endTick: 0,
+      ambientDk: 2950,
+      sun: 50,
+      gravityY: 0,
+      events: [],
+    });
+
+    // Explicit args override the defaults even when not started.
+    const explicit = new ReplayRecorder();
+    explicit.syncClear(9, 3200, 60, -12);
+    expect(explicit.snapshot(3)).toEqual({
+      version: 1,
+      presetId: BLANK_VESSEL_PRESET_ID,
+      seed: 9,
+      endTick: 3,
+      ambientDk: 3200,
+      sun: 60,
+      gravityY: -12,
+      events: [],
+    });
+
+    // clear() resets the tracked live params back to the blank defaults.
+    const reset = new ReplayRecorder();
+    reset.start(4, 777, 1000, 20, 5);
+    reset.recordParam(1, 0, 3300);
+    reset.recordParam(2, 1, 85);
+    reset.recordParam(3, 2, -40);
+    reset.clear();
+    expect(reset.isStarted()).toBe(false);
+    reset.syncPreset(3);
+    expect(reset.snapshot(8)).toEqual({
+      version: 1,
+      presetId: 3,
+      seed: 0,
+      endTick: 8,
+      ambientDk: 2950,
+      sun: 50,
+      gravityY: 0,
+      events: [],
+    });
+  });
+
+  test("recordParam at MAX_COMMANDS drops without updating tracked params", () => {
+    const recorder = new ReplayRecorder();
+    recorder.start(4, 777, 1000, 20, 5);
+    recorder.recordParam(1, 0, 3300);
+    for (
+      let i = recorder.getEventCount();
+      i < REPLAY_LIMITS.MAX_COMMANDS;
+      i += 1
+    ) {
+      recorder.recordClear(1);
+    }
+    expect(recorder.isFull()).toBe(true);
+    recorder.recordParam(2, 0, 5000);
+    expect(recorder.getDropped()).toBe(1);
+    recorder.syncPreset(2);
+    expect(recorder.snapshot(0).ambientDk).toBe(3300);
+  });
+
+  test("sync methods validate through start() and leave state intact on failure", () => {
+    const recorder = new ReplayRecorder();
+    recorder.start(4, 777, 1000, 20, 5);
+    recorder.recordClear(30);
+    expect(() => recorder.syncPreset(12)).toThrow(
+      /alch: presetId must be an integer in \[0, 11\]/,
+    );
+    expect(() => recorder.syncPreset(1, -1)).toThrow(/seed/);
+    expect(() => recorder.syncPreset(1, undefined, 70000)).toThrow(/ambientDk/);
+    expect(() => recorder.syncPreset(1, undefined, undefined, -1)).toThrow(
+      /sun/,
+    );
+    expect(() =>
+      recorder.syncPreset(1, undefined, undefined, undefined, I32_MAX + 1),
+    ).toThrow(/gravityY/);
+    expect(() => recorder.syncClear(Number.NaN)).toThrow(/seed/);
+
+    // Failed sync calls do not restart or clear the live recording.
+    expect(recorder.getEventCount()).toBe(1);
+    expect(recorder.getLastTick()).toBe(30);
+    expect(recorder.snapshot(30).presetId).toBe(4);
   });
 });
 
@@ -2685,5 +2910,133 @@ describe("ReplayRunner isolation and replayRecordingAtTick", () => {
       endTick: 5,
       events: [],
     });
+  });
+});
+
+const REAL_ALCHEMY_WASM_PATH = fileURLToPath(
+  new URL("../public/alchemy/alchemy.wasm", import.meta.url),
+);
+
+async function loadRealAlchemyWasmBytes(): Promise<Uint8Array | null> {
+  try {
+    const bytes = await readFile(REAL_ALCHEMY_WASM_PATH);
+    return bytes.byteLength > 0 ? new Uint8Array(bytes) : null;
+  } catch {
+    // Missing built artifact; the regression test skips itself.
+    return null;
+  }
+}
+
+describe("syncClear replay against the real wasm engine", () => {
+  test("clear then brush replays bit-exactly through binary, hash, and json codecs", async (ctx) => {
+    const wasmBytes = await loadRealAlchemyWasmBytes();
+    if (wasmBytes === null) {
+      ctx.skip();
+      return;
+    }
+
+    const SEED = 0xa1c40001;
+    const AMBIENT_DK = 2950;
+    const SUN = 45;
+    const GRAVITY_Y = 100;
+
+    const bridges: AlchemyWasmBridge[] = [];
+    try {
+      const live = await instantiateAlchemyWasm(wasmBytes);
+      bridges.push(live);
+      const recorder = new ReplayRecorder();
+
+      live.init(SEED, 0);
+      live.setAmbientTemp(AMBIENT_DK);
+      live.setSunIntensity(SUN);
+      live.setGravity(GRAVITY_Y);
+      recorder.start(0, SEED, AMBIENT_DK, SUN, GRAVITY_Y);
+
+      for (let i = 0; i < 30; i += 1) {
+        live.step();
+      }
+      expect(live.getTelemetry().tick).toBe(30);
+
+      // Clear the vessel: the engine resets its tick to 0 and the recorder
+      // must restart its timeline at tick 0 as well.
+      live.loadPreset(BLANK_VESSEL_PRESET_ID, SEED);
+      live.setAmbientTemp(AMBIENT_DK);
+      live.setSunIntensity(SUN);
+      live.setGravity(GRAVITY_Y);
+      recorder.syncClear(SEED, AMBIENT_DK, SUN, GRAVITY_Y);
+      expect(live.getTelemetry().tick).toBe(0);
+
+      for (let i = 0; i < 5; i += 1) {
+        live.step();
+      }
+      expect(live.getTelemetry().tick).toBe(5);
+
+      live.brush(240, 120, 270, 150, 6, 1, 0);
+      recorder.recordBrush(
+        live.getTelemetry().tick,
+        240,
+        120,
+        270,
+        150,
+        6,
+        1,
+        0,
+      );
+
+      for (let i = 0; i < 10; i += 1) {
+        live.step();
+      }
+      expect(live.getTelemetry().tick).toBe(15);
+
+      const snapshot = recorder.snapshot(live.getTelemetry().tick);
+      expect(snapshot.presetId).toBe(BLANK_VESSEL_PRESET_ID);
+      expect(snapshot.seed).toBe(SEED);
+      expect(snapshot.endTick).toBe(15);
+      expect(snapshot.ambientDk).toBe(AMBIENT_DK);
+      expect(snapshot.sun).toBe(SUN);
+      expect(snapshot.gravityY).toBe(GRAVITY_Y);
+      expect(snapshot.events).toEqual([
+        {
+          type: "brush",
+          tick: 5,
+          x0: 240,
+          y0: 120,
+          x1: 270,
+          y1: 150,
+          radius: 6,
+          mat: 1,
+          mode: 0,
+        },
+      ]);
+
+      const binaryDecoded = decodeReplayBinary(encodeReplayBinary(snapshot));
+      const hashDecoded = await decodeReplayHash(
+        await encodeReplayHash(snapshot),
+      );
+      const jsonDecoded = importReplayJson(exportReplayJson(snapshot));
+      expect(binaryDecoded).toEqual(snapshot);
+      expect(hashDecoded).toEqual(snapshot);
+      expect(jsonDecoded).toEqual(snapshot);
+
+      const liveChecksum = live.checksum();
+      const liveChecksumHex = live.checksumHex();
+      expect(liveChecksumHex).toMatch(/^[0-9a-f]{16}$/);
+      expect(liveChecksumHex).not.toBe("0000000000000000");
+
+      for (const decoded of [binaryDecoded, hashDecoded, jsonDecoded]) {
+        const replay = await instantiateAlchemyWasm(wasmBytes);
+        bridges.push(replay);
+        const runner = new ReplayRunner(decoded, replay);
+        await runner.seekTo(decoded.endTick);
+        expect(runner.getTick()).toBe(15);
+        expect(replay.checksum()).toEqual(liveChecksum);
+        expect(replay.checksumHex()).toBe(liveChecksumHex);
+        expect(replay.getTelemetry().tick).toBe(15);
+      }
+    } finally {
+      for (const bridge of bridges) {
+        bridge.dispose();
+      }
+    }
   });
 });

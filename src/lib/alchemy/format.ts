@@ -14,7 +14,7 @@
  * - Charge is a signed byte in 0.1 V quanta: raw 128 (biased) = 0 V, so the
  *   signed range [-128, 127] covers -12.80 V .. +12.70 V.
  * - Light channels are 12-bit 0..4095, scaled to 8-bit 0..255.
- * - Mass is an integer unit count printed in a 6-digit zero-padded field.
+ * - Mass is an integer unit count printed in a 6-digit space-padded field.
  * - Checksums are two i32 words (lo, hi) printed high word first, i.e.
  *   hex of (hi << 32) | lo, 16 lowercase digits. BigInt is avoided because
  *   the project targets ES2017.
@@ -176,14 +176,14 @@ export function formatTempKelvin(tempDk: number): string {
   return `${formatFixedUnits(deciKelvin, 1, "auto")} K`;
 }
 
-/** 2950 dK -> "+21.9 C"; explicit sign, half-away-from-zero rounding. */
+/** 2950 dK -> "+21.9 °C"; explicit sign, half-away-from-zero rounding. */
 export function formatTempCelsius(tempDk: number): string {
   const centiCelsius = toInt(tempDk * 10) - ZERO_CELSIUS_CENTI_KELVIN;
   const tenthsCelsius = roundHalfAway(centiCelsius, 10);
-  return `${formatFixedUnits(tenthsCelsius, 1, "always")} C`;
+  return `${formatFixedUnits(tenthsCelsius, 1, "always")} °C`;
 }
 
-/** 2950 dK -> "295.0 K / +21.9 C" for the 20-character probe cell. */
+/** 2950 dK -> "295.0 K / +21.9 °C" for the 20-character probe cell. */
 export function formatTempPair(tempDk: number): string {
   return `${formatTempKelvin(tempDk)} / ${formatTempCelsius(tempDk)}`;
 }
@@ -207,12 +207,12 @@ export function formatLightRgb(r: number, g: number, b: number): string {
   return `${lightChannelToByte(r)},${lightChannelToByte(g)},${lightChannelToByte(b)}`;
 }
 
-/** 24 -> "000024 u"; clamped to 0..999999 and zero-padded to 6 digits. */
+/** 24 -> "    24 u"; clamped to 0..999999 and space-padded to 6 digits. */
 export function formatMass(mass: number): string {
   const safe = Number.isNaN(mass) ? 0 : Math.min(MASS_MAX, Math.max(0, mass));
   const rounded = Math.round(safe);
   const clamped = Math.min(MASS_MAX, Math.max(0, rounded));
-  return `${String(clamped).padStart(MASS_DIGITS, "0")} u`;
+  return `${String(clamped).padStart(MASS_DIGITS, " ")} u`;
 }
 
 /**

@@ -148,7 +148,7 @@ pub fn step_reactions(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: 
         let p = fields_i32[OFF_PRESSURE + b]
         if p >= 96 || p <= -96 { shocks[b >> 6] = shocks[b >> 6] | (1u64 << (b & 63)) }
     }
-    for pass in 0u64..3 {
+    for pass in 0u64..2 {
         for c in 0..CHN {
             if active[c] == 0 { continue }
             let start = (c / CHW * W + c % CHW) * CHUNK
@@ -160,13 +160,10 @@ pub fn step_reactions(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: 
                     if pass == 0 {
                         if i % W + 1 < W && rx_contact(mut cells_u8, mut cells_i32, mut fields_i32, i, i + 1) { continue }
                         if i + W < N && rx_contact(mut cells_u8, mut cells_i32, mut fields_i32, i, i + W) { continue }
-                    } else if pass == 1 {
+                    } else {
                         let b = rx_block(i)
                         let shock = (shocks[b >> 6] & (1u64 << (b & 63))) != 0
                         rx_unary(mut cells_u8, mut cells_i32, mut fields_i32, i, tick, seed, shock)
-                    } else if m == MAT_SMOKE || (m >= MAT_FIRE && m <= MAT_LIGHTNING) || m == MAT_SPARK {
-                        let roll = hash_cell(seed, tick, i % W, i / W, 0xDECA)
-                        if rx_burn(mut cells_u8, mut cells_i32, mut fields_i32, i, roll) { continue }
                     }
                 }
             }
@@ -390,9 +387,8 @@ priv fn rx_thermal(mut u: [u8], mut t: [i32], mut f: [i32], i: u64) -> bool {
     false
 }
 
-// --- Combustion and burn-product decay (rx_burn) ---
-// Reached from rx_unary for flammable materials and hydrogen, and from the
-// late pass for smoke, fire..lightning and spark. Each commit debits a finite
+// --- Ignition (thermo owns burn-product decay, electricity owns lightning) ---
+// Reached from rx_unary for unreacted fuels. Each commit debits a finite
 // oxygen resource (an explicit O2 packet for hydrogen, OFF_O2 otherwise),
 // conserves packet mass, marks via rx_write, and reports its sound slot.
 
@@ -517,34 +513,6 @@ priv fn rx_burn_solid(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32
     true
 }
 
-// Transient burn products count down their life lane. Pure decrement wakes the
-// chunk (so the countdown cannot freeze) without counting a reaction; expiry
-// converts fire->smoke, ember->ash, and leaves CO2 for spent packets carrying mass.
-priv fn rx_burn_decay(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32) -> bool {
-    if i >= N { return false }
-    let m = u[i]
-    if m != MAT_SMOKE && m != MAT_SPARK && (m < MAT_FIRE || m > MAT_LIGHTNING) { return false }
-    let life = u[OFF_LIFE + i]
-    if life > 1u8 {
-        u[OFF_LIFE + i] = life - 1u8
-        rx_mark(mut u, mut f, i)
-        return true
-    }
-    let hot = t[i]
-    let cool = (roll % 41u32).to_i32()
-    let product: u8 = if m == MAT_FIRE { MAT_SMOKE } else if m == MAT_EMBER { MAT_ASH } else if u[OFF_MASS + i] > 0 { MAT_CARBON_DIOXIDE } else { MAT_AIR }
-    let ptemp: i32 = if product == MAT_SMOKE {
-        std.num.clamp(std.num.min(hot, 3600 - cool), MIN_TEMP, MAX_TEMP)
-    } else if product == MAT_ASH {
-        std.num.clamp(std.num.min(hot, 3200 - cool), MIN_TEMP, MAX_TEMP)
-    } else {
-        std.num.clamp(hot, MIN_TEMP, MAX_TEMP)
-    }
-    rx_write(mut u, mut t, mut f, i, product, ptemp)
-    rx_event(mut f, 0)
-    true
-}
-
 priv fn rx_burn(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32) -> bool {
     if i >= N || !rx_free(u, i) { return false }
     let m = u[i]
@@ -554,9 +522,6 @@ priv fn rx_burn(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32) -> b
     }
     if m == MAT_SAWDUST || m == MAT_WOOD || m == MAT_COAL || m == MAT_SULFUR {
         return rx_burn_solid(mut u, mut t, mut f, i, roll)
-    }
-    if m == MAT_SMOKE || (m >= MAT_FIRE && m <= MAT_LIGHTNING) || m == MAT_SPARK {
-        return rx_burn_decay(mut u, mut t, mut f, i, roll)
     }
     false
 }
@@ -784,7 +749,7 @@ priv fn rx_chem(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, j: u64) -> bool
 
 // --- Pyrotechnics: explosives only (gunpowder 65, thermite 66,
 // nitroglycerin 67, dynamite 68, fuse 69, firework 70, flash powder 72).
-// Ordinary combustion and burn-product decay remain in rx_burn.
+// Ordinary chemical ignition remains in rx_burn.
 
 priv const RX_PYRO_SHOCK: i32 = 96
 priv const RX_PYRO_BLAST_R_MAX: i32 = 4

@@ -68,7 +68,9 @@ export function SpecimenTray({
   const inputRef = searchInputRef ?? internalRef;
   const idPrefix = useId();
   const panelId = `${idPrefix}-panel`;
+  const listboxId = `${idPrefix}-listbox`;
   const tabId = (familyId: MaterialFamilyId) => `${idPrefix}-tab-${familyId}`;
+  const optionId = (matId: number) => `${idPrefix}-opt-${matId}`;
 
   const activeId = getMaterial(activeMatId).id;
 
@@ -85,6 +87,7 @@ export function SpecimenTray({
   const chipRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const trimmed = query.trim();
+  const isSearching = trimmed.length > 0;
 
   const results: readonly MaterialSpec[] = useMemo(
     () =>
@@ -93,6 +96,13 @@ export function SpecimenTray({
         : getMaterialsByFamily(family),
     [family, trimmed],
   );
+
+  const activeSearchIndex =
+    isSearching && results.length > 0
+      ? Math.min(Math.max(focusIndex, 0), results.length - 1)
+      : -1;
+  const activeSearchMat =
+    activeSearchIndex >= 0 ? (results[activeSearchIndex] ?? null) : null;
 
   const familyMeta = useMemo(
     () =>
@@ -198,7 +208,9 @@ export function SpecimenTray({
         if (results.length > 0) {
           event.preventDefault();
           event.stopPropagation();
-          setFocusIndex((index) => Math.min(results.length - 1, index + 1));
+          const nextIndex = Math.min(results.length - 1, focusIndex + 1);
+          setFocusIndex(nextIndex);
+          chipRefs.current[nextIndex]?.scrollIntoView?.({ block: "nearest" });
         }
         return;
       }
@@ -206,7 +218,9 @@ export function SpecimenTray({
         if (results.length > 0) {
           event.preventDefault();
           event.stopPropagation();
-          setFocusIndex((index) => Math.max(0, index - 1));
+          const nextIndex = Math.max(0, focusIndex - 1);
+          setFocusIndex(nextIndex);
+          chipRefs.current[nextIndex]?.scrollIntoView?.({ block: "nearest" });
         }
         return;
       }
@@ -278,7 +292,9 @@ export function SpecimenTray({
     [results.length],
   );
 
-  const shownMat = getMaterial(previewId ?? activeId);
+  const shownMat = getMaterial(
+    previewId ?? (activeSearchMat ? activeSearchMat.id : activeId),
+  );
 
   return (
     <div className={styles.tray}>
@@ -328,6 +344,10 @@ export function SpecimenTray({
             value={query}
             placeholder="/ search 120 specimens"
             aria-label="search specimens"
+            aria-controls={results.length > 0 ? listboxId : undefined}
+            aria-activedescendant={
+              activeSearchMat ? optionId(activeSearchMat.id) : undefined
+            }
             autoComplete="off"
             spellCheck={false}
             onChange={(event) => handleSearchChange(event.target.value)}
@@ -355,7 +375,7 @@ export function SpecimenTray({
         aria-label="specimen families"
       >
         {MATERIAL_FAMILIES.map((fam, index) => {
-          const selected = family === fam.id;
+          const selected = !isSearching && family === fam.id;
           return (
             <button
               type="button"
@@ -364,7 +384,7 @@ export function SpecimenTray({
               id={tabId(fam.id)}
               aria-selected={selected}
               aria-controls={panelId}
-              tabIndex={selected ? 0 : -1}
+              tabIndex={family === fam.id ? 0 : -1}
               className={styles.familyTab}
               data-active={selected ? "true" : undefined}
               ref={(element) => {
@@ -380,7 +400,24 @@ export function SpecimenTray({
         })}
       </div>
 
-      <div id={panelId} role="tabpanel" aria-labelledby={tabId(family)}>
+      <div
+        id={panelId}
+        role="tabpanel"
+        aria-label={isSearching ? "search results" : undefined}
+        aria-labelledby={isSearching ? undefined : tabId(family)}
+      >
+        {isSearching ? (
+          // biome-ignore lint/a11y/useSemanticElements: search status banner is a block-level counter, not a form output
+          <div
+            className={styles.searchMatchBanner}
+            role="status"
+            aria-live="polite"
+          >
+            {results.length === 1
+              ? "1 match across all families"
+              : `${results.length} matches across all families`}
+          </div>
+        ) : null}
         {results.length === 0 ? (
           <p className={styles.specimenDesc}>
             {`no specimens match "${trimmed}"`}
@@ -389,22 +426,26 @@ export function SpecimenTray({
           <div
             className={styles.specimenGrid}
             role="listbox"
+            id={listboxId}
             aria-label={
-              trimmed.length > 0
+              isSearching
                 ? `search results for ${trimmed}`
                 : `${familyMeta.name} specimens`
             }
           >
             {results.map((mat, index) => {
-              const isActive = mat.id === activeId;
+              const isSelected = mat.id === activeId;
+              const isSearchActive = isSearching && index === activeSearchIndex;
+              const isHighlighted = isSearching ? isSearchActive : isSelected;
               return (
                 <button
                   type="button"
                   role="option"
                   key={mat.id}
+                  id={optionId(mat.id)}
                   className={styles.specimenChip}
-                  aria-selected={isActive}
-                  data-active={isActive ? "true" : undefined}
+                  aria-selected={isHighlighted}
+                  data-active={isHighlighted ? "true" : undefined}
                   data-mat-id={mat.id}
                   tabIndex={index === focusIndex ? 0 : -1}
                   ref={(element) => {

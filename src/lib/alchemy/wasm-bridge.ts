@@ -78,6 +78,8 @@ export interface TelemetrySnapshot {
   version: number;
   wasmByteLength: number;
   wasmGzipEstimate: number;
+  wasmBrotliEstimate: number;
+  wasmTransferBytes: number;
 }
 
 /**
@@ -199,7 +201,11 @@ const REQUIRED_WASM_EXPORTS = [
 const AUDIO_CHANNEL_COUNT = 10;
 const MIN_TEMP_DK = 50;
 const MAX_TEMP_DK = 80000;
-const GZIP_ESTIMATE_RATIO = 0.38;
+// Measured on the built artifact: 424658 raw bytes compress to 102826 (gzip)
+// and 75082 (brotli). Ratios are kept exact so estimates scale off the real
+// artifact rather than a rounded guess.
+const MEASURED_GZIP_RATIO = 102826 / 424658;
+const MEASURED_BROTLI_RATIO = 75082 / 424658;
 const U64_MASK_LO = BigInt(0xffffffff);
 const U64_SHIFT_HI = BigInt(32);
 
@@ -211,10 +217,17 @@ function toI32(value: number): number {
   return Number.isFinite(value) ? Math.trunc(value) | 0 : 0;
 }
 
-function toSeedBigInt(seed: number): bigint {
+function toSeedBigInt(seed: number | bigint): bigint {
   // ES2017 target: BigInt literals ("0n") are forbidden; call BigInt() instead.
-  // `NaN >>> 0` and `Infinity >>> 0` are both 0, so this is total.
-  return BigInt(seed >>> 0);
+  // Preserve the full u64 seed: `seed >>> 0` would truncate to 32 bits and
+  // collapse seeds that differ only above 2**32.
+  if (typeof seed === "bigint") {
+    return BigInt.asUintN(64, seed);
+  }
+  if (!Number.isFinite(seed)) {
+    return BigInt(0);
+  }
+  return BigInt.asUintN(64, BigInt(Math.trunc(seed)));
 }
 
 function clampInt(value: number, min: number, max: number): number {
@@ -232,7 +245,53 @@ function clampInt(value: number, min: number, max: number): number {
 }
 
 function estimateGzip(sizeBytes: number): number {
-  return sizeBytes > 0 ? Math.round(sizeBytes * GZIP_ESTIMATE_RATIO) : 0;
+  return sizeBytes > 0 ? Math.round(sizeBytes * MEASURED_GZIP_RATIO) : 0;
+}
+
+function estimateBrotli(sizeBytes: number): number {
+  return sizeBytes > 0 ? Math.round(sizeBytes * MEASURED_BROTLI_RATIO) : 0;
+}
+
+/**
+ * Reads the browser's measured encoded transfer size for the WASM resource.
+ * Returns 0 when the Resource Timing API is unavailable, no entry matches, or
+ * the encoded size is not strictly smaller than the decoded byte length (which
+ * happens when the response was uncompressed or CORS hid the real size).
+ */
+function readEncodedTransferBytes(
+  url: string,
+  responseUrl: string,
+  rawByteLength: number,
+): number {
+  if (
+    typeof performance === "undefined" ||
+    typeof performance.getEntriesByType !== "function"
+  ) {
+    return 0;
+  }
+  const entries = performance.getEntriesByType("resource");
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i] as PerformanceResourceTiming;
+    const name = entry.name;
+    const matches =
+      (responseUrl.length > 0 && name === responseUrl) ||
+      name === url ||
+      (url.startsWith("/") && name.endsWith(url));
+    if (!matches) {
+      continue;
+    }
+    const encoded = entry.encodedBodySize;
+    if (
+      typeof encoded === "number" &&
+      Number.isFinite(encoded) &&
+      encoded > 0 &&
+      (rawByteLength === 0 || encoded < rawByteLength)
+    ) {
+      return Math.floor(encoded);
+    }
+    return 0;
+  }
+  return 0;
 }
 
 /**
@@ -249,6 +308,8 @@ export class AlchemyWasmBridge {
 
   readonly wasmByteLength: number;
   readonly wasmGzipEstimate: number;
+  readonly wasmBrotliEstimate: number;
+  readonly wasmTransferBytes: number;
 
   private cellsU8Ptr = 0;
   private cellsI32Ptr = 0;
@@ -266,6 +327,8 @@ export class AlchemyWasmBridge {
     instance: WebAssembly.Instance,
     wasmByteLength = 0,
     wasmGzipEstimate?: number,
+    wasmBrotliEstimate?: number,
+    wasmTransferBytes = 0,
   ) {
     const rawExports = instance.exports;
     const missing: string[] = [];
@@ -294,6 +357,15 @@ export class AlchemyWasmBridge {
       typeof wasmGzipEstimate === "number" && Number.isFinite(wasmGzipEstimate)
         ? Math.max(0, Math.round(wasmGzipEstimate))
         : estimateGzip(this.wasmByteLength);
+    this.wasmBrotliEstimate =
+      typeof wasmBrotliEstimate === "number" &&
+      Number.isFinite(wasmBrotliEstimate)
+        ? Math.max(0, Math.round(wasmBrotliEstimate))
+        : estimateBrotli(this.wasmByteLength);
+    this.wasmTransferBytes =
+      Number.isFinite(wasmTransferBytes) && wasmTransferBytes > 0
+        ? Math.floor(wasmTransferBytes)
+        : 0;
 
     try {
       const ctors = this.wasm.__wasm_call_ctors;
@@ -428,7 +500,7 @@ export class AlchemyWasmBridge {
     return this.rebuildViews(buffer);
   }
 
-  init(seed: number, presetId: number): number {
+  init(seed: number | bigint, presetId: number): number {
     this.liveViews();
     return this.wasm.alchemy_init(
       this.cellsU8Ptr,
@@ -571,7 +643,7 @@ export class AlchemyWasmBridge {
     return formatChecksumHex(lo, hi);
   }
 
-  loadPreset(presetId: number, seed: number): number {
+  loadPreset(presetId: number, seed: number | bigint): number {
     this.liveViews();
     return this.wasm.alchemy_preset(
       this.cellsU8Ptr,
@@ -614,6 +686,8 @@ export class AlchemyWasmBridge {
       version: fields[HEADER_SLOTS.VERSION] >>> 0,
       wasmByteLength: this.wasmByteLength,
       wasmGzipEstimate: this.wasmGzipEstimate,
+      wasmBrotliEstimate: this.wasmBrotliEstimate,
+      wasmTransferBytes: this.wasmTransferBytes,
     };
   }
 
@@ -772,6 +846,7 @@ export async function loadAlchemyWasm(
     ? bytes.byteLength
     : parseContentLength(response);
   const gzipEstimate = estimateGzip(wasmByteLength);
+  const brotliEstimate = estimateBrotli(wasmByteLength);
   const contentEncoding = response.headers?.get("content-encoding") ?? "";
   const contentLength = parseContentLength(response);
   const compressedTransfer =
@@ -780,11 +855,16 @@ export async function loadAlchemyWasm(
     contentLength <= wasmByteLength
       ? contentLength
       : 0;
+  const measuredTransfer =
+    readEncodedTransferBytes(url, response.url ?? "", wasmByteLength) ||
+    compressedTransfer;
 
   return new AlchemyWasmBridge(
     instance,
     wasmByteLength,
-    compressedTransfer > 0 ? compressedTransfer : gzipEstimate,
+    gzipEstimate,
+    brotliEstimate,
+    measuredTransfer,
   );
 }
 
@@ -810,5 +890,7 @@ export async function instantiateAlchemyWasm(
     result.instance,
     source.byteLength,
     estimateGzip(source.byteLength),
+    estimateBrotli(source.byteLength),
+    0,
   );
 }

@@ -987,6 +987,20 @@ describe("SpecimenTray", () => {
     expect(
       screen.getByRole("listbox", { name: "search results for gold" }),
     ).not.toBeNull();
+
+    const tabs = screen.getAllByRole("tab");
+    expect(
+      tabs.some((tab) => tab.getAttribute("aria-selected") === "true"),
+    ).toBe(false);
+    expect(tabs.some((tab) => tab.getAttribute("data-active") === "true")).toBe(
+      false,
+    );
+    expect(screen.getByRole("status").textContent).toBe(
+      "5 matches across all families",
+    );
+    expect(options[0].getAttribute("data-active")).toBe("true");
+    expect(options[0].id).not.toBe("");
+    expect(input.getAttribute("aria-activedescendant")).toBe(options[0].id);
   });
 
   test("a uniquely matching query leaves a single option", () => {
@@ -1000,6 +1014,11 @@ describe("SpecimenTray", () => {
     expect(
       container.querySelector('[role="option"][data-mat-id="51"]'),
     ).not.toBeNull();
+    expect(screen.getByRole("status").textContent).toBe(
+      "1 match across all families",
+    );
+    expect(options[0].getAttribute("data-active")).toBe("true");
+    expect(input.getAttribute("aria-activedescendant")).toBe(options[0].id);
   });
 
   test("shows an empty message when nothing matches", () => {
@@ -1131,9 +1150,21 @@ describe("SpecimenTray", () => {
     const options = screen.getAllByRole("option");
     expect(options).toHaveLength(5);
     expect(options[0].getAttribute("data-mat-id")).toBe("51");
+    expect(options[0].getAttribute("data-active")).toBe("true");
+    expect(input.getAttribute("aria-activedescendant")).toBe(options[0].id);
 
     fireEvent.keyDown(input, { key: "ArrowDown" });
     expect(options[1].tabIndex).toBe(0);
+    expect(options[1].getAttribute("data-active")).toBe("true");
+    expect(options[0].getAttribute("data-active")).not.toBe("true");
+    expect(input.getAttribute("aria-activedescendant")).toBe(options[1].id);
+
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(options[0].getAttribute("data-active")).toBe("true");
+    expect(options[1].getAttribute("data-active")).not.toBe("true");
+    expect(input.getAttribute("aria-activedescendant")).toBe(options[0].id);
+
+    fireEvent.keyDown(input, { key: "ArrowDown" });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onSelectMat).toHaveBeenCalledTimes(1);
     expect(onSelectMat).toHaveBeenCalledWith(76);
@@ -1166,11 +1197,21 @@ describe("SpecimenTray", () => {
       name: "search specimens",
     }) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "gold" } });
+    expect(screen.getByRole("status").textContent).toBe(
+      "5 matches across all families",
+    );
     const clear = screen.getByRole("button", { name: "clear search" });
     fireEvent.click(clear);
     expect(input.value).toBe("");
     expect(document.activeElement).toBe(input);
     expect(screen.getAllByRole("option")).toHaveLength(12);
+    expect(screen.queryByRole("status")).toBeNull();
+    const selected = screen
+      .getAllByRole("tab")
+      .filter((tab) => tab.getAttribute("aria-selected") === "true");
+    expect(selected).toHaveLength(1);
+    expect(selected[0].textContent).toContain("metals");
+    expect(selected[0].getAttribute("data-active")).toBe("true");
   });
 
   test("slash is ignored while typing in a text field", () => {
@@ -1237,10 +1278,10 @@ function makeReading(overrides: Partial<InspectReading> = {}): InspectReading {
 
 describe("probe formatters", () => {
   test("formats temperature pairs in kelvin and celsius", () => {
-    expect(formatTempPair(2950)).toBe("295.0 K / +21.9 C");
-    expect(formatTempPair(0)).toBe("0.0 K / -273.2 C");
-    expect(formatTempPair(2731.5)).toBe("273.2 K / +0.0 C");
-    expect(formatTempPair(-100)).toBe("-10.0 K / -283.2 C");
+    expect(formatTempPair(2950)).toBe("295.0 K / +21.9 °C");
+    expect(formatTempPair(0)).toBe("0.0 K / -273.2 °C");
+    expect(formatTempPair(2731.5)).toBe("273.2 K / +0.0 °C");
+    expect(formatTempPair(-100)).toBe("-10.0 K / -283.2 °C");
   });
 
   test("formats pressure around standard atmosphere", () => {
@@ -1262,10 +1303,10 @@ describe("probe formatters", () => {
   });
 
   test("formats and clamps mass", () => {
-    expect(formatMass(24)).toBe("000024 u");
+    expect(formatMass(24)).toBe("    24 u");
     expect(formatMass(9999999)).toBe("999999 u");
-    expect(formatMass(-10)).toBe("000000 u");
-    expect(formatMass(Number.NaN)).toBe("000000 u");
+    expect(formatMass(-10)).toBe("     0 u");
+    expect(formatMass(Number.NaN)).toBe("     0 u");
   });
 
   test("formats checksums high word first as sixteen lowercase hex digits", () => {
@@ -1376,13 +1417,13 @@ describe("MicroscopeProbe", () => {
     const text = probe.textContent ?? "";
     expect(text).toContain("#051 AU gold");
     expect(text).toContain("metals");
-    expect(text).toContain("295.0 K / +21.9 C");
+    expect(text).toContain("295.0 K / +21.9 °C");
     expect(text).toContain("101.3 kPa");
     expect(text).toContain("+0.00 V");
     expect(text).toContain("000,000,000");
-    expect(text).toContain("000024 u");
+    expect(text).toContain("    24 u");
     expect(text).toContain(
-      "ch 012 · 000345 cells · 060 fps · tick 0001234 · chk 01234567",
+      "ch  12 ·    345 cells ·  60 fps · tick    1234 · chk 01234567",
     );
     const specimenSwatch = probe.querySelector('span[aria-hidden="true"]');
     expect(specimenSwatch).not.toBeNull();
@@ -1407,13 +1448,13 @@ describe("MicroscopeProbe", () => {
     const text = probe.textContent ?? "";
     expect(text).toContain("#000 air");
     expect(text).toContain("ambient");
-    expect(text).toContain("295.0 K / +21.9 C");
+    expect(text).toContain("295.0 K / +21.9 °C");
     expect(text).toContain("101.3 kPa");
     expect(text).toContain("+0.00 V");
     expect(text).toContain("000,000,000");
-    expect(text).toContain("000000 u");
+    expect(text).toContain("     0 u");
     expect(text).toContain(
-      "ch 000 · 000000 cells · 000 fps · tick 0000000 · chk 00000000",
+      "ch   0 ·      0 cells ·   0 fps · tick       0 · chk 00000000",
     );
   });
 
@@ -1433,11 +1474,11 @@ describe("MicroscopeProbe", () => {
     const text = probe.textContent ?? "";
     expect(text).toContain("#000 air");
     expect(text).toContain("ambient");
-    expect(text).toContain("295.0 K / +21.9 C");
+    expect(text).toContain("295.0 K / +21.9 °C");
     expect(text).toContain("101.3 kPa");
     expect(text).toContain("+0.00 V");
     expect(text).toContain("000,000,000");
-    expect(text).toContain("000000 u");
+    expect(text).toContain("     0 u");
     expect(text).toContain("chk deadbeef");
     expect(probe.querySelector('[title="deadbeef00000000"]')).not.toBeNull();
   });
@@ -1489,7 +1530,7 @@ describe("MicroscopeProbe", () => {
     expect(text).toContain("liquids");
     expect(text).toContain("000,000,255");
     expect(text).toContain(
-      "ch 002 · 000100 cells · 030 fps · tick 0000042 · chk 01234567",
+      "ch   2 ·    100 cells ·  30 fps · tick      42 · chk 01234567",
     );
     expect(probe.querySelector('[title="0123456789abcdef"]')).not.toBeNull();
   });
@@ -1502,9 +1543,9 @@ describe("LensLegendStrip", () => {
     expect(container.textContent).toBe("");
   });
 
-  test("renders scientific scale legends for lenses 1 through 5", () => {
+  test("renders truthful ramp legends with ticks and pips for lenses 1 through 4", () => {
     const legends: ReadonlyArray<{
-      lens: 1 | 2 | 3 | 4 | 5;
+      lens: 1 | 2 | 3 | 4;
       label: string;
       ticks: readonly string[];
       unit: string;
@@ -1512,32 +1553,26 @@ describe("LensLegendStrip", () => {
       {
         lens: 1,
         label: "thermal",
-        ticks: ["70 K", "295 K", "1500 K", "4000 K+"],
+        ticks: ["50 K", "295 K", "1500 K", "3500 K+"],
         unit: "blackbody",
       },
       {
         lens: 2,
         label: "pressure",
-        ticks: ["-kPa", "0 (101.3)", "+kPa"],
-        unit: "ΔP",
+        ticks: ["-kPa (teal)", "0 (slate)", "+kPa (terracotta)"],
+        unit: "arrows = flow",
       },
       {
         lens: 3,
         label: "optics",
-        ticks: ["0", "mid", "4095"],
-        unit: "lux",
+        ticks: ["R / G / B rays", "caustics"],
+        unit: "darkroom optical bench",
       },
       {
         lens: 4,
         label: "electric",
-        ticks: ["-12.8 V", "GND", "+12.7 V"],
-        unit: "potential",
-      },
-      {
-        lens: 5,
-        label: "ecology",
-        ticks: ["inert", "soil", "flora", "O2 rich"],
-        unit: "biome",
+        ticks: ["-V (blue)", "GND (mint conductors)", "+V (amber)"],
+        unit: "cyan arcs",
       },
     ];
 
@@ -1548,20 +1583,78 @@ describe("LensLegendStrip", () => {
       const note = screen.getByRole("note", {
         name: `${legend.label} lens scale legend`,
       });
-      expect(note.children).toHaveLength(4);
-      expect(note.children[0].textContent).toBe(legend.label);
+      expect(note.textContent).toContain(legend.label);
+      expect(note.textContent).toContain(legend.unit);
 
-      const bar = note.children[1];
-      expect(bar.getAttribute("aria-hidden")).toBe("true");
-      expect(bar.getAttribute("style")).toContain("linear-gradient(90deg");
+      const ramp = note.querySelector("div");
+      expect(ramp).not.toBeNull();
 
-      const ticks = Array.from(note.children[2].children).map(
-        (tick) => tick.textContent,
+      const bar = ramp?.querySelector('[aria-hidden="true"]');
+      expect(bar).not.toBeNull();
+      expect(bar?.getAttribute("style")).toContain("linear-gradient(90deg");
+
+      const pips = bar ? Array.from(bar.children) : [];
+      expect(pips).toHaveLength(legend.ticks.length);
+      for (const pip of pips) {
+        expect(pip.getAttribute("style")).toMatch(/left:\s*\d+(\.\d+)?%/);
+      }
+      expect(pips[0]?.getAttribute("style")).toContain("left: 0%");
+      expect(pips[pips.length - 1]?.getAttribute("style")).toContain(
+        "left: 100%",
       );
-      expect(ticks).toEqual([...legend.ticks]);
-      expect(note.children[3].textContent).toBe(legend.unit);
+
+      const ticks = ramp
+        ? Array.from(ramp.children).find(
+            (child) =>
+              child !== bar && child.children.length === legend.ticks.length,
+          )
+        : undefined;
+      expect(ticks).toBeDefined();
+      expect(
+        Array.from(ticks?.children ?? []).map((tick) => tick.textContent),
+      ).toEqual([...legend.ticks]);
+      expect(screen.getByText(legend.unit)).not.toBeNull();
       unmount();
     }
+  });
+
+  test("renders discrete biome swatches instead of a gradient for the ecology lens", () => {
+    render(createElement(LensLegendStrip, { lens: 5 }));
+    const note = screen.getByRole("note", {
+      name: "ecology lens scale legend",
+    });
+    expect(note.innerHTML).not.toContain("linear-gradient");
+
+    const list = screen.getByRole("list", {
+      name: "ecology biome swatches",
+    });
+    expect(list).not.toBeNull();
+
+    const items = screen.getAllByRole("listitem");
+    expect(items).toHaveLength(6);
+    expect(items.map((item) => item.textContent)).toEqual([
+      "plant",
+      "moss",
+      "algae",
+      "coral",
+      "fungus",
+      "fauna",
+    ]);
+    const swatchColors = [
+      /rgb\(78,\s*155,\s*74\)/,
+      /rgb\(79,\s*115,\s*82\)/,
+      /rgb\(60,\s*145,\s*117\)/,
+      /rgb\(200,\s*112,\s*104\)/,
+      /rgb\(164,\s*122,\s*88\)/,
+      /rgb\(220,\s*196,\s*92\)/,
+    ];
+    items.forEach((item, index) => {
+      const swatch = item.querySelector('span[aria-hidden="true"]');
+      expect(swatch).not.toBeNull();
+      expect(swatch?.getAttribute("style")).toMatch(swatchColors[index]);
+    });
+    expect(note.textContent).toContain("ecology");
+    expect(screen.getByText("biome")).not.toBeNull();
   });
 });
 

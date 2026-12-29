@@ -1,12 +1,16 @@
 import { clerkMiddleware } from "@clerk/nextjs/server";
-import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
+import { NextResponse } from "next/server";
 
 export default clerkMiddleware(async (_auth, request: NextRequest) => {
   const { pathname } = request.nextUrl;
 
   // Rewrite /{page}.md requests to /api/md/{page}
-  if (pathname.endsWith(".md") && !pathname.startsWith("/api/") && !pathname.startsWith("/_next/")) {
+  if (
+    pathname.endsWith(".md") &&
+    !pathname.startsWith("/api/") &&
+    !pathname.startsWith("/_next/")
+  ) {
     const pagePath = pathname.slice(0, -3); // Remove .md
     const url = request.nextUrl.clone();
     url.pathname = `/api/md${pagePath}`;

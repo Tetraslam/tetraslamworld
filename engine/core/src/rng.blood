@@ -39,6 +39,13 @@ pub fn rand_range(h: u32, max: u32) -> u32 {
     ((h.to_u64() * max.to_u64()) >> 32).to_u32()
 }
 
+@overflow(wrap)
+fn read_seed(fields_i32: [i32]) -> u64 {
+    let lo = fields_i32[HDR_SEED_LO].to_u32().to_u64()
+    let hi = fields_i32[HDR_SEED_HI].to_u32().to_u64()
+    lo | (hi << 32)
+}
+
 /// Advance the header RNG state by one SplitMix64 step and return its output.
 /// Reads and writes RNG_LO/RNG_HI as raw 32-bit halves packed little-endian.
 @overflow(wrap)

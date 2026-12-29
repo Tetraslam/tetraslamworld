@@ -13,13 +13,10 @@ import {
   useSyncExternalStore,
 } from "react";
 import { AlchemyAudioFoley } from "@/lib/alchemy/audio-foley";
-import {
-  formatBytes,
-  formatChecksumHex,
-  type InspectReading,
-} from "@/lib/alchemy/format";
+import { formatChecksumHex, type InspectReading } from "@/lib/alchemy/format";
 import { DEFAULT_HOTBAR_IDS, getMaterial } from "@/lib/alchemy/materials";
 import {
+  BLANK_VESSEL_PRESET_ID,
   decodeReplayHash,
   encodeReplayHash,
   exportReplayJson,
@@ -248,6 +245,8 @@ interface ReplaySession {
 interface EngineInfo {
   wasmBytes: number;
   wasmGzip: number;
+  wasmBrotli: number;
+  wasmTransfer: number;
 }
 
 interface StudioRuntime {
@@ -286,6 +285,12 @@ interface StudioRuntime {
   selectMaterial: (id: number) => void;
   resetWorld: (
     scene: SceneSpec,
+    seed: number,
+    ambientDk: number,
+    sunPct: number,
+    gravityY: number,
+  ) => void;
+  clearWorld: (
     seed: number,
     ambientDk: number,
     sunPct: number,
@@ -592,9 +597,7 @@ function ReplayBar({
         aria-label="replay position"
         onChange={(event) => onSeek(Number(event.target.value))}
       />
-      <output>
-        {`tick ${padCount(currentTick, 5)} / ${padCount(maxTick, 5)}`}
-      </output>
+      <output>{`tick ${currentTick} / ${maxTick}`}</output>
       <button type="button" className={styles.drawerBtn} onClick={onExit}>
         exit replay
       </button>
@@ -632,6 +635,23 @@ function ShortcutTable({
   );
 }
 
+function formatRawWasmSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B raw";
+  }
+  if (bytes < 1000) {
+    return `${Math.round(bytes)} B raw`;
+  }
+  return `${(bytes / 1000).toFixed(1)} kB raw`;
+}
+
+function formatKibSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0.0 kB";
+  }
+  return `${(bytes / 1024).toFixed(1)} kB`;
+}
+
 function EngineTelemetryCard({
   engine,
   store,
@@ -651,7 +671,9 @@ function EngineTelemetryCard({
         <li>
           <span className={styles.telemetryKey}>wasm</span>
           <span className={styles.telemetryVal}>
-            {`${formatBytes(engine.wasmBytes)} (${formatBytes(engine.wasmGzip)} gzip)`}
+            {engine.wasmTransfer > 0 && engine.wasmTransfer < engine.wasmBytes
+              ? `${formatRawWasmSize(engine.wasmBytes)} (${formatKibSize(engine.wasmTransfer)} transfer)`
+              : `${formatRawWasmSize(engine.wasmBytes)} (~${formatKibSize(engine.wasmGzip)} gzip / ${formatKibSize(engine.wasmBrotli)} br)`}
           </span>
         </li>
         <li>
@@ -716,6 +738,8 @@ export function AlchemyStudio() {
   const [engine, setEngine] = useState<EngineInfo>({
     wasmBytes: 0,
     wasmGzip: 0,
+    wasmBrotli: 0,
+    wasmTransfer: 0,
   });
   const [replaySession, setReplaySession] = useState<ReplaySession | null>(
     null,
@@ -984,12 +1008,16 @@ export function AlchemyStudio() {
     }
     if (runtime) {
       try {
-        const clearTick = runtime.tick();
-        runtime.bridge.clearVessel();
-        runtime.recorder.recordClear(clearTick);
-        runtime.dirty = true;
-        runtime.lastHoverCell = -1;
-        runtime.commitLive();
+        const current = getScene(latestRef.current.sceneId);
+        const currentSeed = latestRef.current.seed;
+        const currentAmbientDk = Math.round(latestRef.current.ambientK * 10);
+        const currentSunPct = clampInt(latestRef.current.sunPct, 0, 100);
+        runtime.clearWorld(
+          currentSeed,
+          currentAmbientDk,
+          currentSunPct,
+          current.gravityY,
+        );
       } catch (error) {
         setErrorMessage(`could not clear the vessel: ${describeError(error)}`);
         return;
@@ -1729,6 +1757,8 @@ export function AlchemyStudio() {
         setEngine({
           wasmBytes: loadedBridge.wasmByteLength,
           wasmGzip: loadedBridge.wasmGzipEstimate,
+          wasmBrotli: loadedBridge.wasmBrotliEstimate,
+          wasmTransfer: loadedBridge.wasmTransferBytes,
         });
       }
 
@@ -1861,7 +1891,26 @@ export function AlchemyStudio() {
           loadedBridge.setAmbientTemp(ambientDk);
           loadedBridge.setSunIntensity(sun);
           loadedBridge.setGravity(gravityY);
-          recorder.start(nextScene.id, nextSeed, ambientDk, sun, gravityY);
+          recorder.syncPreset(nextScene.id, nextSeed, ambientDk, sun, gravityY);
+          currentRuntime.dirty = true;
+          currentRuntime.requestClockReset = true;
+          liveStore.set({
+            ...liveStore.getSnapshot(),
+            replayTick: 0,
+            reading: null,
+          });
+          publishSample(performance.now(), true);
+        },
+        clearWorld: (nextSeed, ambientDk, sun, gravityY) => {
+          currentRuntime.activePointerId = null;
+          currentRuntime.hoverActive = false;
+          currentRuntime.lastHoverCell = -1;
+          createdAudio.flushForSceneSwitch();
+          loadedBridge.loadPreset(BLANK_VESSEL_PRESET_ID, nextSeed);
+          loadedBridge.setAmbientTemp(ambientDk);
+          loadedBridge.setSunIntensity(sun);
+          loadedBridge.setGravity(gravityY);
+          recorder.syncClear(nextSeed, ambientDk, sun, gravityY);
           currentRuntime.dirty = true;
           currentRuntime.requestClockReset = true;
           liveStore.set({
@@ -1953,7 +2002,7 @@ export function AlchemyStudio() {
             loadedBridge.setAmbientTemp(liveAmbientDk);
             loadedBridge.setSunIntensity(liveSunPct);
             loadedBridge.setGravity(liveScene.gravityY);
-            recorder.start(
+            recorder.syncPreset(
               liveScene.id,
               liveSeed,
               liveAmbientDk,
@@ -3023,9 +3072,14 @@ export function AlchemyStudio() {
                 aria-label="volume control"
                 aria-expanded={volumeOpen}
                 aria-controls="alchemy-volume-popover"
+                title={
+                  audioMuted
+                    ? `volume ${volumePct}% (muted)`
+                    : `volume ${volumePct}%`
+                }
                 onClick={() => setVolumeOpen((open) => !open)}
               >
-                {audioMuted ? "mute" : `${volumePct}%`}
+                {`vol ${volumePct}%`}
               </button>
               {volumeOpen ? (
                 <div

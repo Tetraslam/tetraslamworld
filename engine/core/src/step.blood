@@ -1,13 +1,6 @@
 namespace alchemy_core
 
 @overflow(wrap)
-fn read_seed(fields_i32: [i32]) -> u64 {
-    let lo = fields_i32[HDR_SEED_LO].to_u32().to_u64()
-    let hi = fields_i32[HDR_SEED_HI].to_u32().to_u64()
-    lo | (hi << 32)
-}
-
-@overflow(wrap)
 fn reset_tick_telemetry(mut fields_i32: [i32]) {
     let s: u64 = HDR_SND_SAND
     while s <= HDR_SND_GLASS {

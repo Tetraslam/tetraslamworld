@@ -426,6 +426,9 @@ pub fn step_electricity(
         }
     }
 
+    // Only non-pin conductors can change during relaxation. Cache their
+    // rows while visiting pins; the charge snapshot still includes sleepers.
+    let rows: [u16; 640] = [0; 640]
     // Active-chunk prepass: TTLs and pin potentials.
     for c in 0..CHN {
         if (active[c >> 6] & (1u64 << (c & 63))) == 0 { continue }
@@ -437,6 +440,13 @@ pub fn step_electricity(
                 let x = bx + xx
                 let i = y * W + x
                 let m = get_mat(cells_u8, i)
+                if m == MAT_AIR { continue }
+                if !elec_is_pin(m) {
+                    if (rows[c] & (1u16 << yy.to_u16())) == 0 && elec_weight(cells_u8, cells_i32, i) > 0 {
+                        rows[c] |= 1u16 << yy.to_u16()
+                    }
+                    continue
+                }
                 if m == MAT_LIGHTNING {
                     let life = get_life(cells_u8, i)
                     if life == 0 {
@@ -449,8 +459,8 @@ pub fn step_electricity(
                         } else {
                             if get_charge(cells_u8, i) != ELEC_PIN_LIGHTNING {
                                 set_charge(mut cells_u8, i, ELEC_PIN_LIGHTNING)
-                                wake_chunk_xy(mut fields_i32, x, y)
                             }
+                            wake_chunk_xy(mut fields_i32, x, y)
                         }
                     }
                     continue
@@ -501,7 +511,7 @@ pub fn step_electricity(
         }
     }
 
-    // The thermal pass has finished with the second scratch plane.
+    // Thermal diffusion reuses this plane after the electrical solve.
     for i in 0..N { scratch_i32[OFF_TEMP_NEXT + i] = get_charge(cells_u8, i) }
 
     // Four weighted relaxation sweeps over active chunks. Pins stay fixed;
@@ -510,11 +520,13 @@ pub fn step_electricity(
         let reverse = (sweep & 1) != 0
         for chunk in 0..CHN {
             let c = if reverse { CHN - 1 - chunk } else { chunk }
-            if (active[c >> 6] & (1u64 << (c & 63))) == 0 { continue }
+            if rows[c] == 0 { continue }
             let bx = (c % CHW) * CHUNK
             let by = (c / CHW) * CHUNK
             for yy in 0..CHUNK {
-                let y = by + (if reverse { CHUNK - 1 - yy } else { yy })
+                let row = if reverse { CHUNK - 1 - yy } else { yy }
+                if (rows[c] & (1u16 << row.to_u16())) == 0 { continue }
+                let y = by + row
                 for xx in 0..CHUNK {
                     let x = bx + (if reverse { CHUNK - 1 - xx } else { xx })
                     let i = y * W + x
@@ -568,12 +580,20 @@ pub fn step_electricity(
 
     // Commit the solved network before looking for gas paths. Electrolysis
     // can open a gap, but its new products must not be struck until next tick.
-    for i in 0..N {
-        let v = elec_voltage(scratch_i32[OFF_TEMP_NEXT + i])
-        scratch_i32[OFF_TEMP_NEXT + i] = v
-        if get_charge(cells_u8, i) != v {
-            set_charge(mut cells_u8, i, v)
-            wake_chunk_xy(mut fields_i32, i % W, i / W)
+    for c in 0..CHN {
+        if rows[c] == 0 { continue }
+        let start = (c / CHW * W + c % CHW) * CHUNK
+        for row in 0..CHUNK {
+            if (rows[c] & (1u16 << row.to_u16())) == 0 { continue }
+            let first = start + row * W
+            for i in first..first + CHUNK {
+                let v = elec_voltage(scratch_i32[OFF_TEMP_NEXT + i])
+                scratch_i32[OFF_TEMP_NEXT + i] = v
+                if get_charge(cells_u8, i) != v {
+                    set_charge(mut cells_u8, i, v)
+                    wake_chunk_xy(mut fields_i32, i % W, i / W)
+                }
+            }
         }
     }
     fields_i32[HDR_ARCS_FIRED] = 0
