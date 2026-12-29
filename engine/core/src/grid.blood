@@ -211,6 +211,16 @@ pub fn set_store(mut cells_i32: [i32], i: u64, value: i32) {
 // --- chunk masks ---
 // Wake both current and next masks, including the one-chunk halo.
 
+@inline
+priv fn wake_row(mut f: [i32], row: u64, left: u64, center: u64, right: u64) {
+    f[OFF_CHUNK_ACTIVE + row + left] = 1
+    f[OFF_CHUNK_ACTIVE + row + center] = 1
+    f[OFF_CHUNK_ACTIVE + row + right] = 1
+    f[OFF_CHUNK_NEXT + row + left] = 1
+    f[OFF_CHUNK_NEXT + row + center] = 1
+    f[OFF_CHUNK_NEXT + row + right] = 1
+}
+
 pub fn wake_chunk_xy(mut fields_i32: [i32], x: u64, y: u64) {
     if x >= W || y >= H { return }
     let cx = x / CHUNK
@@ -219,13 +229,10 @@ pub fn wake_chunk_xy(mut fields_i32: [i32], x: u64, y: u64) {
     let cx1 = if cx + 1 < CHW { cx + 1 } else { CHW - 1 }
     let cy0 = if cy > 0 { cy - 1 } else { 0 }
     let cy1 = if cy + 1 < CHH { cy + 1 } else { CHH - 1 }
-    for yy in cy0..=cy1 {
-        for xx in cx0..=cx1 {
-            let c = yy * CHW + xx
-            fields_i32[OFF_CHUNK_ACTIVE + c] = 1
-            fields_i32[OFF_CHUNK_NEXT + c] = 1
-        }
-    }
+    // Duplicate the edge store rather than branching inside every 3x3 wake.
+    wake_row(mut fields_i32, cy0 * CHW, cx0, cx, cx1)
+    wake_row(mut fields_i32, cy * CHW, cx0, cx, cx1)
+    wake_row(mut fields_i32, cy1 * CHW, cx0, cx, cx1)
 }
 
 pub fn wake_all_chunks(mut fields_i32: [i32]) {
@@ -254,9 +261,14 @@ pub fn advance_chunk_masks(mut fields_i32: [i32]) -> u32 {
     chunks
 }
 
+/// Clear per-step FLAG_MOVED and FLAG_REACTED bits across the flags plane,
+/// sixteen lanes at a time. Preserves BURNING, WET and the grain nibble.
 pub fn clear_step_flags(mut cells_u8: [u8]) {
-    for i in 0..N {
-        cells_u8[OFF_FLAGS + i] = cells_u8[OFF_FLAGS + i] & STEP_FLAG_CLEAR_MASK
+    let mask = std.simd.u8x16.splat(STEP_FLAG_CLEAR_MASK)
+    for block in 0..(N / 16u64) {
+        let at = OFF_FLAGS + block * 16u64
+        let flags = std.simd.u8x16.load_slice(cells_u8, at)
+        std.simd.u8x16.store_slice(flags & mask, mut cells_u8, at)
     }
 }
 

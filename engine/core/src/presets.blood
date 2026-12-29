@@ -98,21 +98,25 @@ fill_circle(mut c8, mut c32, mut f, 328, 232, 1, MAT_FIREFLY, 0u8, 2950)
 draw_line(mut c8, mut c32, mut f, 238, 52, 272, 86, 7, MAT_INSULATOR, 0u8, 2950)
 draw_line(mut c8, mut c32, mut f, 240, 50, 274, 84, 3, MAT_MIRROR, 0u8, 2950)
 place_laser(mut c8, mut c32, mut f, 249, 24, 11, 16, 2u8, 0u8, true, 128u8, 100000)
-place_laser(mut c8, mut c32, mut f, 280, 70, 11, 16, 0u8, 1u8, true, 128u8, 60000)
-fill_rect(mut c8, mut c32, mut f, 341, 101, 349, 299, MAT_STONE, 0u8, 2950)
-fill_rect(mut c8, mut c32, mut f, 339, 288, 353, 300, MAT_STONE, 0u8, 2950)
-fill_rect(mut c8, mut c32, mut f, 339, 97, 353, 103, MAT_COPPER, 0u8, 2950)
-fill_triangle(mut c8, mut c32, mut f, 347, 61, 322, 97, 366, 101, MAT_PRISM, 0u8, 2950)
+place_laser(mut c8, mut c32, mut f, 280, 70, 11, 4, 0u8, 1u8, true, 128u8, 60000)
+fill_rect(mut c8, mut c32, mut f, 316, 101, 324, 243, MAT_STONE, 0u8, 2950)
+fill_rect(mut c8, mut c32, mut f, 310, 240, 330, 245, MAT_STONE, 0u8, 2950)
+fill_rect(mut c8, mut c32, mut f, 308, 99, 332, 103, MAT_COPPER, 0u8, 2950)
+fill_triangle(mut c8, mut c32, mut f, 325, 39, 285, 99, 350, 99, MAT_PRISM, 0u8, 2950)
 fill_rect(mut c8, mut c32, mut f, 425, 96, 429, 150, MAT_INSULATOR, 0u8, 2950)
 fill_rect(mut c8, mut c32, mut f, 426, 156, 433, 299, MAT_STONE, 0u8, 2950)
 fill_rect(mut c8, mut c32, mut f, 423, 155, 436, 161, MAT_COPPER, 0u8, 2950)
 fill_rect(mut c8, mut c32, mut f, 421, 288, 437, 300, MAT_STONE, 0u8, 2950)
-place_device(mut c8, mut c32, mut f, 412, 96, 13, 55, MAT_SOLAR_CELL, 2u8, 0u8, 128u8, 0, 2950)
+place_device(mut c8, mut c32, mut f, 412, 96, 4, 55, MAT_SOLAR_CELL, 2u8, 0u8, 128u8, 0, 2950)
+fill_rect(mut c8, mut c32, mut f, 416, 96, 419, 149, MAT_COPPER, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 417, 86, 419, 95, MAT_COPPER, 0u8, 2950)
 fill_rect(mut c8, mut c32, mut f, 417, 84, 487, 86, MAT_COPPER, 0u8, 2950)
 fill_rect(mut c8, mut c32, mut f, 485, 84, 487, 223, MAT_COPPER, 0u8, 2950)
 fill_rect(mut c8, mut c32, mut f, 461, 221, 487, 223, MAT_COPPER, 0u8, 2950)
-fill_rect(mut c8, mut c32, mut f, 417, 151, 446, 153, MAT_COPPER, 0u8, 2950)
+fill_rect(mut c8, mut c32, mut f, 425, 151, 446, 153, MAT_GROUND, 0u8, 2950)
+// The long-wave bands hit the collector. Fold the blue tail back down
+// into the terrarium instead of heating the collector's stone pedestal.
+fill_rect(mut c8, mut c32, mut f, 422, 151, 424, 185, MAT_MIRROR, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 443, 151, 445, 203, MAT_COPPER, 0u8, 2950)
 fill_rect(mut c8, mut c32, mut f, 438, 248, 468, 300, MAT_STONE, 0u8, 2950)
 fill_rect(mut c8, mut c32, mut f, 436, 242, 470, 250, MAT_STONE, 0u8, 2950)
@@ -123,6 +127,8 @@ fill_rect(mut c8, mut c32, mut f, 441, 203, 446, 209, MAT_COPPER, 0u8, 2950)
 fill_rect(mut c8, mut c32, mut f, 459, 203, 464, 209, MAT_COPPER, 0u8, 2950)
 fill_rect(mut c8, mut c32, mut f, 447, 204, 448, 208, MAT_TUNGSTEN, 0u8, 2950)
 fill_rect(mut c8, mut c32, mut f, 457, 204, 458, 208, MAT_TUNGSTEN, 0u8, 2950)
+fill_rect(mut c8, mut c32, mut f, 456, 206, 459, 206, MAT_COPPER, 0, 2950)
+fill_rect(mut c8, mut c32, mut f, 448, 206, 448, 206, MAT_GROUND, 0, 2950)
 }
 
 // Scene 1: Optical Prism Cathedral (catalog scene 1; MAT_* named constants)
@@ -140,12 +146,12 @@ fill_rect(mut c8, mut c32, mut f, 90, 16, 94, 23, MAT_IRON, 0, 2950)
 place_laser(mut c8, mut c32, mut f, 87, 24, 11, 16, 2u8, 0u8, true, 128u8, 100000)
 draw_line(mut c8, mut c32, mut f, 74, 65, 106, 97, 7, MAT_INSULATOR, 0, 2950)
 draw_line(mut c8, mut c32, mut f, 76, 62, 108, 94, 3, MAT_MIRROR, 0, 2950)
-fill_rect(mut c8, mut c32, mut f, 80, 16, 83, 78, MAT_IRON, 0, 2950)
+fill_rect(mut c8, mut c32, mut f, 80, 16, 83, 65, MAT_IRON, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 450, 16, 454, 23, MAT_IRON, 0, 2950)
 place_laser(mut c8, mut c32, mut f, 447, 24, 11, 16, 2u8, 0u8, true, 128u8, 100000)
 draw_line(mut c8, mut c32, mut f, 438, 96, 470, 64, 7, MAT_INSULATOR, 0, 2950)
 draw_line(mut c8, mut c32, mut f, 436, 94, 468, 62, 3, MAT_MIRROR, 0, 2950)
-fill_rect(mut c8, mut c32, mut f, 460, 16, 463, 74, MAT_IRON, 0, 2950)
+fill_rect(mut c8, mut c32, mut f, 460, 16, 463, 65, MAT_IRON, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 201, 16, 204, 29, MAT_IRON, 0, 2950)
 place_laser(mut c8, mut c32, mut f, 198, 30, 11, 16, 0u8, 0u8, true, 128u8, 80000)
 fill_rect(mut c8, mut c32, mut f, 238, 16, 342, 22, MAT_STONE, 0, 2950)
@@ -160,11 +166,11 @@ fill_triangle(mut c8, mut c32, mut f, 318, 38, 312, 50, 334, 50, MAT_DIAMOND, 0,
 fill_rect(mut c8, mut c32, mut f, 225, 113, 231, 303, MAT_STONE, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 222, 110, 234, 117, MAT_COPPER, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 219, 294, 237, 303, MAT_STONE, 0, 2950)
-fill_triangle(mut c8, mut c32, mut f, 230, 77, 205, 113, 249, 117, MAT_PRISM, 0, 2950)
+fill_triangle(mut c8, mut c32, mut f, 230, 53, 190, 113, 255, 113, MAT_PRISM, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 345, 113, 351, 303, MAT_STONE, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 342, 110, 354, 117, MAT_COPPER, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 339, 294, 357, 303, MAT_STONE, 0, 2950)
-fill_triangle(mut c8, mut c32, mut f, 346, 77, 327, 117, 371, 113, MAT_PRISM, 0, 2950)
+fill_triangle(mut c8, mut c32, mut f, 346, 53, 321, 113, 386, 113, MAT_PRISM, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 284, 100, 294, 268, MAT_PHOSPHOR, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 278, 92, 300, 100, MAT_STONE, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 276, 268, 302, 303, MAT_STONE, 0, 2950)
@@ -172,7 +178,7 @@ fill_rect(mut c8, mut c32, mut f, 270, 296, 308, 304, MAT_STONE, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 36, 276, 114, 282, MAT_LIGHT_PIPE, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 404, 276, 478, 282, MAT_LIGHT_PIPE, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 36, 285, 114, 287, MAT_GLASS, 0, 2950)
-fill_rect(mut c8, mut c32, mut f, 404, 285, 440, 287, MAT_GLASS, 0, 2950)
+fill_rect(mut c8, mut c32, mut f, 404, 285, 478, 287, MAT_GLASS, 0, 2950)
 place_laser(mut c8, mut c32, mut f, 36, 184, 11, 16, 0u8, 4u8, true, 128u8, 100000)
 place_laser(mut c8, mut c32, mut f, 462, 184, 11, 16, 4u8, 4u8, true, 128u8, 100000)
 fill_convex_lens(mut c8, mut c32, mut f, 100, 192, 30, 36, MAT_LENS, 0u8)
@@ -196,7 +202,7 @@ fill_rect(mut c8, mut c32, mut f, 448, 98, 469, 104, MAT_STONE, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 448, 172, 469, 178, MAT_STONE, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 468, 110, 482, 116, MAT_STONE, 0, 2950)
 fill_rect(mut c8, mut c32, mut f, 468, 160, 482, 166, MAT_STONE, 0, 2950)
-place_device(mut c8, mut c32, mut f, 450, 290, 12, 12, MAT_SOLAR_CELL, 0u8, 0u8, 128u8, 0, 2950)
+place_device(mut c8, mut c32, mut f, 450, 292, 12, 12, MAT_SOLAR_CELL, 0u8, 0u8, 128u8, 0, 2950)
 }
 
 // Scene 2: Tesla Foundry. Battery towers feed a Superconductor riser to the
@@ -271,6 +277,9 @@ priv fn build_scene_2(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     fill_rect(mut c8, mut c32, mut f, 228, 144, 318, 149, MAT_COPPER, 0, 2950)
     fill_rect(mut c8, mut c32, mut f, 430, 58, 436, 198, MAT_COPPER, 0, 2950)
 
+    // Trickle supply on the outer end of the capacitor bus keeps the
+    // gallery live after the initial stored charge has discharged.
+    place_device(mut c8, mut c32, mut f, 350, 72, 13, 12, MAT_BATTERY, 0, 0, 250, 50000, 2950)
     // spark-gap gallery: 7 px gap (390..396)
     fill_rect(mut c8, mut c32, mut f, 356, 99, 389, 102, MAT_COPPER, 0, 2950)
     fill_rect(mut c8, mut c32, mut f, 397, 99, 436, 102, MAT_COPPER, 0, 2950)
@@ -280,6 +289,23 @@ priv fn build_scene_2(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     // 10 px gap (388..397)
     fill_rect(mut c8, mut c32, mut f, 356, 177, 387, 180, MAT_COPPER, 0, 2950)
     fill_rect(mut c8, mut c32, mut f, 398, 177, 436, 180, MAT_COPPER, 0, 2950)
+    // Isolate the supply from the grounded header and sharpen the three
+    // gap electrodes. A single exposed point concentrates each discharge.
+    fill_rect(mut c8, mut c32, mut f, 24, 58, 100, 60, MAT_INSULATOR, 0, 2950)
+    fill_rect(mut c8, mut c32, mut f, 228, 138, 232, 143, MAT_INSULATOR, 0, 2950)
+    for row in [100i32, 140, 178] {
+        let tip = if row == 178 { 387i32 } else { 389i32 }
+        let sink = if row == 100 { 397i32 } else if row == 140 { 399 } else { 398 }
+        fill_rect(mut c8, mut c32, mut f, tip - 2, row - 1, tip, row + 2, MAT_AIR, 0, 2950)
+        fill_rect(mut c8, mut c32, mut f, tip - 2, row, tip, row, MAT_COPPER, 0, 2950)
+        fill_rect(mut c8, mut c32, mut f, sink, row - 1, sink + 1, row + 2, MAT_GROUND, 0, 2950)
+    }
+    // Two needle gaps from battery caps to the return rail.
+    for x in [41i32, 83] {
+        fill_rect(mut c8, mut c32, mut f, x - 4, 58, x + 4, 65, MAT_AIR, 0, 2950)
+        fill_rect(mut c8, mut c32, mut f, x, 64, x, 66, MAT_COPPER, 0, 2950)
+        fill_rect(mut c8, mut c32, mut f, x - 2, 56, x + 2, 57, MAT_GROUND, 0, 2950)
+    }
 
     // lamp chamber (insulator box)
     fill_rect(mut c8, mut c32, mut f, 182, 252, 292, 258, MAT_INSULATOR, 0, 2950)
@@ -310,6 +336,8 @@ priv fn build_scene_2(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     fill_rect(mut c8, mut c32, mut f, 342, 204, 352, 280, MAT_GRAPHITE, 0, 2950)
     fill_rect(mut c8, mut c32, mut f, 440, 204, 450, 280, MAT_GRAPHITE, 0, 2950)
     fill_rect(mut c8, mut c32, mut f, 342, 198, 362, 203, MAT_COPPER, 0, 2950)
+    fill_rect(mut c8, mut c32, mut f, 346, 204, 348, 224, MAT_COPPER, 0, 2950)
+    fill_rect(mut c8, mut c32, mut f, 342, 218, 346, 222, MAT_COPPER, 0, 2950)
     fill_rect(mut c8, mut c32, mut f, 430, 198, 450, 203, MAT_COPPER, 0, 2950)
 
     // O2 bubbles (anode side)
@@ -364,6 +392,9 @@ priv fn build_scene_3(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     fill_rect(mut c8, mut c32, mut f, 35, 224, 291, 262, MAT_SOIL, 0, 2990)
     fill_rect(mut c8, mut c32, mut f, 35, 263, 291, 280, MAT_GRAVEL, 0, 2990)
     fill_rect(mut c8, mut c32, mut f, 35, 281, 291, 295, MAT_WATER, 0, 2990)
+    // Keep the soil bed supported when the aquifer drains.
+    fill_rect(mut c8, mut c32, mut f, 35, 262, 197, 264, MAT_STONE, 0, 2990)
+    fill_rect(mut c8, mut c32, mut f, 206, 224, 283, 239, MAT_AIR, 0, 2990)
     // internal sump basin inside the planter
     fill_rect(mut c8, mut c32, mut f, 198, 232, 205, 288, MAT_STONE, 0, 2990)
     fill_rect(mut c8, mut c32, mut f, 284, 232, 291, 288, MAT_STONE, 0, 2990)
@@ -435,7 +466,8 @@ priv fn build_scene_3(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     scatter_rect(mut c8, mut c32, mut f, 307, 298, 341, 301, MAT_MOSS, 35, 41, 2990)
 
     // ceiling rain spawner
-    place_device(mut c8, mut c32, mut f, 244, 20, 16, 12, MAT_SPAWNER, 13, 24, 128, 0, 2990)
+    fill_rect(mut c8, mut c32, mut f, 244, 18, 266, 20, MAT_IRON, 0, 2990)
+    place_spawner(mut c8, mut c32, mut f, 252, 21, 4, 3, MAT_WATER, 24, 2990)
 
     // falling droplets
     let ry: [i32; 22] = [250, 40, 254, 58, 249, 78, 255, 98, 251, 120, 253, 142, 249, 164, 255, 184, 251, 204, 253, 222, 250, 234]
@@ -507,7 +539,7 @@ priv fn build_scene_4(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     stroke_rect(mut c8, mut c32, mut f, 215, 41, 272, 142, 2, MAT_GLASS, 0, 720)
     fill_rect(mut c8, mut c32, mut f, 217, 45, 270, 138, MAT_LIQUID_NITROGEN, 0, 720)
     // Cistern drip neck and valve stem
-    fill_rect(mut c8, mut c32, mut f, 238, 141, 243, 146, MAT_LIQUID_NITROGEN, 0, 720)
+    fill_rect(mut c8, mut c32, mut f, 238, 139, 243, 146, MAT_LIQUID_NITROGEN, 0, 720)
     fill_rect(mut c8, mut c32, mut f, 236, 146, 245, 165, MAT_GLASS, 0, 720)
     fill_rect(mut c8, mut c32, mut f, 238, 146, 243, 166, MAT_LIQUID_NITROGEN, 0, 720)
     // Overhanging Ice + Snow glacier
@@ -516,13 +548,18 @@ priv fn build_scene_4(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     fill_triangle(mut c8, mut c32, mut f, 316, 136, 340, 183, 340, 96, MAT_ICE, 0, 2500)
     fill_rect(mut c8, mut c32, mut f, 368, 56, 507, 71, MAT_SNOW, 0, 2600)
     fill_rect(mut c8, mut c32, mut f, 340, 72, 367, 95, MAT_SNOW, 0, 2600)
-    fill_rect(mut c8, mut c32, mut f, 360, 184, 361, 261, MAT_WATER, 0, 2750)
+    fill_triangle(mut c8, mut c32, mut f, 368, 60, 405, 18, 441, 60, MAT_SNOW, 0, 2500)
+    fill_triangle(mut c8, mut c32, mut f, 420, 60, 469, 28, 507, 60, MAT_SNOW, 0, 2500)
+    for x in [354i32, 382, 398, 436, 459] {
+        fill_triangle(mut c8, mut c32, mut f, x - 6, 182, x + 6, 182, x, 196 + x % 23, MAT_ICE, 0, 2500)
+    }
     // Steam plume and cold Nitrogen vapor scatters
-    scatter_rect(mut c8, mut c32, mut f, 302, 188, 465, 251, MAT_STEAM, 16, 4401, 2950)
+    scatter_rect(mut c8, mut c32, mut f, 302, 220, 385, 251, MAT_STEAM, 8, 4401, 3650)
     scatter_rect(mut c8, mut c32, mut f, 266, 214, 285, 249, MAT_STEAM, 30, 4402, 2950)
     scatter_rect(mut c8, mut c32, mut f, 298, 214, 339, 249, MAT_STEAM, 30, 4403, 2950)
-    scatter_rect(mut c8, mut c32, mut f, 222, 146, 233, 173, MAT_NITROGEN, 12, 4404, 2950)
-    scatter_rect(mut c8, mut c32, mut f, 246, 146, 255, 173, MAT_NITROGEN, 12, 4405, 2950)
+    scatter_rect(mut c8, mut c32, mut f, 222, 146, 233, 167, MAT_NITROGEN, 12, 4404, 1000)
+    scatter_rect(mut c8, mut c32, mut f, 246, 146, 255, 167, MAT_NITROGEN, 12, 4405, 1000)
+    fill_rect(mut c8, mut c32, mut f, 360, 184, 361, 263, MAT_WATER, 0, 2750)
     // Lava spawner (94,246) and submerged heater (94,302)
     place_spawner(mut c8, mut c32, mut f, 94, 246, 4, 4, MAT_LAVA, 4, 15500)
     place_device(mut c8, mut c32, mut f, 94, 302, 4, 4, MAT_HEATER, 0, 0, 128, 50000, 15500)
@@ -627,6 +664,20 @@ priv fn build_scene_5(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     draw_line(mut c8, mut c32, mut f, 398, 313, 398, 311, 2, MAT_FUSE, 0, 2950)
     draw_line(mut c8, mut c32, mut f, 430, 313, 430, 310, 2, MAT_FUSE, 0, 2950)
     draw_line(mut c8, mut c32, mut f, 470, 313, 470, 310, 2, MAT_FUSE, 0, 2950)
+    // Parallel ignition runs let the clockwork stages overlap in time.
+    // The mortars need a clear vertical exit for the ascending stars.
+    for x in [351i32, 424, 493] {
+        let y = if x == 351 { 235i32 } else if x == 424 { 216 } else { 224 }
+        fill_rect(mut c8, mut c32, mut f, x - 3, y - 17, x + 3, y - 1, MAT_AIR, 0, 2950)
+        fill_rect(mut c8, mut c32, mut f, x - 2, y, x + 2, y + 2, MAT_FIREWORK, 0, 6400)
+    }
+    fill_rect(mut c8, mut c32, mut f, 24, 291, 24, 296, MAT_FUSE, 0, 7200)
+    fill_rect(mut c8, mut c32, mut f, 76, 260, 76, 266, MAT_FUSE, 0, 7400)
+    fill_rect(mut c8, mut c32, mut f, 77, 262, 81, 264, MAT_GUNPOWDER, 0, 7800)
+    fill_rect(mut c8, mut c32, mut f, 208, 216, 218, 219, MAT_THERMITE, 0, 12800)
+    draw_line(mut c8, mut c32, mut f, 238, 239, 238, 247, 2, MAT_FUSE, 0, 6100)
+    fill_rect(mut c8, mut c32, mut f, 365, 222, 368, 222, MAT_FUSE, 0, 6200)
+    fill_rect(mut c8, mut c32, mut f, 402, 308, 402, 313, MAT_FUSE, 0, 7100)
 }
 
 // Scene 6: Acid & Alkahest Lab (catalog scene 6; MAT_* named constants)
@@ -758,6 +809,15 @@ priv fn build_scene_6(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     place_device(mut c8, mut c32, mut f, 153, 298, 5, 2, MAT_DRAIN, 0, 4, 128, 0, 3080)
     place_device(mut c8, mut c32, mut f, 367, 300, 3, 2, MAT_DRAIN, 0, 12, 128, 0, 2950)
     place_device(mut c8, mut c32, mut f, 470, 102, 1, 2, MAT_VALVE, 1, 0, 128, 0, 2950)
+    // Bore a metering channel through each retort beside its valve stem.
+    fill_rect(mut c8, mut c32, mut f, 58, 94, 58, 106, MAT_ACID, 0, 3100)
+    fill_rect(mut c8, mut c32, mut f, 136, 119, 136, 130, MAT_ACID, 0, 3100)
+    fill_rect(mut c8, mut c32, mut f, 212, 86, 212, 98, MAT_ACID, 0, 3100)
+    fill_rect(mut c8, mut c32, mut f, 278, 100, 278, 115, MAT_BASE, 0, 3200)
+    // Lead is solid. Press it against the catalyst rather than expecting
+    // suspended pellets to fall through the chute.
+    fill_rect(mut c8, mut c32, mut f, 468, 142, 471, 169, MAT_LEAD, 0, 2950)
+    fill_rect(mut c8, mut c32, mut f, 476, 170, 483, 170, MAT_GLASS, 0, 2950)
 }
 
 // Scene 7: Fluid Strata & Siphon (catalog scene 7; MAT_* named constants)
@@ -815,11 +875,15 @@ priv fn build_scene_7(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     // Battery, ground, wire circuit, north-pushing pump (variant=3), open valve (variant=1)
     place_device(mut c8, mut c32, mut f, 444, 288, 24, 12, MAT_BATTERY, 0, 0, 245, 50000, 2950)
     place_device(mut c8, mut c32, mut f, 472, 288, 24, 12, MAT_GROUND, 0, 0, 128, 0, 2950)
-    fill_rect(mut c8, mut c32, mut f, 468, 292, 471, 295, MAT_WIRE, 0, 2950)
+    fill_rect(mut c8, mut c32, mut f, 468, 284, 471, 299, MAT_INSULATOR, 0, 2950)
+    fill_rect(mut c8, mut c32, mut f, 420, 132, 423, 153, MAT_GLASS, 0, 2950)
+    fill_rect(mut c8, mut c32, mut f, 407, 140, 414, 153, MAT_INSULATOR, 0, 2950)
     fill_rect(mut c8, mut c32, mut f, 456, 160, 459, 287, MAT_WIRE, 0, 2950)
     fill_rect(mut c8, mut c32, mut f, 410, 160, 459, 163, MAT_WIRE, 0, 2950)
     fill_rect(mut c8, mut c32, mut f, 410, 143, 413, 163, MAT_WIRE, 0, 2950)
-    place_device(mut c8, mut c32, mut f, 408, 139, 5, 5, MAT_PUMP, 3, 0, 245, 0, 2950)
+    place_device(mut c8, mut c32, mut f, 406, 139, 8, 1, MAT_PUMP, 3, 0, 245, 0, 2950)
+    fill_rect(mut c8, mut c32, mut f, 410, 140, 413, 142, MAT_WIRE, 0, 2950)
+    fill_rect(mut c8, mut c32, mut f, 407, 140, 409, 149, MAT_ALCOHOL, 0, 2950)
     place_device(mut c8, mut c32, mut f, 93, 110, 3, 2, MAT_VALVE, 1, 0, 128, 0, 2950)
 }
 
@@ -874,9 +938,9 @@ priv fn build_scene_8(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     draw_line(mut c8, mut c32, mut f, 88, 244, 104, 260, 4, MAT_MIRROR, 0u8, 2950)
     draw_line(mut c8, mut c32, mut f, 426, 246, 410, 262, 5, MAT_INSULATOR, 0u8, 2950)
     draw_line(mut c8, mut c32, mut f, 424, 244, 408, 260, 4, MAT_MIRROR, 0u8, 2950)
-    // Twin convex lenses converging on focus (256,252)
-    fill_convex_lens(mut c8, mut c32, mut f, 168, 252, 20, 88, MAT_LENS, 0u8)
-    fill_convex_lens(mut c8, mut c32, mut f, 344, 252, 20, 88, MAT_LENS, 0u8)
+    // Twin convex lenses converging at the settled charge surface.
+    fill_convex_lens(mut c8, mut c32, mut f, 168, 259, 20, 88, MAT_LENS, 91u8)
+    fill_convex_lens(mut c8, mut c32, mut f, 344, 259, 20, 88, MAT_LENS, 91u8)
     // Crucible, charge and cooling mold
     // Furnace floor
     fill_rect(mut c8, mut c32, mut f, 0, 302, 511, 319, MAT_STONE, 0u8, 2950)
@@ -892,11 +956,10 @@ priv fn build_scene_8(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     fill_rect(mut c8, mut c32, mut f, 202, 260, 309, 281, MAT_SAND, 0u8, 2950)
     fill_rect(mut c8, mut c32, mut f, 202, 274, 309, 281, MAT_IRON, 0u8, 2950)
     scatter_rect(mut c8, mut c32, mut f, 202, 260, 309, 273, MAT_IRON_FILINGS, 30, 0x8A11, 2950)
-    // Mound above rim + superheated focal core at (256,252), ready to melt into Molten Glass & Molten Metal
-    fill_triangle(mut c8, mut c32, mut f, 222, 259, 290, 259, 256, 232, MAT_SAND, 0u8, 2950)
-    scatter_rect(mut c8, mut c32, mut f, 248, 240, 264, 250, MAT_IRON_FILINGS, 35, 0x8A12, 2950)
-    fill_circle(mut c8, mut c32, mut f, 256, 252, 7, MAT_SAND, 0u8, 17300)
-    fill_circle(mut c8, mut c32, mut f, 256, 252, 4, MAT_IRON_FILINGS, 0u8, 18400)
+    // Preheated, sub-melting charge; the light supplies the latent heat.
+    fill_triangle(mut c8, mut c32, mut f, 246, 261, 266, 261, 256, 251, MAT_SAND, 0u8, 16800)
+    fill_rect(mut c8, mut c32, mut f, 254, 256, 258, 273, MAT_IRON, 0u8, 17600)
+    fill_rect(mut c8, mut c32, mut f, 192, 254, 201, 259, MAT_AIR, 0, 2950)
     // Rim notch on right lip (x=310..319, y=254..259) for Molten Glass & Molten Metal overflow
     fill_rect(mut c8, mut c32, mut f, 310, 254, 319, 259, MAT_AIR, 0u8, 2950)
     // Insulator launder chute from rim notch to mold (drawn before mold basin)
@@ -926,8 +989,8 @@ priv fn build_scene_9(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     fill_rect(mut c8, mut c32, mut f, 64, 104, 67, 247, MAT_ALUMINUM, 0u8, 2600)
     fill_rect(mut c8, mut c32, mut f, 236, 104, 239, 247, MAT_ALUMINUM, 0u8, 2600)
     // Bath interior + Liquid Nitrogen pool (720 dK)
-    fill_rect(mut c8, mut c32, mut f, 72, 104, 231, 239, MAT_AIR, 0u8, 2600)
-    fill_rect(mut c8, mut c32, mut f, 72, 112, 231, 239, MAT_LIQUID_NITROGEN, 0u8, 720)
+    fill_rect(mut c8, mut c32, mut f, 72, 104, 231, 239, MAT_AIR, 0u8, 760)
+    fill_rect(mut c8, mut c32, mut f, 72, 112, 231, 239, MAT_LIQUID_NITROGEN, 0u8, 700)
     // Insulator base, legs and footing
     fill_rect(mut c8, mut c32, mut f, 56, 248, 247, 255, MAT_INSULATOR, 0u8, 2600)
     fill_rect(mut c8, mut c32, mut f, 72, 256, 88, 297, MAT_INSULATOR, 0u8, 2600)
@@ -935,10 +998,11 @@ priv fn build_scene_9(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     fill_rect(mut c8, mut c32, mut f, 88, 276, 215, 281, MAT_INSULATOR, 0u8, 2950)
     // Submerged Cooler + cold vapor bubbles near LN2 surface (place Cooler before scatter)
     place_device(mut c8, mut c32, mut f, 88, 234, 48, 6, MAT_COOLER, 0u8, 0u8, 128u8, 0, 720)
-    scatter_rect(mut c8, mut c32, mut f, 80, 104, 224, 110, MAT_STEAM, 35, 0x91A7, 720)
+    scatter_rect(mut c8, mut c32, mut f, 80, 104, 224, 110, MAT_NITROGEN, 18, 0x91A7, 790)
     // Copper quench probe from ring arm to external Heater
     fill_rect(mut c8, mut c32, mut f, 190, 136, 241, 139, MAT_COPPER, 0u8, 720)
-    place_device(mut c8, mut c32, mut f, 242, 130, 26, 12, MAT_HEATER, 0u8, 0u8, 128u8, 1000, 2950)
+    fill_rect(mut c8, mut c32, mut f, 236, 136, 239, 139, MAT_INSULATOR, 0, 720)
+    place_device(mut c8, mut c32, mut f, 242, 135, 16, 1, MAT_HEATER, 0u8, 0u8, 128u8, 1000, 2950)
     // Battery + Capacitor circuit drivers
     place_device(mut c8, mut c32, mut f, 104, 264, 36, 12, MAT_BATTERY, 0u8, 0u8, 245u8, 2000, 2950)
     place_device(mut c8, mut c32, mut f, 152, 264, 36, 12, MAT_CAPACITOR, 1u8, 0u8, 245u8, 2000, 2950)
@@ -972,8 +1036,10 @@ priv fn build_scene_9(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     // Falling stream in the throat: sand envelope + iron filings core
     fill_rect(mut c8, mut c32, mut f, 381, 128, 398, 150, MAT_SAND, 0u8, 2950)
     fill_rect(mut c8, mut c32, mut f, 383, 134, 395, 146, MAT_IRON_FILINGS, 0u8, 2950)
+    // Keep the iron-rich side of the stream within ten cells of the pole.
+    fill_rect(mut c8, mut c32, mut f, 392, 130, 398, 154, MAT_IRON_FILINGS, 0, 2950)
     // Left-facing Magnet (variant 0 = W/left-facing pole) + insulator mounting bracket
-    place_device(mut c8, mut c32, mut f, 414, 158, 24, 22, MAT_MAGNET, 0u8, 0u8, 245u8, 1500, 2950)
+    place_device(mut c8, mut c32, mut f, 400, 158, 38, 22, MAT_MAGNET, 0u8, 0u8, 245u8, 1500, 2950)
     fill_rect(mut c8, mut c32, mut f, 438, 166, 471, 171, MAT_INSULATOR, 0u8, 2950)
     // Splitter ramp directing nonmagnetic sand into the left bin
     draw_line(mut c8, mut c32, mut f, 406, 198, 440, 212, 5, MAT_INSULATOR, 0u8, 2950)
@@ -992,7 +1058,7 @@ priv fn build_scene_9(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
 priv fn build_scene_10(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     // Organic cavern carve: Stone shell, Soil ceiling/floor, Air voids.
     fill_rect(mut c8, mut c32, mut f, 0, 0, 511, 319, MAT_STONE, 0u8, 2750)
-    fill_rect(mut c8, mut c32, mut f, 0, 0, 511, 56, MAT_SOIL, 0u8, 2750)
+    fill_rect(mut c8, mut c32, mut f, 0, 0, 511, 24, MAT_SOIL, 0u8, 2750)
     fill_rect(mut c8, mut c32, mut f, 0, 254, 511, 292, MAT_SOIL, 0u8, 2750)
     fill_circle(mut c8, mut c32, mut f, 256, 154, 120, MAT_AIR, 0u8, 2750)
     fill_circle(mut c8, mut c32, mut f, 128, 188, 84, MAT_AIR, 0u8, 2750)
@@ -1025,14 +1091,14 @@ priv fn build_scene_10(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
     fill_rect(mut c8, mut c32, mut f, 107, 186, 170, 194, MAT_WOOD, 0u8, 2800)
     draw_line(mut c8, mut c32, mut f, 103, 218, 142, 194, 7, MAT_WOOD, 0u8, 2800)
     // Crawling Termites and Sawdust trails.
-    fill_rect(mut c8, mut c32, mut f, 99, 176, 104, 188, MAT_TERMITE, 0u8, 2800)
-    fill_rect(mut c8, mut c32, mut f, 150, 122, 166, 129, MAT_TERMITE, 0u8, 2800)
-    fill_rect(mut c8, mut c32, mut f, 320, 122, 334, 129, MAT_TERMITE, 0u8, 2800)
-    fill_rect(mut c8, mut c32, mut f, 134, 188, 152, 193, MAT_TERMITE, 0u8, 2800)
-    fill_rect(mut c8, mut c32, mut f, 407, 204, 412, 216, MAT_TERMITE, 0u8, 2800)
+    fill_rect(mut c8, mut c32, mut f, 101, 180, 102, 181, MAT_TERMITE, 0u8, 2800)
+    fill_rect(mut c8, mut c32, mut f, 157, 128, 159, 129, MAT_TERMITE, 0u8, 2800)
+    fill_rect(mut c8, mut c32, mut f, 349, 128, 351, 129, MAT_TERMITE, 0u8, 2800)
+    fill_rect(mut c8, mut c32, mut f, 145, 191, 147, 192, MAT_TERMITE, 0u8, 2800)
+    fill_rect(mut c8, mut c32, mut f, 408, 206, 409, 207, MAT_TERMITE, 0u8, 2800)
     fill_rect(mut c8, mut c32, mut f, 105, 190, 107, 196, MAT_SAWDUST, 0u8, 2800)
     fill_rect(mut c8, mut c32, mut f, 159, 130, 161, 137, MAT_SAWDUST, 0u8, 2800)
-    fill_rect(mut c8, mut c32, mut f, 326, 130, 328, 137, MAT_SAWDUST, 0u8, 2800)
+    fill_rect(mut c8, mut c32, mut f, 349, 130, 350, 135, MAT_SAWDUST, 0u8, 2800)
     fill_rect(mut c8, mut c32, mut f, 146, 194, 148, 199, MAT_SAWDUST, 0u8, 2800)
     fill_rect(mut c8, mut c32, mut f, 413, 217, 415, 223, MAT_SAWDUST, 0u8, 2800)
     // Left glowing Fungus cap + Spore spawner and stem.
@@ -1068,7 +1134,7 @@ priv fn build_scene_10(mut c8: [u8], mut c32: [i32], mut f: [i32]) {
         fill_rect(mut c8, mut c32, mut f, fx, fy, fx + 1, fy + 1, MAT_FIREFLY, 0u8, 2850)
     }
     // Ceiling Water drip spawner (36-tick interval).
-    place_spawner(mut c8, mut c32, mut f, 248, 25, 12, 7, MAT_WATER, 36u8, 2400)
+    place_spawner(mut c8, mut c32, mut f, 252, 28, 4, 3, MAT_WATER, 36u8, 2400)
     // Moss banks on the pool rims and floor.
     scatter_rect(mut c8, mut c32, mut f, 156, 246, 173, 251, MAT_MOSS, 55, 0xA101, 2750)
     scatter_rect(mut c8, mut c32, mut f, 338, 246, 355, 251, MAT_MOSS, 55, 0xA102, 2750)

@@ -14,6 +14,12 @@ priv fn elec_is_pin(m: u8) -> bool {
     m == MAT_BATTERY || m == MAT_GROUND || m == MAT_SOLAR_CELL || m == MAT_CAPACITOR || m == MAT_LIGHTNING
 }
 
+// Low-loss rails carry the supply front across a run of metal. Resistive
+// loads, warm superconductors and diode junctions still use the DC solve.
+priv fn elec_rail(m: u8, temp: i32) -> bool {
+    m == MAT_COPPER || m == MAT_SILVER || m == MAT_GOLD || m == MAT_WIRE || (m == MAT_SUPERCONDUCTOR && temp < ELEC_CRYO_TEMP)
+}
+
 priv fn elec_dir(variant: u8) -> (i32, i32) {
     match variant & 3 {
         0 => (1i32, 0i32),
@@ -48,10 +54,14 @@ priv fn elec_weight(cells_u8: [u8], cells_i32: [i32], i: u64) -> i32 {
     mat_conductance(m).to_i32()
 }
 
+// Values tagged +256 have a path to a live pin in this sweep set. Never
+// promote stored charge on an unplugged cable or an arc target to a source.
+priv fn elec_voltage(raw: i32) -> i32 { if raw > 127 { raw - 256 } else { raw } }
+
 priv fn elec_pot(cells_u8: [u8], scratch_i32: [i32], fields_i32: [i32], i: u64, x: u64, y: u64) -> i32 {
     let cidx = (y / CHUNK) * CHW + x / CHUNK
     if fields_i32[OFF_CHUNK_ACTIVE + cidx] != 0 {
-        scratch_i32[OFF_TEMP_NEXT + i]
+        elec_voltage(scratch_i32[OFF_TEMP_NEXT + i])
     } else {
         get_charge(cells_u8, i)
     }
@@ -491,24 +501,22 @@ pub fn step_electricity(
         }
     }
 
-    // Arcs must see the source pins before the first relaxation sweep.
-    fields_i32[HDR_ARCS_FIRED] = 0
-    elec_arcs(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, tick, seed)
-
     // The thermal pass has finished with the second scratch plane.
     for i in 0..N { scratch_i32[OFF_TEMP_NEXT + i] = get_charge(cells_u8, i) }
 
     // Four weighted relaxation sweeps over active chunks. Pins stay fixed;
     // isolated nodes decay toward zero.
     for sweep in 0..4u64 {
-        for c in 0..CHN {
+        let reverse = (sweep & 1) != 0
+        for chunk in 0..CHN {
+            let c = if reverse { CHN - 1 - chunk } else { chunk }
             if (active[c >> 6] & (1u64 << (c & 63))) == 0 { continue }
             let bx = (c % CHW) * CHUNK
             let by = (c / CHW) * CHUNK
             for yy in 0..CHUNK {
-                let y = by + yy
+                let y = by + (if reverse { CHUNK - 1 - yy } else { yy })
                 for xx in 0..CHUNK {
-                    let x = bx + xx
+                    let x = bx + (if reverse { CHUNK - 1 - xx } else { xx })
                     let i = y * W + x
                     let m = get_mat(cells_u8, i)
                     if m == MAT_AIR || elec_is_pin(m) { continue }
@@ -517,6 +525,10 @@ pub fn step_electricity(
                     // Four weights <=255 and |v|<=128 fit comfortably in i32.
                     let sum_g = 0i32
                     let sum_gv = 0i32
+                    let rail = elec_rail(m, cells_i32[i])
+                    let supply = 0i32
+                    let linked = false
+                    let grounded = false
                     for direction in 0u8..4 {
                         let (dx, dy) = elec_dir(direction)
                         let nx = x.to_i32() + dx
@@ -526,23 +538,48 @@ pub fn step_electricity(
                         if cells_u8[j] == MAT_AIR { continue }
                         let w = elec_edge_g(cells_u8, cells_i32, fields_i32, scratch_i32, x, y, i, nx.to_u64(), ny.to_u64(), j)
                         sum_g += w
-                        sum_gv += w * scratch_i32[OFF_TEMP_NEXT + j]
+                        let raw = scratch_i32[OFF_TEMP_NEXT + j]
+                        let neighbor = elec_voltage(raw)
+                        sum_gv += w * neighbor
+                        if rail && w > 0 {
+                            let other = cells_u8[j]
+                            let conductor = elec_rail(other, cells_i32[j])
+                            if conductor { linked = true }
+                            if other == MAT_GROUND { grounded = true }
+                            if raw > 127 || elec_is_pin(other) { supply = std.num.max(supply, neighbor) }
+                        }
                     }
-                    let v = scratch_i32[OFF_TEMP_NEXT + i]
+                    let v = elec_voltage(scratch_i32[OFF_TEMP_NEXT + i])
                     if sum_g == 0 {
                         scratch_i32[OFF_TEMP_NEXT + i] = elec_decay(v)
                     } else {
                         let num = v * sum_g + 2 * sum_gv
-                        scratch_i32[OFF_TEMP_NEXT + i] = num / (3 * sum_g)
+                        let solved = num / (3 * sum_g)
+                        if linked && !grounded && supply > 0 {
+                            scratch_i32[OFF_TEMP_NEXT + i] = 256 + supply
+                        } else if linked && sweep == 3 && !grounded && supply == 0 {
+                            scratch_i32[OFF_TEMP_NEXT + i] = solved - std.num.clamp(solved, -1, 1)
+                        } else { scratch_i32[OFF_TEMP_NEXT + i] = solved }
                     }
                 }
             }
         }
     }
 
+    // Commit the solved network before looking for gas paths. Electrolysis
+    // can open a gap, but its new products must not be struck until next tick.
+    for i in 0..N {
+        let v = elec_voltage(scratch_i32[OFF_TEMP_NEXT + i])
+        scratch_i32[OFF_TEMP_NEXT + i] = v
+        if get_charge(cells_u8, i) != v {
+            set_charge(mut cells_u8, i, v)
+            wake_chunk_xy(mut fields_i32, i % W, i / W)
+        }
+    }
+    fields_i32[HDR_ARCS_FIRED] = 0
+    elec_arcs(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, tick, seed)
     let electro_budget = 16i32
-    // Write solved potentials back, then Joule heat, drains, capacitor
-    // charging and electrolysis on the same active snapshot.
+    // Joule heat, drains, capacitor charging and electrolysis.
     for c in 0..CHN {
         if (active[c >> 6] & (1u64 << (c & 63))) == 0 { continue }
         let bx = (c % CHW) * CHUNK
@@ -554,13 +591,6 @@ pub fn step_electricity(
                 let i = y * W + x
                 let m = get_mat(cells_u8, i)
                 if m == MAT_AIR { continue }
-                if elec_weight(cells_u8, cells_i32, i) > 0 || elec_is_pin(m) {
-                    let v = std.num.clamp(scratch_i32[OFF_TEMP_NEXT + i], -128, 127)
-                    if get_charge(cells_u8, i) != v {
-                        set_charge(mut cells_u8, i, v)
-                        wake_chunk_xy(mut fields_i32, x, y)
-                    }
-                }
                 if m == MAT_BATTERY {
                     let st = get_store(cells_i32, i)
                     if st > 0 && elec_has_load(cells_u8, cells_i32, i, x, y) {
@@ -619,7 +649,7 @@ priv fn arc_gas(m: u8) -> bool { m == MAT_AIR || mat_state(m) == STATE_GAS }
 priv fn arc_strike(mut c: [u8], mut t: [i32], mut f: [i32], mut s: [i32], i: u64, branch: bool) {
     let x = i % W
     let y = i / W
-    let heat = if branch { 12000i32 } else { 64000i32 }
+    let heat = if branch { 12000i32 } else if arc_gas(c[i]) { 64000 } else { 1800 }
     elec_heat(mut t, mut f, c, i, heat, x, y)
     if mat_flammable(c[i]) > 0 { c[OFF_FLAGS + i] = c[OFF_FLAGS + i] | FLAG_BURNING }
     if branch { photon_add(mut s, i, 104, 72, 218) }
@@ -733,8 +763,13 @@ priv fn arc_search(mut c: [u8], mut t: [i32], mut f: [i32], mut s: [i32], root: 
 }
 
 priv fn elec_arcs(mut c: [u8], mut t: [i32], mut f: [i32], mut s: [i32], tick: u64, seed: u64) {
-    let searches = 0i32
+    let tips: [u64; 16] = [0u64; 16]
+    let faces_saved: [u64; 16] = [0u64; 16]
+    let nt = 0u64
+    let nf = 0u64
     let start = tick % N * 997 % N
+    // Sharp tips concentrate the field. Give them first use of the bounded
+    // searches so broad battery faces cannot starve a distant spark gap.
     for k in 0..N {
         let i = (start + k) % N
         if c[i] == MAT_AIR { continue }
@@ -744,12 +779,26 @@ priv fn elec_arcs(mut c: [u8], mut t: [i32], mut f: [i32], mut s: [i32], tick: u
         let x = i % W
         let y = i / W
         if f[OFF_CHUNK_ACTIVE + (y / CHUNK) * CHW + x / CHUNK] == 0 { continue }
-        if !((x > 0 && arc_gas(c[i - 1])) || (x + 1 < W && arc_gas(c[i + 1])) || (y > 0 && arc_gas(c[i - W])) || (y + 1 < H && arc_gas(c[i + W]))) { continue }
-        searches += 1
+        let faces = 0i32
+        if x > 0 && arc_gas(c[i - 1]) { faces += 1 }
+        if x + 1 < W && arc_gas(c[i + 1]) { faces += 1 }
+        if y > 0 && arc_gas(c[i - W]) { faces += 1 }
+        if y + 1 < H && arc_gas(c[i + W]) { faces += 1 }
+        if faces >= 3 {
+            tips[nt] = i
+            nt += 1
+            if nt == 16 { break }
+        } else if faces > 0 && nf < 16 {
+            faces_saved[nf] = i
+            nf += 1
+        }
+    }
+    for k in 0..std.num.min(16u64, nt + nf) {
+        let i = if k < nt { tips[k] } else { faces_saved[k - nt] }
+        if photon_abs(get_charge(c, i)) <= 70 { continue }
         if arc_search(mut c, mut t, mut f, mut s, i, tick, seed) {
             f[HDR_ARCS_FIRED] += 1
             add_sound_telemetry(mut f, HDR_SND_ELECTRIC, 1)
         }
-        if searches >= 16 { break }
     }
 }

@@ -1,17 +1,260 @@
 namespace alchemy_core
 
+// Read-only mirrors of the material tables in materials.blood, indexed by the
+// full u8 range (unlisted ids keep the material helpers' defaults). FACE_K
+// folds the insulator check into entry 110 = 0 so min(FACE_K[a], FACE_K[b])
+// is zero for any insulator face. Keep in sync with materials.blood.
+priv const FACE_K: [u8; 256] = [
+    4u8, 22u8, 40u8, 18u8, 26u8, 38u8, 16u8, 14u8, 6u8, 4u8, 9u8, 28u8, 110u8, 30u8, 32u8, 14u8,
+    24u8, 55u8, 4u8, 25u8, 17u8, 22u8, 12u8, 135u8, 42u8, 5u8, 14u8, 6u8, 2u8, 3u8, 4u8, 2u8,
+    5u8, 3u8, 3u8, 12u8, 3u8, 45u8, 32u8, 32u8, 10u8, 18u8, 20u8, 38u8, 58u8, 165u8, 5u8, 6u8,
+    5u8, 220u8, 140u8, 175u8, 245u8, 180u8, 60u8, 82u8, 130u8, 95u8, 19u8, 64u8, 37u8, 18u8, 18u8, 205u8,
+    250u8, 14u8, 24u8, 16u8, 9u8, 8u8, 15u8, 170u8, 13u8, 28u8, 27u8, 32u8, 52u8, 24u8, 16u8, 25u8,
+    48u8, 34u8, 27u8, 13u8, 6u8, 7u8, 14u8, 11u8, 16u8, 11u8, 20u8, 28u8, 58u8, 4u8, 9u8, 13u8,
+    15u8, 35u8, 65u8, 40u8, 36u8, 55u8, 255u8, 110u8, 30u8, 95u8, 33u8, 30u8, 28u8, 14u8, 0u8, 46u8,
+    28u8, 138u8, 190u8, 170u8, 105u8, 88u8, 165u8, 32u8, 32u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+]
+
+priv const C_HEAT: [u8; 256] = [
+    16u8, 62u8, 55u8, 70u8, 74u8, 58u8, 78u8, 45u8, 48u8, 16u8, 85u8, 60u8, 30u8, 250u8, 225u8, 115u8,
+    9u8, 60u8, 120u8, 160u8, 140u8, 150u8, 90u8, 45u8, 50u8, 15u8, 229u8, 33u8, 16u8, 14u8, 17u8, 8u8,
+    35u8, 24u8, 30u8, 83u8, 18u8, 40u8, 34u8, 180u8, 38u8, 32u8, 30u8, 42u8, 36u8, 20u8, 28u8, 30u8,
+    22u8, 23u8, 27u8, 8u8, 14u8, 23u8, 16u8, 43u8, 55u8, 8u8, 8u8, 24u8, 14u8, 12u8, 16u8, 6u8,
+    1u8, 26u8, 30u8, 100u8, 46u8, 34u8, 30u8, 3u8, 22u8, 34u8, 30u8, 38u8, 30u8, 28u8, 24u8, 34u8,
+    38u8, 22u8, 40u8, 34u8, 26u8, 60u8, 95u8, 85u8, 110u8, 88u8, 140u8, 180u8, 55u8, 25u8, 100u8, 70u8,
+    65u8, 40u8, 32u8, 38u8, 36u8, 42u8, 31u8, 28u8, 31u8, 36u8, 35u8, 34u8, 32u8, 30u8, 8u8, 34u8,
+    16u8, 26u8, 20u8, 22u8, 26u8, 24u8, 28u8, 12u8, 12u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+]
+
+priv const PHASE_LOW: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 39u8, 39u8, 0u8,
+    0u8, 37u8, 0u8, 0u8, 0u8, 0u8, 0u8, 50u8, 97u8, 0u8, 0u8, 13u8, 0u8, 0u8, 18u8, 0u8,
+    0u8, 73u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+priv const PHASE_HIGH: [u8; 256] = [
+    0u8, 24u8, 17u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 13u8, 0u8, 0u8, 23u8, 27u8, 27u8, 34u8,
+    0u8, 0u8, 30u8, 27u8, 34u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 17u8, 17u8, 13u8, 0u8, 0u8, 0u8, 0u8, 24u8, 0u8, 0u8, 0u8,
+    0u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 33u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 24u8, 24u8, 24u8, 24u8, 24u8, 0u8, 0u8, 0u8, 0u8, 24u8, 24u8, 24u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+priv const T_FREEZE: [i32; 256] = [
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 2710i32, 2520i32, 0i32,
+    0i32, 14000i32, 0i32, 0i32, 0i32, 0i32, 0i32, 18030i32, 16500i32, 0i32, 0i32, 3710i32, 0i32, 0i32, 764i32, 0i32,
+    0i32, 3860i32, 3490i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+]
+
+priv const T_MELT: [i32; 256] = [
+    0i32, 17200i32, 15200i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 2750i32, 0i32, 0i32, 18110i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 15200i32, 14500i32, 2750i32, 0i32, 0i32, 0i32, 0i32, 19800i32, 0i32, 0i32, 0i32,
+    0i32, 13580i32, 18110i32, 13370i32, 12350i32, 13580i32, 15000i32, 16870i32, 9330i32, 36950i32, 6000i32, 6930i32, 5050i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 17200i32, 16800i32, 17000i32, 17100i32, 19800i32, 0i32, 0i32, 0i32, 0i32, 16600i32, 16600i32, 16600i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+]
+
+priv const T_HOT: [i32; 256] = [
+    0i32, 17200i32, 15200i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 2750i32, 0i32, 0i32, 18110i32, 3750i32, 3800i32, 5600i32,
+    0i32, 0i32, 784i32, 3780i32, 3530i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 15200i32, 14500i32, 2750i32, 0i32, 0i32, 0i32, 0i32, 19800i32, 0i32, 0i32, 0i32,
+    0i32, 13580i32, 18110i32, 13370i32, 12350i32, 13580i32, 15000i32, 16870i32, 9330i32, 36950i32, 6000i32, 6930i32, 5050i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 3900i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 17200i32, 16800i32, 17000i32, 17100i32, 19800i32, 0i32, 0i32, 0i32, 0i32, 16600i32, 16600i32, 16600i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+]
+
+priv const T_LATENT: [i32; 256] = [
+    0i32, 160000i32, 190000i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 159800i32, 0i32, 0i32, 118000i32, 1080000i32, 1080000i32, 132000i32,
+    0i32, 190000i32, 95400i32, 360000i32, 403000i32, 0i32, 0i32, 118000i32, 160000i32, 0i32, 0i32, 1080000i32, 0i32, 0i32, 95400i32, 0i32,
+    0i32, 360000i32, 403000i32, 0i32, 0i32, 190000i32, 190000i32, 159800i32, 0i32, 0i32, 0i32, 0i32, 160000i32, 0i32, 0i32, 0i32,
+    0i32, 98000i32, 118000i32, 30600i32, 50100i32, 98000i32, 88000i32, 855000i32, 190000i32, 92000i32, 11000i32, 53600i32, 28400i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 360000i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 160000i32, 160000i32, 160000i32, 160000i32, 170000i32, 0i32, 0i32, 0i32, 0i32, 160000i32, 160000i32, 160000i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+]
+
+priv const MAT_STATE: [u8; 256] = [
+    0u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 3u8, 3u8, 3u8,
+    3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 2u8,
+    2u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 5u8, 1u8, 5u8,
+    5u8, 2u8, 2u8, 3u8, 1u8, 1u8, 1u8, 5u8, 2u8, 3u8, 3u8, 3u8, 1u8, 2u8, 1u8, 3u8,
+    2u8, 1u8, 3u8, 3u8, 1u8, 2u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 2u8, 6u8, 6u8,
+    6u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 7u8,
+    7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+priv const BURN_IGNITE: [i32; 256] = [
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 6200i32, 6800i32, 0i32, 0i32, 4500i32, 0i32, 0i32, 0i32, 0i32, 6800i32,
+    0i32, 0i32, 0i32, 0i32, 6300i32, 0i32, 7200i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    9240i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 5600i32, 0i32, 0i32, 0i32, 0i32, 0i32, 5200i32, 0i32,
+    6400i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 6000i32, 0i32, 0i32, 9000i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 9600i32, 0i32, 0i32, 4100i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 4300i32, 4900i32, 5000i32, 4700i32, 4900i32, 4600i32, 4800i32, 0i32, 4200i32, 4700i32, 5300i32,
+    5100i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+]
+
+// 1 when burn_packet can act on this material (energy packets and ignitable
+// fuels); 0 skips the source pass without changing any state.
+priv const BURN_RELEVANT: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8,
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 1u8, 1u8,
+    0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 1u8, 1u8, 1u8,
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+test "thermal fast paths match canonical materials for every input byte" {
+    assert face_weight(MAT_AIR, MAT_AIR) == 64
+    for idx in 0u64..256 {
+        let id = idx.to_u8()
+        let k = if id == MAT_INSULATOR { 0u8 } else { mat_k_therm(id) }
+        assert FACE_K[idx] == k && C_HEAT[idx] == mat_c_heat(id)
+        assert PHASE_LOW[idx] == mat_phase_low(id) && PHASE_HIGH[idx] == mat_phase_high(id)
+        assert T_FREEZE[idx] == mat_t_freeze(id) && T_MELT[idx] == mat_t_melt(id)
+        assert T_HOT[idx] == std.num.max(mat_t_boil(id), mat_t_melt(id))
+        assert T_LATENT[idx] == mat_latent_heat(id) && MAT_STATE[idx] == mat_state(id)
+        if mat_phase_high(id) == MAT_MOLTEN_METAL { assert T_MELT[idx] - 80 == alloy_freeze_temp(id) }
+        let ignition = if mat_flammable(id) == 0 || is_explosive(id) { 0i32 } else { mat_t_ignite(id) }
+        assert BURN_IGNITE[idx] == ignition
+        let source = mat_state(id) == STATE_ENERGY || id == MAT_EMBER || id == MAT_SMOKE || ignition != 0
+        assert (BURN_RELEVANT[idx] != 0) == (source && id != MAT_LIGHTNING)
+    }
+}
+
+@inline
+priv fn min_u8(a: u8, b: u8) -> u8 {
+    if a < b { a } else { b }
+}
+
+@inline
+priv fn clamp_temp(x: i32) -> i32 {
+    if x < MIN_TEMP { MIN_TEMP } else if x > MAX_TEMP { MAX_TEMP } else { x }
+}
+
 // The same conductance is used on both sides of each face. The maximum
 // Courant number per face is 255/1024, even for the lighter packet.
 @inline
 priv fn face_weight(m: u8, n: u8) -> i32 {
-    if m == MAT_INSULATOR || n == MAT_INSULATOR { return 0 }
-    let k = std.num.min(mat_k_therm(m), mat_k_therm(n))
-    let c = std.num.min(mat_c_heat(m), mat_c_heat(n))
-    k.to_i32() * c.to_i32()
+    let k = min_u8(FACE_K[m.to_u64()], FACE_K[n.to_u64()]).to_i32()
+    let c = min_u8(C_HEAT[m.to_u64()], C_HEAT[n.to_u64()]).to_i32()
+    k * c
 }
 
 // Four independent faces. Round toward zero before summing: opposite
 // directed faces cancel exactly, including across vector boundaries.
+@inline
 priv fn heat_flux(a: [u8], t: [i32], i: u64, j: u64, center: simd<i32, 4>) -> simd<i32, 4> {
     let other = std.simd.i32x4.load_slice(t, j)
     let diff = other.wrapping_sub(center)
@@ -26,29 +269,95 @@ priv fn heat_flux(a: [u8], t: [i32], i: u64, j: u64, center: simd<i32, 4>) -> si
 
 @inline
 priv fn face_flux(delta: i32, m: u8, n: u8) -> i32 {
+    if delta == 0 { return 0 }
     (delta.to_i64() * face_weight(m, n).to_i64() / 1024).to_i32()
 }
 
-priv fn diffuse_row(a: [u8], t: [i32], mut scratch: [i32], base: u64, west: bool, east: bool, north: bool, south: bool) {
+// Same flux with its wrapped temperature difference. The reverse face reuses
+// the flux negated, except when the wrapped difference is INT_MIN, where both
+// directions see the identical delta and therefore the identical flux.
+@inline
+priv fn heat_flux_pair(a: [u8], t: [i32], i: u64, j: u64, center: simd<i32, 4>) -> (simd<i32, 4>, simd<i32, 4>) {
+    let other = std.simd.i32x4.load_slice(t, j)
+    let diff = other.wrapping_sub(center)
+    if (diff == std.simd.i32x4.splat(0)).all() { return (diff, diff) }
+    let mi = std.simd.u8x16.load(a, i)
+    let mj = std.simd.u8x16.load(a, j)
+    let air_i = (std.simd.u8x16.in_range(mi, MAT_AIR, MAT_AIR).bitmask() & 15u32) == 15u32
+    let air_j = (std.simd.u8x16.in_range(mj, MAT_AIR, MAT_AIR).bitmask() & 15u32) == 15u32
+    if air_i && air_j {
+        let flux = std.simd.i32x4.from_array([
+            diff.lane(0) / 16,
+            diff.lane(1) / 16,
+            diff.lane(2) / 16,
+            diff.lane(3) / 16,
+        ])
+        return (flux, diff)
+    }
+    let flux = std.simd.i32x4.from_array([
+        face_flux(diff.lane(0), a[i], a[j]),
+        face_flux(diff.lane(1), a[i + 1], a[j + 1]),
+        face_flux(diff.lane(2), a[i + 2], a[j + 2]),
+        face_flux(diff.lane(3), a[i + 3], a[j + 3]),
+    ])
+    (flux, diff)
+}
+
+@inline
+priv fn reverse_flux(diff: simd<i32, 4>, flux: simd<i32, 4>) -> simd<i32, 4> {
+    let zero = std.simd.i32x4.splat(0)
+    let neg = zero.wrapping_sub(flux)
+    let is_min = diff == std.simd.i32x4.splat(std.i32.MIN)
+    std.simd.i32x4.select(is_min, flux, neg)
+}
+
+// Process a 16x16 chunk. Each undirected face is computed once: east faces
+// feed the next four-cell group's west edge (edge[row]) and south faces feed
+// the next row's north carry. All additions wrap and keep the per-face
+// truncation order, so sums match computing every directed face separately.
+priv fn diffuse_chunk(a: [u8], t: [i32], mut scratch: [i32], x: u64, y: u64, west: bool, east: bool, north_chunk: bool, south_chunk: bool) {
+    let zero = std.simd.i32x4.splat(0)
+    let edge: [i32; 16] = [0; 16]
+    let chunk_base = y * W + x
     for group in 0u64..4 {
-        let i = base + group * 4
-        let center = std.simd.i32x4.load_slice(t, i)
-        let flux = std.simd.i32x4.splat(0)
-        if north { flux = heat_flux(a, t, i, i - W, center) }
-        if south { flux = flux.wrapping_add(heat_flux(a, t, i, i + W, center)) }
-        if group > 0 || west {
-            flux = flux.wrapping_add(heat_flux(a, t, i, i - 1, center))
+        let gx = chunk_base + group * 4
+        let carry0 = if north_chunk {
+            heat_flux(a, t, gx, gx - W, std.simd.i32x4.load_slice(t, gx))
         } else {
-            let lanes = heat_flux(a, t, i + 1, i, std.simd.i32x4.load_slice(t, i + 1))
-            flux = flux.wrapping_add(std.simd.i32x4.from_array([0, lanes.lane(0), lanes.lane(1), lanes.lane(2)]))
+            zero
         }
-        if group < 3 || east {
-            flux = flux.wrapping_add(heat_flux(a, t, i, i + 1, center))
-        } else {
-            let lanes = heat_flux(a, t, i - 1, i, std.simd.i32x4.load_slice(t, i - 1))
-            flux = flux.wrapping_add(std.simd.i32x4.from_array([lanes.lane(1), lanes.lane(2), lanes.lane(3), 0]))
+        let carry = carry0
+        for row in 0u64..CHUNK {
+            let i = gx + row * W
+            let center = std.simd.i32x4.load_slice(t, i)
+            let (e_flux, e_diff) = heat_flux_pair(a, t, i, i + 1, center)
+            let e = if group == 3 && !east {
+                std.simd.i32x4.from_array([e_flux.lane(0), e_flux.lane(1), e_flux.lane(2), 0])
+            } else {
+                e_flux
+            }
+            let rev_e = reverse_flux(e_diff, e_flux)
+            let w0 = if group == 0 {
+                if west { face_flux(t[i - 1].wrapping_sub(t[i]), a[i], a[i - 1]) } else { 0 }
+            } else {
+                edge[row]
+            }
+            let horiz = e.wrapping_add(std.simd.i32x4.from_array([
+                w0, rev_e.lane(0), rev_e.lane(1), rev_e.lane(2),
+            ]))
+            if group < 3 { edge[row] = rev_e.lane(3) }
+            let south = row + 1 < CHUNK || south_chunk
+            let (s_flux, s_diff) = if south {
+                heat_flux_pair(a, t, i, i + W, center)
+            } else {
+                (zero, zero)
+            }
+            let flux = horiz.wrapping_add(carry).wrapping_add(s_flux)
+            std.simd.i32x4.store_slice(flux, mut scratch, OFF_TEMP_NEXT + i)
+            if row + 1 < CHUNK {
+                carry = reverse_flux(s_diff, s_flux)
+            }
         }
-        std.simd.i32x4.store_slice(flux, mut scratch, OFF_TEMP_NEXT + i)
     }
 }
 
@@ -58,14 +367,29 @@ priv fn diffuse_row(a: [u8], t: [i32], mut scratch: [i32], base: u64, west: bool
 // first cancels that payment; completing one carries surplus into the product.
 priv fn decode_heat(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, q: i32) {
     let m = a[i]
-    let c = mat_c_heat(m).to_i32()
-    let origin = get_variant(a, i)
-    let metal = m == MAT_MOLTEN_METAL && mat_phase_high(origin) == MAT_MOLTEN_METAL
-    let low = if metal { origin } else { mat_phase_low(m) }
-    let high = mat_phase_high(m)
-    let freeze = if metal { alloy_freeze_temp(origin) } else { mat_t_freeze(m) }
-    let hot = std.num.max(mat_t_boil(m), mat_t_melt(m))
-    let temp = std.num.clamp(t[i], MIN_TEMP, MAX_TEMP)
+    let c = C_HEAT[m.to_u64()].to_i32()
+    let high = PHASE_HIGH[m.to_u64()]
+    let low_base = PHASE_LOW[m.to_u64()]
+    // Materials with no low or high phase cannot change phase. Their origin
+    // variant is irrelevant, and MAT_MOLTEN_METAL is excluded because its
+    // PHASE_LOW is nonzero.
+    if low_base == MAT_AIR && high == MAT_AIR {
+        let temp = clamp_temp(t[i])
+        let h = get_enthalpy(t, i)
+        let sensible = c * temp
+        let residual = h - sensible
+        let energy = (if residual > -c && residual < c { h } else { sensible }) + q
+        let degree = energy / c
+        let out = clamp_temp(degree)
+        t[i] = out
+        t[OFF_ENTHALPY + i] = if degree != out { out * c } else { energy }
+        return
+    }
+    let metal = m == MAT_MOLTEN_METAL && PHASE_HIGH[get_variant(a, i).to_u64()] == MAT_MOLTEN_METAL
+    let low = if metal { get_variant(a, i) } else { low_base }
+    let freeze = if metal { T_MELT[get_variant(a, i).to_u64()] - 80 } else { T_FREEZE[m.to_u64()] }
+    let hot = T_HOT[m.to_u64()]
+    let temp = clamp_temp(t[i])
     let h = get_enthalpy(t, i)
     let sensible = c * temp
     let residual = h - sensible
@@ -74,41 +398,47 @@ priv fn decode_heat(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, q: i32) {
     let energy = (if heating || cooling || (residual > -c && residual < c) { h } else { sensible }) + q
     let next = m
     let result = energy
-    let degree = energy / c
+    let c_next = c
+    let degree = 0i32
     if high != MAT_AIR && energy > hot * c {
-        let excess = energy - hot * c - mat_latent_heat(m)
         degree = hot
+        let excess = energy - hot * c - T_LATENT[m.to_u64()]
         if excess >= 0 {
             next = high
-            result = mat_c_heat(next).to_i32() * hot + excess
+            c_next = C_HEAT[next.to_u64()].to_i32()
+            result = c_next * hot + excess
         }
     } else if low != MAT_AIR && energy < freeze * c {
-        let excess = energy - freeze * c + mat_latent_heat(low)
         degree = freeze
+        let excess = energy - freeze * c + T_LATENT[low.to_u64()]
         if excess <= 0 {
             next = low
-            result = mat_c_heat(next).to_i32() * freeze + excess
+            c_next = C_HEAT[next.to_u64()].to_i32()
+            result = c_next * freeze + excess
         }
+    } else {
+        degree = energy / c
     }
     if next != m {
         a[i] = next
         a[OFF_VARIANT + i] = if next == MAT_MOLTEN_METAL { m } else { 0 }
         a[OFF_FLAGS + i] = (a[OFF_FLAGS + i] & GRAIN_MASK) | FLAG_REACTED
         a[OFF_LIFE + i] = 0
-        degree = result / mat_c_heat(next).to_i32()
+        degree = result / c_next
         if next == MAT_STEAM || m == MAT_STEAM { add_sound_telemetry(mut f, HDR_SND_STEAM, 1) }
     }
-    t[i] = std.num.clamp(degree, MIN_TEMP, MAX_TEMP)
-    t[OFF_ENTHALPY + i] = if degree != t[i] { t[i] * mat_c_heat(next).to_i32() } else { result }
+    let out = clamp_temp(degree)
+    t[i] = out
+    t[OFF_ENTHALPY + i] = if degree != out { out * c_next } else { result }
 }
 
 priv fn burn_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, tick: u64, seed: u64) {
     let m = a[i]
-    let x = i % W
-    let y = i / W
-    let b = OFF_O2 + y / COARSE * CW + x / COARSE
     if m == MAT_LIGHTNING { return }
-    if mat_state(m) == STATE_ENERGY || m == MAT_EMBER || m == MAT_SMOKE {
+    let state = MAT_STATE[m.to_u64()]
+    if state == STATE_ENERGY || m == MAT_EMBER || m == MAT_SMOKE {
+        let x = i % W
+        let y = i / W
         let life = get_life(a, i)
         if life <= 1 {
             let product = if m == MAT_EMBER { MAT_ASH } else if m == MAT_FIRE { MAT_SMOKE } else if m == MAT_SMOKE { MAT_CARBON_DIOXIDE } else { MAT_AIR }
@@ -123,67 +453,96 @@ priv fn burn_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, tick: u64, 
         }
         a[OFF_LIFE + i] = life - 1
         let ambient = f[HDR_AMBIENT_TEMP]
-        let loss = std.num.max(0i32, t[i] - ambient) / life.to_i32()
-        t[i] = std.num.clamp(t[i] - loss, MIN_TEMP, MAX_TEMP)
-        t[OFF_ENTHALPY + i] = mat_c_heat(m).to_i32() * t[i]
+        let temp = t[i]
+        let excess = temp - ambient
+        let loss = (if excess > 0 { excess } else { 0i32 }) / life.to_i32()
+        let cooled = clamp_temp(temp - loss)
+        t[i] = cooled
+        t[OFF_ENTHALPY + i] = C_HEAT[m.to_u64()].to_i32() * cooled
         if m == MAT_FIRE { add_sound_telemetry(mut f, HDR_SND_FIRE, 1) }
         wake_chunk_xy(mut f, x, y)
         return
     }
-    let ignition = mat_t_ignite(m)
-    if ignition == 0 || mat_flammable(m) == 0 || is_explosive(m) { return }
-    let burning = get_flags(a, i) & FLAG_BURNING != 0
-    if t[i] < ignition && !burning { return }
-    if f[b] <= 0 || t[i] < ignition * 3 / 4 || get_store(t, i) <= 0 {
-        a[OFF_FLAGS + i] = a[OFF_FLAGS + i] & 251
+    let ignition = BURN_IGNITE[m.to_u64()]
+    if ignition == 0 { return }
+    let flags = a[OFF_FLAGS + i]
+    let burning = flags & FLAG_BURNING != 0
+    let temp = t[i]
+    if temp < ignition && !burning { return }
+    let x = i % W
+    let y = i / W
+    let b = OFF_O2 + y / COARSE * CW + x / COARSE
+    let store = get_store(t, i)
+    if f[b] <= 0 || temp < ignition * 3 / 4 || store <= 0 {
+        a[OFF_FLAGS + i] = flags & 251
         return
     }
     f[b] -= 1
-    a[OFF_FLAGS + i] = a[OFF_FLAGS + i] | FLAG_BURNING
-    let fuel = std.num.min(500i32, get_store(t, i))
-    t[OFF_STORE + i] -= fuel
-    t[i] = std.num.min(MAX_TEMP, t[i] + fuel)
-    t[OFF_ENTHALPY + i] = mat_c_heat(m).to_i32() * t[i]
+    a[OFF_FLAGS + i] = flags | FLAG_BURNING
+    let fuel = if store < 500i32 { store } else { 500i32 }
+    let remaining = store - fuel
+    t[OFF_STORE + i] = remaining
+    let raw = temp + fuel
+    let heated = if raw < MAX_TEMP { raw } else { MAX_TEMP }
+    t[i] = heated
+    t[OFF_ENTHALPY + i] = C_HEAT[m.to_u64()].to_i32() * heated
     add_sound_telemetry(mut f, HDR_SND_FIRE, 1)
-    wake_chunk_xy(mut f, x, y)
-    let h = hash_cell(seed, tick, x, y, 77)
-    if get_store(t, i) == 0 {
-        let product = if mat_state(m) == STATE_GAS { MAT_CARBON_DIOXIDE } else if h & 1 == 0 { MAT_EMBER } else { MAT_ASH }
-        let temp = t[i]
-        place_cell(mut a, mut t, mut f, x, y, product, 0, temp)
+    if remaining == 0 {
+        let product = if state == STATE_GAS {
+            MAT_CARBON_DIOXIDE
+        } else {
+            let h = hash_cell(seed, tick, x, y, 77)
+            if h & 1 == 0 { MAT_EMBER } else { MAT_ASH }
+        }
+        place_cell(mut a, mut t, mut f, x, y, product, 0, heated)
         a[OFF_FLAGS + i] = a[OFF_FLAGS + i] | FLAG_REACTED
     } else {
+        wake_chunk_xy(mut f, x, y)
+        let h = hash_cell(seed, tick, x, y, 77)
         let dx = (h % 3).to_i32() - 1
-        let j = motion_offset(i, dx, -1)
-        if j < N && a[j] == MAT_AIR {
-            place_cell(mut a, mut t, mut f, j % W, j / W, MAT_FIRE, 0, 0)
-            a[OFF_FLAGS + j] = a[OFF_FLAGS + j] | FLAG_REACTED
+        let nx = x.to_i32() + dx
+        let ny = y.to_i32() - 1
+        if nx >= 0 && nx < 512 && ny >= 0 && ny < 320 {
+            let j = ny.to_u64() * W + nx.to_u64()
+            if a[j] == MAT_AIR {
+                place_cell(mut a, mut t, mut f, nx.to_u64(), ny.to_u64(), MAT_FIRE, 0, 0)
+                a[OFF_FLAGS + j] = a[OFF_FLAGS + j] | FLAG_REACTED
+            }
         }
     }
 }
 
 pub fn step_thermo_simd(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], mut scratch_i32: [i32], tick: u64, seed: u64) {
     if !buffers_valid(cells_u8, cells_i32, fields_i32, scratch_i32) { return }
-    // Wake calls update both masks. Freeze the set of rows whose scratch
+    // Wake calls update both masks. Freeze the set of chunks whose scratch
     // is valid, so a newly woken neighbor cannot consume last tick's flux.
-    let active: [i32; 640] = [0; 640]
-    for k in 0..CHN { active[k] = fields_i32[OFF_CHUNK_ACTIVE + k] }
+    let amask: [u8; 640] = [0; 640]
+    let act: [u16; 640] = [0; 640]
+    let nact: u64 = 0
     for k in 0..CHN {
-        if active[k] == 0 { continue }
-        let x = k % CHW * CHUNK
-        let y = k / CHW * CHUNK
-        let west = x > 0 && active[k - 1] != 0
-        let east = x + CHUNK < W && active[k + 1] != 0
-        for row in 0..CHUNK {
-            let north = row > 0 || y > 0 && active[k - CHW] != 0
-            let south = row + 1 < CHUNK || y + CHUNK < H && active[k + CHW] != 0
-            diffuse_row(cells_u8, cells_i32, mut scratch_i32, (y + row) * W + x, west, east, north, south)
+        if fields_i32[OFF_CHUNK_ACTIVE + k] != 0 {
+            amask[k] = 1u8
+            act[nact] = k.to_u16()
+            nact += 1
         }
     }
-    for k in 0..CHN {
-        if active[k] == 0 { continue }
+    for a_idx in 0..nact {
+        let k = act[a_idx].to_u64()
         let x = k % CHW * CHUNK
         let y = k / CHW * CHUNK
+        let west = x > 0 && amask[k - 1] != 0
+        let east = x + CHUNK < W && amask[k + 1] != 0
+        let north = y > 0 && amask[k - CHW] != 0
+        let south = y + CHUNK < H && amask[k + CHW] != 0
+        diffuse_chunk(cells_u8, cells_i32, mut scratch_i32, x, y, west, east, north, south)
+    }
+    let ambient = fields_i32[HDR_AMBIENT_TEMP]
+    let air_c = C_HEAT[MAT_AIR.to_u64()].to_i32()
+    for a_idx in 0..nact {
+        let k = act[a_idx].to_u64()
+        let x = k % CHW * CHUNK
+        let y = k / CHW * CHUNK
+        let interior = x > 0 && x + CHUNK < W && y > 0 && y + CHUNK < H
         let dirty = false
         for row in 0..CHUNK {
             let base = (y + row) * W + x
@@ -191,8 +550,8 @@ pub fn step_thermo_simd(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32
                 let q = scratch_i32[OFF_TEMP_NEXT + i]
                 let old = cells_i32[i]
                 if cells_u8[i] == MAT_AIR {
-                    if i < W || i >= N - W || i % W == 0 || i % W == W - 1 {
-                        q += (fields_i32[HDR_AMBIENT_TEMP] - old) * mat_c_heat(MAT_AIR).to_i32() / 32
+                    if !interior && (i < W || i >= N - W || i % W == 0 || i % W == W - 1) {
+                        q += (ambient - old) * air_c / 32
                     }
                     if q == 0 && old >= MIN_TEMP && old <= MAX_TEMP { continue }
                 }
@@ -203,13 +562,17 @@ pub fn step_thermo_simd(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32
         if dirty { wake_chunk_xy(mut fields_i32, x, y) }
     }
     // Sources run after all heat commits, never against stale scratch.
-    for k in 0..CHN {
-        if active[k] == 0 { continue }
-        let start = k / CHW * CHUNK * W + k % CHW * CHUNK
+    for a_idx in 0..nact {
+        let k = act[a_idx].to_u64()
+        let x = k % CHW * CHUNK
+        let y = k / CHW * CHUNK
+        let start = y * W + x
         for row in 0..CHUNK {
             let base = start + row * W
+            let row_mats = std.simd.u8x16.load(cells_u8, base)
+            if std.simd.u8x16.in_range(row_mats, MAT_AIR, MAT_AIR).all() { continue }
             for i in base..base + CHUNK {
-                if cells_u8[i] != MAT_AIR && get_flags(cells_u8, i) & FLAG_REACTED == 0 {
+                if BURN_RELEVANT[cells_u8[i].to_u64()] != 0 && (cells_u8[OFF_FLAGS + i] & FLAG_REACTED) == 0 {
                     burn_packet(mut cells_u8, mut cells_i32, mut fields_i32, i, tick, seed)
                 }
             }

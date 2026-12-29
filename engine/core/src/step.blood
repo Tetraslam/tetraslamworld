@@ -52,6 +52,76 @@ pub fn alchemy_init(
     alchemy_preset(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, preset_id, seed)
 }
 
+// A zero-potential island without a source is a fixed point of all four
+// sweeps. Include sleeping chunks in reachability: the solver reads their
+// charges too. A radius-14 arc cannot cross a whole 16-cell chunk, so even
+// chained arcs stay inside this eight-connected conservative closure.
+priv fn solve_powered(mut c: [u8], mut t: [i32], mut f: [i32], mut s: [i32], tick: u64, seed: u64) {
+    let wires: [u32; 22] = [0; 22]
+    let live: [u32; 22] = [0; 22]
+    let powered = false
+    for k in 0..CHN {
+        let row = k / CHW + 1
+        let bit = 1u32 << (k % CHW).to_u32()
+        let start = (k / CHW * W + k % CHW) * CHUNK
+        let conductor = false
+        for y in 0..CHUNK {
+            let i = start + y * W
+            let m = std.simd.u8x16.load(c, i)
+            let q = std.simd.u8x16.load(c, OFF_CHARGE + i)
+            if std.simd.boolx16.any((q != std.simd.u8x16.splat(CHARGE_ZERO)) |
+                (m == std.simd.u8x16.splat(MAT_LIGHTNING)) |
+                (m == std.simd.u8x16.splat(MAT_BATTERY)) |
+                (m == std.simd.u8x16.splat(MAT_CAPACITOR)) |
+                (m == std.simd.u8x16.splat(MAT_SOLAR_CELL))) {
+                live[row] = live[row] | bit
+                powered = true
+                break
+            }
+            if !conductor && std.simd.boolx16.any(m != std.simd.u8x16.splat(MAT_AIR)) {
+                for j in i..i + CHUNK {
+                    if mat_conductance(c[j]) != 0 {
+                        conductor = true
+                        wires[row] = wires[row] | bit
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if !powered {
+        // Match the charge snapshot even in sleeping chunks where diffusion
+        // will not overwrite last tick's flux. The overlay is independent.
+        std.slice.fill(mut s[OFF_TEMP_NEXT..], 0)
+        return
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for y in 1u64..=CHH {
+            let near = live[y - 1] | live[y] | live[y + 1]
+            let next = live[y] | ((near | (near << 1) | (near >> 1)) & wires[y])
+            if next != live[y] {
+                live[y] = next
+                changed = true
+            }
+        }
+    }
+    // Narrow only this pass's snapshot. Preserve every wake issued by it.
+    let saved: [i32; 640] = [0; 640]
+    for k in 0..CHN {
+        if (live[k / CHW + 1] & (1u32 << (k % CHW).to_u32())) == 0 {
+            saved[k] = f[OFF_CHUNK_ACTIVE + k]
+            f[OFF_CHUNK_ACTIVE + k] = 0
+        }
+    }
+    step_electricity(mut c, mut t, mut f, mut s, tick, seed)
+    for k in 0..CHN {
+        if saved[k] != 0 && f[OFF_CHUNK_ACTIVE + k] == 0 { f[OFF_CHUNK_ACTIVE + k] = saved[k] }
+    }
+}
+
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn alchemy_step(
     mut cells_u8: [u8],
@@ -79,7 +149,7 @@ pub fn alchemy_step(
     step_optics(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, tick, seed)
 
     // 4. Conductive networks, Joule heating, electrolysis & branching lightning arcs (composites onto OPT_OVERLAY)
-    step_electricity(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, tick, seed)
+    solve_powered(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, tick, seed)
 
     // 5. SIMD 2D heat diffusion, latent-heat phase transitions & combustion
     step_thermo_simd(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, tick, seed)
@@ -97,6 +167,7 @@ pub fn alchemy_step(
     active_chunks
 }
 
+@budget(max_heap_allocs: 0)
 pub fn alchemy_render(
     cells_u8: [u8],
     cells_i32: [i32],
@@ -107,4 +178,32 @@ pub fn alchemy_render(
     dark_mode: u32,
 ) -> u32 {
     render_frame(cells_u8, cells_i32, fields_i32, scratch_i32, mut rgba, lens, dark_mode)
+}
+
+test "powered chunk closure matches full sweeps, including sleeping contacts and diagonal arcs" {
+    let c = Vec.zeroed_u8(CELLS_U8_LEN)
+    let t = Vec.filled(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let s = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    clear_world(mut c, mut t, mut f, mut s, 7)
+    for x in 12u64..68 { place_cell(mut c, mut t, mut f, x, 6, MAT_WIRE, 0, 0) }
+    s[OFF_TEMP_NEXT + N - 1] = 91
+    s[OFF_OPT_OVERLAY + 1] = 42
+    solve_powered(mut c, mut t, mut f, mut s, 0, 7)
+    assert s[OFF_TEMP_NEXT + N - 1] == 0 && s[OFF_OPT_OVERLAY + 1] == 42
+    place_cell(mut c, mut t, mut f, 31, 31, MAT_BATTERY, 0, 0)
+    place_cell(mut c, mut t, mut f, 34, 34, MAT_COPPER, 0, 0)
+    place_cell(mut c, mut t, mut f, 270, 70, MAT_WATER, 0, 0)
+    f[OFF_CHUNK_ACTIVE] = 0
+    set_charge(mut c, 6 * W + 15, 65)
+    std.slice.fill(mut f[OFF_CHUNK_NEXT..OFF_PRESSURE], 0)
+    let c2 = c.clone()
+    let t2 = t.clone()
+    let f2 = f.clone()
+    let s2 = s.clone()
+    step_electricity(mut c, mut t, mut f, mut s, 1, 7)
+    solve_powered(mut c2, mut t2, mut f2, mut s2, 1, 7)
+    assert f[HDR_ARCS_FIRED] > 0 && get_charge(c, 6 * W + 16) > 0
+    assert alchemy_checksum(c, t, f) == alchemy_checksum(c2, t2, f2)
+    for i in 0..SCRATCH_I32_LEN { assert s[i] == s2[i] }
 }

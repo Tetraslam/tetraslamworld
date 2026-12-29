@@ -113,57 +113,6 @@ priv fn pulse(tick: i32, phase: i32) -> i32 {
     if t < 64 { t } else { 127 - t }
 }
 
-priv fn natural_pixel(c: [u8], i: u64, m: u8, t: i32, light: u32, tick: i32, bg: u32) -> u32 {
-    if m == MAT_AIR || m > MAT_DRAIN {
-        return pixel(red(bg) + red(light) / 8, green(bg) + green(light) / 8, blue(bg) + blue(light) / 8, 0)
-    }
-    let base = mat_rgb_abgr(m)
-    let flags = get_flags(c, i)
-    let grain = ((flags & GRAIN_MASK) >> 4).to_i32() - 8
-    let r = red(base) + grain + red(light) / 6
-    let g = green(base) + grain + green(light) / 6
-    let b = blue(base) + grain + blue(light) / 6
-    let a = mat_emissive(m).to_i32()
-    let wave = pulse(tick, (i % W).to_i32() * 5 + (i / W).to_i32() * 7)
-    if mat_state(m) == STATE_LIQUID || (m >= MAT_GLASS && m <= MAT_DIAMOND) {
-        let glint = wave / 4 - 8
-        r += glint + red(light) / 4
-        g += glint + green(light) / 4
-        b += glint + blue(light) / 4
-        if red(light) + green(light) + blue(light) > 340 && wave > 48 {
-            a = std.num.max(a, if m == MAT_PRISM { 195 } else { 108 })
-        }
-    }
-    if m == MAT_FIREFLY || m == MAT_PHOSPHOR {
-        let p = pulse(tick, get_variant(c, i).to_i32() + grain * 3)
-        a = 85 + p
-        r += p / 2
-        g += p
-        b += p / 4
-    }
-    if (flags & FLAG_BURNING) != 0 {
-        r += 90
-        g += 38
-        a = std.num.max(a, 210)
-    }
-    let q = get_charge(c, i)
-    if (q > 30 || q < -30) && is_conductor(m) {
-        g += wave
-        b += 40 + wave
-        a = std.num.max(a, 90 + wave / 2)
-    }
-    if t > 7500 {
-        let hot = blackbody(t)
-        // Fade reflected light as emission dominates, preserving blue-white highlights.
-        let reflect = 255 - (hot >> 24).to_i32()
-        r = red(hot) + r * reflect / 255
-        g = green(hot) + g * reflect / 255
-        b = blue(hot) + b * reflect / 255
-        a = std.num.max(a, (hot >> 24).to_i32())
-    }
-    pixel(r, g, b, a)
-}
-
 priv fn thermal_pixel(c: [u8], temps: [i32], i: u64, m: u8, t: i32) -> u32 {
     let k = std.num.clamp(t, 700, 35000)
     let index = if k <= 2950 { (k - 700) * 48 / 2250 }
@@ -197,16 +146,205 @@ priv fn flow_pixel(c: [u8], f: [i32], i: u64, x: u64, y: u64, tick: i32) -> u32 
     pixel(39 + detail + gain * 4 / 5, 52 + detail + gain / 2, 62 + detail + gain / 8, 0)
 }
 
-priv fn optics_pixel(c: [u8], i: u64, m: u8, light: u32) -> u32 {
-    let base: u32 = if m == MAT_AIR { 0x000c0b08 } else { 0x001d1913 }
-    if m >= MAT_GLASS && m <= MAT_LIGHT_PIPE {
-        base = if silhouette(c, i, m) { 0x00e7d69d } else { 0x004a3923 }
-        if m == MAT_LASER { base = 0xdc4860ff }
-        if m == MAT_PHOSPHOR { base = 0x8c90e8a8 }
+@inline
+priv fn coarse_light(f: [i32], plane: u64, at: u64) -> i32 {
+    std.num.clamp(f[plane + at], 0, 4095) >> 4
+}
+
+@inline
+priv fn second_brightest(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let lo_ab = std.num.min(a, b)
+    let hi_ab = std.num.max(a, b)
+    let lo_cd = std.num.min(c, d)
+    let hi_cd = std.num.max(c, d)
+    std.num.max(std.num.max(lo_ab, lo_cd), std.num.min(hi_ab, hi_cd))
+}
+
+@inline
+priv fn spill_channel(f: [i32], plane: u64, at: u64, left: u64, right: u64, up: u64, down: u64) -> i32 {
+    let center = coarse_light(f, plane, at)
+    if center <= 16 { return 0 }
+    let bg = second_brightest(coarse_light(f, plane, left), coarse_light(f, plane, right), coarse_light(f, plane, up), coarse_light(f, plane, down))
+    std.num.clamp((center - bg - 16) * 3, 0, 255)
+}
+
+// Remove broad illumination on the coarse lattice before interpolating.
+// Two shadowed neighbours at a corner must not turn sunlight into a caustic.
+priv fn local_spill(f: [i32], col: u64, row: u64) -> u32 {
+    let at = row * CW + col
+    let left = if col > 0 { at - 1 } else { at }
+    let right = if col + 1 < CW { at + 1 } else { at }
+    let up = if row > 0 { at - CW } else { at }
+    let down = if row + 1 < CH { at + CW } else { at }
+    let r = spill_channel(f, OFF_LIGHT_R, at, left, right, up, down)
+    let g = spill_channel(f, OFF_LIGHT_G, at, left, right, up, down)
+    let b = spill_channel(f, OFF_LIGHT_B, at, left, right, up, down)
+    pixel(r, g, b, 0)
+}
+
+@inline
+priv fn mix_spill(a: u32, b: u32, weight: u32) -> u32 {
+    if a == b { return a }
+    let rb = (a & 0xff00ff) * (4 - weight) + (b & 0xff00ff) * weight
+    let g = (a & 0xff00) * (4 - weight) + (b & 0xff00) * weight
+    ((rb >> 2) & 0xff00ff) | ((g >> 2) & 0xff00)
+}
+
+test "darkroom suppresses the sky but preserves local light and full-resolution beams" {
+    let c = Vec.zeroed_u8(CELLS_U8_LEN)
+    let t = Vec.filled(CELLS_I32_LEN, AMBIENT_TEMP)
+    let f = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let s = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let rgba = Vec.filled(RGBA_LEN, 0u32)
+    for i in 0..CN {
+        f[OFF_LIGHT_R + i] = 3000
+        f[OFF_LIGHT_G + i] = 2880
+        f[OFF_LIGHT_B + i] = 2640
     }
+    f[OFF_LIGHT_B + CW + 1] = 4095
+    s[OFF_OPT_OVERLAY + 20] = 255
+    assert render_frame(c, t, f, s, mut rgba, 3, 1) == 1
+    assert rgba[19] == 0x000e0c08 && rgba[21] == rgba[19] && rgba[N - 1] == rgba[19]
+    assert red(rgba[20]) == 255 && rgba[20] >> 24 == 230
+    assert blue(rgba[4 * W + 4]) > blue(rgba[4 * W + 5]) && blue(rgba[4 * W + 5]) > 14
+}
+
+@inline
+priv fn prism_edge(x: i32, y: i32) -> u32 {
+    match (x + y) & 3 {
+        0 => 0x00c878f0,
+        1 => 0x006ed7f5,
+        2 => 0x00b0e87b,
+        _ => 0x00e0acc6,
+    }
+}
+
+@inline
+priv fn laser_core(c: [u8], i: u64) -> u32 {
+    match (get_variant(c, i) >> 3) & 3 {
+        1 => 0xdc4860ff,
+        2 => 0xdc60ff48,
+        3 => 0xdcffa050,
+        _ => 0xdce6f6ff,
+    }
+}
+
+@inline
+priv fn laser_edge(c: [u8], i: u64) -> u32 {
+    match (get_variant(c, i) >> 3) & 3 {
+        1 => 0xdcaac4ff,
+        2 => 0xdcbeffb0,
+        3 => 0xdcffceaa,
+        _ => 0xdcecfaff,
+    }
+}
+
+@inline
+priv fn optic_base(c: [u8], i: u64, m: u8, x: i32, y: i32) -> u32 {
+    if silhouette(c, i, m) {
+        match m {
+            97 => 0x00cecc9e,
+            98 => 0x00e6e8dc,
+            99 => prism_edge(x, y),
+            100 => 0x00c8d4a8,
+            101 => 0x00e8d2be,
+            102 => if ((x + y * 3) & 7) == 0 { 0x00ffffff } else { 0x00f6f4ec },
+            103 => laser_edge(c, i),
+            104 => 0x8cbeffd2,
+            105 => 0x0046aad4,
+            106 => 0x007090bc,
+            107 => 0x00b0bab2,
+            _ => 0x00c6d08e,
+        }
+    } else {
+        match m {
+            97 => 0x00514e3b,
+            98 => 0x00595850,
+            99 => 0x00574448,
+            100 => 0x004f513f,
+            101 => 0x005a5046,
+            102 => 0x005e5c55,
+            103 => laser_core(c, i),
+            104 => 0x8c90e8a8,
+            105 => if (x & 3) == 0 || (y & 3) == 0 { 0x002e7696 } else { 0x004a3f32 },
+            106 => 0x00323b45,
+            107 => 0x00474942,
+            _ => 0x004f5036,
+        }
+    }
+}
+
+@inline
+priv fn solid_base(c: [u8], i: u64, m: u8) -> u32 {
+    let p = mat_rgb_abgr(m)
+    let grain = ((get_flags(c, i) & GRAIN_MASK) >> 4).to_i32() - 8
+    let g = grain / 3
+    pixel(14 + red(p) * 44 / 256 + g, 14 + green(p) * 44 / 256 + g, 14 + blue(p) * 44 / 256 + g, 0)
+}
+
+priv fn optics_pixel(c: [u8], c32: [i32], f: [i32], s: [i32], i: u64, m: u8, x: u64, y: u64, tick: i32, spill: u32) -> u32 {
+    let sr = red(spill)
+    let sg = green(spill)
+    let sb = blue(spill)
+    let peak = std.num.max(sr, std.num.max(sg, sb))
+    if m == MAT_AIR || m > MAT_DRAIN {
+        if peak == 0 {
+            // Beam pixels keep the original pedestal so additive overlay
+            // rounding stays byte-identical; open air is #080C0E.
+            if (s[OFF_OPT_OVERLAY + i] & 0x00ffffff) != 0 { return 0x000c0b08 }
+            return 0x000e0c08
+        }
+        let a = if peak > 96 { std.num.min(200, peak) } else { 0 }
+        return pixel(8 + sr, 12 + sg, 14 + sb, a)
+    }
+    let px = x.to_i32()
+    let py = y.to_i32()
+    let base: u32 = if m >= MAT_GLASS && m <= MAT_LIGHT_PIPE {
+        optic_base(c, i, m, px, py)
+    } else {
+        solid_base(c, i, m)
+    }
+    let raw = irradiance(f, x, y)
+    let r = red(base) + sr + red(raw) / 8
+    let g = green(base) + sg + green(raw) / 8
+    let b = blue(base) + sb + blue(raw) / 8
     let a = (base >> 24).to_i32()
-    if red(light) + green(light) + blue(light) > 300 { a = std.num.max(a, 115) }
-    pixel(red(base) + red(light), green(base) + green(light), blue(base) + blue(light), a)
+    let wave = pulse(tick, px * 5 + py * 7)
+    let e = mat_emissive(m).to_i32()
+    if m == MAT_PHOSPHOR {
+        let stored = std.num.clamp(get_store(c32, i), 0, 4095)
+        let boost = stored / 48 + wave / 6
+        r += boost
+        g += boost
+        b += boost * 3 / 4
+        a = std.num.max(a, std.num.min(255, 140 + stored / 64))
+    } else if m == MAT_SOLAR_CELL {
+        let stored = std.num.clamp(get_store(c32, i), 0, 4095)
+        if stored > 0 {
+            r += stored / 20
+            g += stored / 28
+            b += stored / 48
+            a = std.num.max(a, std.num.min(180, 40 + stored / 32))
+        }
+    } else if m != MAT_LASER && e > 0 {
+        let p = mat_rgb_abgr(m)
+        let bright = wave / 4 + e / 9
+        r = std.num.max(r, std.num.min(255, red(p) + bright))
+        g = std.num.max(g, std.num.min(255, green(p) + bright))
+        b = std.num.max(b, std.num.min(255, blue(p) + bright))
+        a = std.num.max(a, e)
+    }
+    let temp = get_temp(c32, i)
+    if temp > 7500 {
+        let hot = blackbody(temp)
+        let reflect = 255 - (hot >> 24).to_i32()
+        r = red(hot) + r * reflect / 255
+        g = green(hot) + g * reflect / 255
+        b = blue(hot) + b * reflect / 255
+        a = std.num.max(a, (hot >> 24).to_i32())
+    }
+    if peak > 96 { a = std.num.max(a, std.num.min(200, peak)) }
+    pixel(r, g, b, a)
 }
 
 priv fn electric_pixel(c: [u8], i: u64, m: u8, t: i32) -> u32 {
@@ -237,33 +375,216 @@ priv fn ecology_pixel(c: [u8], temps: [i32], f: [i32], i: u64, m: u8, x: u64, y:
     pixel(red(p) * vitality / 200 + a / 3, (green(p) + chlorophyll) * vitality / 200 + a / 2, blue(p) * vitality / 210, a)
 }
 
+// Lens 0 (natural) tile path: four adjacent pixels share a coarse light cell.
+// All arithmetic matches sample_field/irradiance exactly.
+@inline
+priv fn clamp_field(v: i32) -> i32 {
+    if v < -8192 { -8192 } else if v > 8191 { 8191 } else { v }
+}
+
+@inline
+priv fn clamp_u8(v: i32) -> i32 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v }
+}
+
+@inline
+priv fn clamp_off(v: i32) -> i32 {
+    if v < 0 { 0 } else if v > 31 { 31 } else { v }
+}
+
+@overflow(wrap)
+priv fn render_natural(cells_u8: [u8], cells_i32: [i32], fields_i32: [i32], scratch_i32: [i32], mut rgba: [u32], tick: i32, dark_mode: u32) {
+    // Per-material descriptor: low 24 bits RGB, byte 3 emissive,
+    // bit 32 liquid-or-glass glint, bit 33 conductor. Built from the canonical
+    // material tables each frame so it cannot drift from materials.blood.
+    let mat_lut: [u64; 256] = [0u64; 256]
+    for mi in 0u64..=MAT_DRAIN.to_u64() {
+        let mm = mi.to_u8()
+        let bits: u64 = 0
+        if mat_state(mm) == STATE_LIQUID || (mm >= MAT_GLASS && mm <= MAT_DIAMOND) { bits |= 1u64 }
+        if is_conductor(mm) { bits |= 2u64 }
+        mat_lut[mi] = (mat_rgb_abgr(mm) & 0x00ffffff).to_u64() | (mat_emissive(mm).to_u64() << 24) | (bits << 32)
+    }
+    let base: [u32; 4] = [0; 4]
+    let rays: [u32; 4] = [0; 4]
+    for row in 0..CH {
+        let depth = (row >> 4).to_i32()
+        let bg_r: i32 = if dark_mode == 0 { 24 - depth } else { 18 - depth }
+        let bg_g: i32 = if dark_mode == 0 { 30 - depth } else { 23 - depth }
+        let bg_b: i32 = if dark_mode == 0 { 30 - depth } else { 25 - depth }
+        let dy: u64 = if row + 1 < CH { CW } else { 0 }
+        let coarse_row = row * CW
+        let cell_row = row * COARSE * W
+        for block in 0..CW {
+            let dx: u64 = if block + 1 < CW { 1 } else { 0 }
+            let ci = coarse_row + block
+            let r00 = clamp_field(fields_i32[OFF_LIGHT_R + ci])
+            let r10 = clamp_field(fields_i32[OFF_LIGHT_R + ci + dx])
+            let r01 = clamp_field(fields_i32[OFF_LIGHT_R + ci + dy])
+            let r11 = clamp_field(fields_i32[OFF_LIGHT_R + ci + dy + dx])
+            let g00 = clamp_field(fields_i32[OFF_LIGHT_G + ci])
+            let g10 = clamp_field(fields_i32[OFF_LIGHT_G + ci + dx])
+            let g01 = clamp_field(fields_i32[OFF_LIGHT_G + ci + dy])
+            let g11 = clamp_field(fields_i32[OFF_LIGHT_G + ci + dy + dx])
+            let b00 = clamp_field(fields_i32[OFF_LIGHT_B + ci])
+            let b10 = clamp_field(fields_i32[OFF_LIGHT_B + ci + dx])
+            let b01 = clamp_field(fields_i32[OFF_LIGHT_B + ci + dy])
+            let b11 = clamp_field(fields_i32[OFF_LIGHT_B + ci + dy + dx])
+            let cell_block = cell_row + (block << 2)
+            let x0 = (block << 2).to_i32()
+            for v in 0..4u64 {
+                let y = ((row << 2) + v).to_i32()
+                let start = cell_block + v * W
+                let vv = v.to_i32()
+                let vw = 4 - vv
+                // Bilinear weights are linear in u, so interpolate vertically
+                // once per v and then advance horizontally by a constant diff.
+                let rv0 = r00 * vw + r01 * vv
+                let rv1 = r10 * vw + r11 * vv
+                let rbase = rv0 * 4
+                let rdiff = rv1 - rv0
+                let gv0 = g00 * vw + g01 * vv
+                let gv1 = g10 * vw + g11 * vv
+                let gbase = gv0 * 4
+                let gdiff = gv1 - gv0
+                let bv0 = b00 * vw + b01 * vv
+                let bv1 = b10 * vw + b11 * vv
+                let bbase = bv0 * 4
+                let bdiff = bv1 - bv0
+                let phase_base = y * 7 + x0 * 5
+                let any_ray: u32 = 0
+                for lane in 0..4u64 {
+                    let u = lane.to_i32()
+                    let r8 = rbase + rdiff * u + 8
+                    let g8 = gbase + gdiff * u + 8
+                    let b8 = bbase + bdiff * u + 8
+                    let i = start + lane
+                    let m = get_mat(cells_u8, i)
+                    if m == MAT_AIR || m > MAT_DRAIN {
+                        // clamp((X+8)>>8,0,255)/8 == clamp((X+8)>>11,0,31).
+                        // Background (14..30) plus offset (0..31) never clamps.
+                        let lr = clamp_off(r8 >> 11)
+                        let lg = clamp_off(g8 >> 11)
+                        let lb = clamp_off(b8 >> 11)
+                        let px = (bg_r + lr).to_u32() | ((bg_g + lg).to_u32() << 8) | ((bg_b + lb).to_u32() << 16)
+                        base[lane] = px
+                    } else {
+                        let lr = clamp_u8(r8 >> 8)
+                        let lg = clamp_u8(g8 >> 8)
+                        let lb = clamp_u8(b8 >> 8)
+                        let desc = mat_lut[m]
+                        let flags = get_flags(cells_u8, i)
+                        let grain = ((flags & GRAIN_MASK) >> 4).to_i32() - 8
+                        let r = (desc & 255).to_i32() + grain + lr / 6
+                        let g = ((desc >> 8) & 255).to_i32() + grain + lg / 6
+                        let b = ((desc >> 16) & 255).to_i32() + grain + lb / 6
+                        let a = ((desc >> 24) & 255).to_i32()
+                        let phase = phase_base + u * 5
+                        if ((desc >> 32) & 1) != 0 {
+                            let wave = pulse(tick, phase)
+                            let glint = wave / 4 - 8
+                            r += glint + lr / 4
+                            g += glint + lg / 4
+                            b += glint + lb / 4
+                            if lr + lg + lb > 340 && wave > 48 {
+                                a = std.num.max(a, if m == MAT_PRISM { 195 } else { 108 })
+                            }
+                        }
+                        if m == MAT_FIREFLY || m == MAT_PHOSPHOR {
+                            let p = pulse(tick, get_variant(cells_u8, i).to_i32() + grain * 3)
+                            a = 85 + p
+                            r += p / 2
+                            g += p
+                            b += p / 4
+                        }
+                        if (flags & FLAG_BURNING) != 0 {
+                            r += 90
+                            g += 38
+                            a = std.num.max(a, 210)
+                        }
+                        if ((desc >> 33) & 1) != 0 {
+                            let q = get_charge(cells_u8, i)
+                            if q > 30 || q < -30 {
+                                let wave = pulse(tick, phase)
+                                g += wave
+                                b += 40 + wave
+                                a = std.num.max(a, 90 + wave / 2)
+                            }
+                        }
+                        let t = get_temp(cells_i32, i)
+                        if t > 7500 {
+                            let hot = blackbody(t)
+                            let reflect = 255 - (hot >> 24).to_i32()
+                            r = red(hot) + r * reflect / 255
+                            g = green(hot) + g * reflect / 255
+                            b = blue(hot) + b * reflect / 255
+                            a = std.num.max(a, (hot >> 24).to_i32())
+                        }
+                        base[lane] = pixel(r, g, b, a)
+                    }
+                    let beam = scratch_i32[OFF_OPT_OVERLAY + i].to_u32() & 0x00ffffff
+                    if beam == 0 {
+                        rays[lane] = 0u32
+                    } else {
+                        let ray = beam | 0xe6000000
+                        rays[lane] = ray
+                        any_ray = any_ray | ray
+                    }
+                }
+                if any_ray == 0 {
+                    std.simd.u32x4.store_slice(std.simd.u32x4.from_array(base), mut rgba, start)
+                } else {
+                    composite(base, rays, mut rgba, start)
+                }
+            }
+        }
+    }
+}
+
 /// Four adjacent pixels share a coarse block. Inputs stay read-only; an invalid
 /// arena or lens returns zero before touching the destination. A is bloom, not opacity.
 pub fn render_frame(cells_u8: [u8], cells_i32: [i32], fields_i32: [i32], scratch_i32: [i32], mut rgba: [u32], lens: u32, dark_mode: u32) -> u32 {
     if lens > 5 || rgba.len() != RGBA_LEN || !buffers_valid(cells_u8, cells_i32, fields_i32, scratch_i32) { return 0 }
     let tick = fields_i32[HDR_TICK] & 127
+    if lens == 0 {
+        render_natural(cells_u8, cells_i32, fields_i32, scratch_i32, mut rgba, tick, dark_mode)
+        return 1
+    }
     let base: [u32; 4] = [0; 4]
     let rays: [u32; 4] = [0; 4]
+    let upper: [u32; 128] = [0; 128]
+    let lower: [u32; 128] = [0; 128]
     for y in 0..H {
-        let depth = (y / 64).to_i32()
-        let bg = if dark_mode == 0 { pixel(24 - depth, 30 - depth, 30 - depth, 0) }
-            else { pixel(18 - depth, 23 - depth, 25 - depth, 0) }
+        if lens == 3 && y % COARSE == 0 {
+            let next = std.num.min(y / COARSE + 1, CH - 1)
+            for col in 0..CW {
+                upper[col] = if y == 0 { local_spill(fields_i32, col, 0) } else { lower[col] }
+                lower[col] = local_spill(fields_i32, col, next)
+            }
+        }
         for block in 0..CW {
             let start = y * W + block * 4
+            let left = 0u32
+            let right = 0u32
+            if lens == 3 {
+                let east = std.num.min(block + 1, CW - 1)
+                let v = (y % COARSE).to_u32()
+                left = mix_spill(upper[block], lower[block], v)
+                right = mix_spill(upper[east], lower[east], v)
+            }
             for lane in 0..4u64 {
                 let i = start + lane
                 let x = block * 4 + lane
                 let m = get_mat(cells_u8, i)
                 let t = get_temp(cells_i32, i)
                 base[lane] = match lens {
-                    0 => natural_pixel(cells_u8, i, m, t, irradiance(fields_i32, x, y), tick, bg),
                     1 => thermal_pixel(cells_u8, cells_i32, i, m, t),
                     2 => flow_pixel(cells_u8, fields_i32, i, x, y, tick),
-                    3 => optics_pixel(cells_u8, i, m, irradiance(fields_i32, x, y)),
+                    3 => optics_pixel(cells_u8, cells_i32, fields_i32, scratch_i32, i, m, x, y, tick, mix_spill(left, right, lane.to_u32())),
                     4 => electric_pixel(cells_u8, i, m, t),
                     _ => ecology_pixel(cells_u8, cells_i32, fields_i32, i, m, x, y, tick),
                 }
-                if lens == 0 || lens == 3 || lens == 4 {
+                if lens == 3 || lens == 4 {
                     let beam = scratch_i32[OFF_OPT_OVERLAY + i].to_u32() & 0x00ffffff
                     rays[lane] = if beam == 0 { 0 } else if lens == 4 {
                         // Arc trails are blue-white; suppress monochromatic laser rays.
@@ -271,7 +592,7 @@ pub fn render_frame(cells_u8: [u8], cells_i32: [i32], fields_i32: [i32], scratch
                     } else { beam | 0xe6000000 }
                 }
             }
-            if lens == 0 || lens == 3 || lens == 4 { composite(base, rays, mut rgba, start) }
+            if lens == 3 || lens == 4 { composite(base, rays, mut rgba, start) }
             else { std.simd.u32x4.store_slice(std.simd.u32x4.from_array(base), mut rgba, start) }
         }
     }

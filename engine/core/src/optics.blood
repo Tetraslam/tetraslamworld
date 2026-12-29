@@ -41,6 +41,23 @@ priv fn photon_unit(x: i32, y: i32) -> (i32, i32) {
 priv fn photon_normal(c: [u8], i: u64, m: u8, dx: i32, dy: i32) -> (i32, i32) {
     let x = (i % W).to_i32()
     let y = (i / W).to_i32()
+    // Estimate the slope of a long prism facet across several stair steps.
+    // Keep the local normal at corners, thin wedges and horizontal edges.
+    if m == MAT_PRISM && x >= 7 && x + 7 < W.to_i32() && y >= 6 && y + 6 < H.to_i32() {
+        let top = i - 6 * W
+        let bottom = i + 6 * W
+        let left = c[top - 7] == m
+        if left != (c[top + 7] == m) && left == (c[bottom - 7] == m) && left != (c[bottom + 7] == m) {
+            let slope = 0i32
+            for k in 0u64..15 {
+                if c[bottom + k - 7] == m { slope += 1 }
+                if c[top + k - 7] == m { slope -= 1 }
+            }
+            let axis = if left { -12i32 } else { 12i32 }
+            let sign = if axis * dx + slope * dy < 0 { -1024i32 } else { 1024i32 }
+            return photon_unit(axis * sign, slope * sign)
+        }
+    }
     let nx = 0i32
     let ny = 0i32
     let diagonal = 0i32
@@ -151,7 +168,8 @@ priv fn photon_focus(c: [u8], i: u64, dx: i32, dy: i32) -> (i32, i32) {
     let high = 0u64
     while low < 48 && low < pos && c[i - (low + 1) * stride] == MAT_LENS { low += 1 }
     while high < 48 && pos + high + 1 < limit && c[i + (high + 1) * stride] == MAT_LENS { high += 1 }
-    let offset = (high.to_i32() - low.to_i32()) * 12
+    let focal = get_variant(c, i).to_i32()
+    let offset = (high.to_i32() - low.to_i32()) * 512 / (if focal > 0 { focal } else { 36 })
     if horizontal { return photon_unit(dx, dy + offset) }
     photon_unit(dx + offset, dy)
 }
@@ -187,6 +205,11 @@ priv fn photon_trace(mut c: [u8], mut t: [i32], mut f: [i32], mut s: [i32], star
         p.steps += 1
         let mirror = m == MAT_MIRROR || (is_metal(m) && mat_reflectivity(m) >= 170)
         if !mirror && !photon_medium(m) && !is_transparent(m) && m != MAT_DIFFUSER {
+            // A hot, multiply illuminated absorber radiates a white core.
+            // The glow is visual only; absorption still debits each ray once.
+            if s[OFF_OPT_OVERLAY + i] != 0 && t[i] > 9000 {
+                photon_add(mut s, i, 120, 86, 48)
+            }
             photon_add(mut s, i, p.r, p.g, p.b)
             photon_light(mut f, i, p.r, p.g, p.b)
             photon_absorb(mut c, mut t, mut f, i, p.r + p.g + p.b)
@@ -198,8 +221,10 @@ priv fn photon_trace(mut c: [u8], mut t: [i32], mut f: [i32], mut s: [i32], star
             let entering = mirror || photon_medium(m)
             let surface = if entering { i } else { j }
             let (nx, ny) = photon_normal(c, surface, c[surface], p.dx, p.dy)
-            let n1 = if photon_medium(old) { photon_index(old, p.band) } else { 100 }
-            let n2 = if photon_medium(m) { photon_index(m, p.band) } else { 100 }
+            // The thin-lens kick below accounts for both curved interfaces.
+            // Applying Snell again at each pixel stair creates false caustics.
+            let n1 = if photon_medium(old) && old != MAT_LENS { photon_index(old, p.band) } else { 100 }
+            let n2 = if photon_medium(m) && m != MAT_LENS { photon_index(m, p.band) } else { 100 }
             let (dx, dy, reflected) = photon_bend(p.dx, p.dy, nx, ny, n1, n2, mirror)
             if reflected {
                 p.dx = dx
@@ -294,7 +319,18 @@ pub fn step_optics(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i3
     // Release stored light before tracing so every phosphor starts fading
     // on the next tick, independent of the emitter's scan position.
     for i in 0..N {
-        if cells_u8[i] != MAT_AIR { photon_glow(cells_u8, mut cells_i32, mut fields_i32, i) }
+        let m = cells_u8[i]
+        if m == MAT_AIR { continue }
+        photon_glow(cells_u8, mut cells_i32, mut fields_i32, i)
+        if m == MAT_FUNGUS || m == MAT_SPORE {
+            let gills = m == MAT_FUNGUS && get_variant(cells_u8, i) == 2
+            let glow = if gills { 162i32 } else if m == MAT_FUNGUS { 49 } else { 80 }
+            photon_add(mut scratch_i32, i, 0, glow, glow)
+            photon_light(mut fields_i32, i, 0, glow * 2, glow)
+        } else if m == MAT_FUSE && (cells_u8[OFF_FLAGS + i] & FLAG_BURNING) != 0 {
+            photon_add(mut scratch_i32, i, 240, 138, 36)
+            photon_light(mut fields_i32, i, 1100, 460, 60)
+        }
     }
     let budget = 24000i32
     for i in 0..N {

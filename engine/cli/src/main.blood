@@ -77,7 +77,7 @@ fn write_line(s: str) needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(b.view_of())?
     } catch {
-        std.sys.IoError { .. } => ()
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("alchemy_cli: stdout write failed")
     }
 }
 

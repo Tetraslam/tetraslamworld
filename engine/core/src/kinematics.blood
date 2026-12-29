@@ -1,5 +1,36 @@
 namespace alchemy_core
 
+// Pressure-field cell classification: bit 0 = solid-like, bit 1 = gas,
+// energy or explosive (heat source). Derived from mat_state, is_movable and
+// is_explosive; entries outside material ids 1..120 are neutral.
+priv const PRESSURE_CELL_CLASS: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 2,
+    2, 2, 0, 2, 3, 1, 3, 2, 2, 0, 0, 0, 1, 0, 1, 0,
+    0, 1, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+test "pressure lookup tracks material properties for every byte" {
+    for id in 0u64..256 {
+        let m = id.to_u8()
+        let s = mat_state(m)
+        assert (PRESSURE_CELL_CLASS[id] & 1 != 0) == (m != MAT_AIR && is_solid_like(m))
+        assert (PRESSURE_CELL_CLASS[id] & 2 != 0) == (s == STATE_GAS || s == STATE_ENERGY || is_explosive(m))
+    }
+}
+
 // Each block owns its west and north faces. Closed faces discard momentum;
 // the outer east and south faces are implicit zeroes in the divergence pass.
 priv fn acoustic_face(v: i32, dp: i32, open: i32, lift: i32) -> i32 {
@@ -11,6 +42,7 @@ pub fn step_pressure_field(cells_u8: [u8], cells_i32: [i32], mut fields_i32: [i3
     if !core_buffers_valid(cells_u8, cells_i32, fields_i32) { return }
     let above: [i32; 128] = [0; 128]
     let source: [u8; 10240] = [0; 10240]
+    let ambient = fields_i32[HDR_AMBIENT_TEMP]
     for by in 0..CH {
         let left = 0i32
         for bx in 0..CW {
@@ -26,13 +58,14 @@ pub fn step_pressure_field(cells_u8: [u8], cells_i32: [i32], mut fields_i32: [i3
                 for i in start..start + COARSE {
                     let m = cells_u8[i]
                     if m == MAT_AIR { continue }
-                    if is_solid_like(m) {
+                    let cls = PRESSURE_CELL_CLASS[m]
+                    if cls & 1 != 0 {
                         open -= 1
                         rows = rows | (1u32 << dy.to_u32())
                         cols = cols | (1u32 << (i - start).to_u32())
                     }
-                    if mat_state(m) == STATE_GAS || mat_state(m) == STATE_ENERGY || is_explosive(m) {
-                        heat += std.num.max(0i32, cells_i32[i] - fields_i32[HDR_AMBIENT_TEMP])
+                    if cls & 2 != 0 {
+                        heat += std.num.max(0i32, cells_i32[i] - ambient)
                     }
                 }
             }
@@ -48,20 +81,62 @@ pub fn step_pressure_field(cells_u8: [u8], cells_i32: [i32], mut fields_i32: [i3
             left = horizontal
         }
     }
-    for b in 0..CN {
-        let east = if b % CW == CW - 1 { 0i32 } else { fields_i32[OFF_VEL_FX + b + 1] }
-        let south = if b + CW >= CN { 0i32 } else { fields_i32[OFF_VEL_FY + b + CW] }
-        let div = east + south - fields_i32[OFF_VEL_FX + b] - fields_i32[OFF_VEL_FY + b]
-        fields_i32[OFF_PRESSURE + b] = std.num.clamp(fields_i32[OFF_PRESSURE + b] * 63 / 64 - div / 4 + source[b].to_i32(), -16384, 16384)
+    for by in 0..CH {
+        let row = by * CW
+        for bx in 0..CW {
+            let b = row + bx
+            let east = if bx == CW - 1 { 0i32 } else { fields_i32[OFF_VEL_FX + b + 1] }
+            let south = if by == CH - 1 { 0i32 } else { fields_i32[OFF_VEL_FY + b + CW] }
+            let div = east + south - fields_i32[OFF_VEL_FX + b] - fields_i32[OFF_VEL_FY + b]
+            fields_i32[OFF_PRESSURE + b] = std.num.clamp(fields_i32[OFF_PRESSURE + b] * 63 / 64 - div / 4 + source[b].to_i32(), -16384, 16384)
+        }
+    }
+}
+
+// Material phase mirror, indexed by material id. Keeping this
+// byte table local lets the movement passes avoid repeated match dispatch.
+priv const KIN_STATE: [u8; 256] = [
+    0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2,
+    2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 5, 1, 5,
+    5, 2, 2, 3, 1, 1, 1, 5, 2, 3, 3, 3, 1, 2, 1, 3,
+    2, 1, 3, 3, 1, 2, 6, 6, 6, 6, 6, 6, 6, 2, 6, 6,
+    6, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 7, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+test "kinematics material states match every byte" {
+    for id in 0u64..256 {
+        let m = id.to_u8()
+        assert KIN_STATE[id] == mat_state(m)
     }
 }
 
 // N is the off-grid sentinel. Never allow a lateral step to wrap a row.
+@inline
 priv fn motion_offset(i: u64, dx: i32, dy: i32) -> u64 {
     let x = (i % W).to_i32() + dx
     let y = (i / W).to_i32() + dy
     if !in_bounds(x, y) { return N }
-    y.to_u64() * W + x.to_u64()
+    (y.to_u64() * W) + x.to_u64()
+}
+
+// Frozen oil and mercury keep their liquid identity but are immobile solids:
+// they neither move on their own nor get displaced by heavier packets.
+@inline
+priv fn frozen_flow(t: [i32], i: u64, m: u8) -> bool {
+    if m == MAT_OIL { return t[i] < 2450i32 }
+    if m == MAT_MERCURY { return t[i] < 2340i32 }
+    false
 }
 
 priv fn transport(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, j: u64, vx: i32, vy: i32) {
@@ -83,7 +158,7 @@ priv fn attract(mut a: [u8], mut t: [i32], mut f: [i32], i: u64) {
     }
 }
 
-priv fn operate_device(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, tick: u64) {
+priv fn operate_device(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, tick: u64, seed: u64) {
     let m = a[i]
     let powered = get_charge(a, i) > 8
     if m == MAT_VALVE && !powered { return }
@@ -93,7 +168,13 @@ priv fn operate_device(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, tick: u6
         attract(mut a, mut t, mut f, i)
         return
     }
-    if m == MAT_SPAWNER && tick % 4 != 0 { return }
+    if m == MAT_SPAWNER {
+        let v = get_variant(a, i)
+        // Rain uses independent emitters. Keep the cadence of non-water devices.
+        if v == MAT_WATER || !is_movable(v) {
+            if (hash_cell(seed, tick, i % W, i / W, 77) & 7) != 0 { return }
+        } else if tick % 4 != 0 { return }
+    }
     if m == MAT_PUMP {
         let b = (i / W / COARSE) * CW + i % W / COARSE
         f[OFF_VEL_FY + b] = if powered { -128 } else { -64 }
@@ -121,29 +202,40 @@ priv fn operate_device(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, tick: u6
             wake_chunk_xy(mut f, j % W, j / W)
         }
         if get_flags(a, j) & FLAG_MOVED != 0 { continue }
-        if m == MAT_VALVE && (is_fluid(a[j]) || mat_state(a[j]) == STATE_POWDER) {
+        let target = a[j]
+        let frozen = frozen_flow(t, j, target)
+        let ts = KIN_STATE[target]
+        if m == MAT_VALVE && (ts == STATE_LIQUID || ts == STATE_GAS || ts == STATE_POWDER) && !frozen {
             let k = motion_offset(i, -dx, -dy)
             if k < N && a[k] == MAT_AIR { transport(mut a, mut t, mut f, j, k, -dx * 16, -dy * 16) }
         }
-        if m == MAT_PUMP && is_fluid(a[j]) {
+        if m == MAT_PUMP && (ts == STATE_LIQUID || ts == STATE_GAS) && !frozen {
             let k = if dy == 1 { motion_offset(i, 0, -1) } else { motion_offset(j, dx, -1) }
             if k < N && a[k] == MAT_AIR { transport(mut a, mut t, mut f, j, k, dx * 24, -48) }
         }
     }
 }
 
-priv fn sink_into(a: [u8], j: u64, m: u8) -> bool {
+@inline
+priv fn sink_into(a: [u8], t: [i32], j: u64, m: u8) -> bool {
     if j >= N { return false }
     let target = a[j]
     if target == MAT_AIR { return true }
-    let s = mat_state(target)
-    (s == STATE_GAS || s == STATE_ENERGY || s == STATE_LIQUID && mat_density(m) > mat_density(target)) && get_flags(a, j) & FLAG_MOVED == 0
+    if get_flags(a, j) & FLAG_MOVED != 0 { return false }
+    let s = KIN_STATE[target]
+    if s == STATE_GAS || s == STATE_ENERGY { return true }
+    if s == STATE_LIQUID {
+        if frozen_flow(t, j, target) { return false }
+        return mat_density(m) > mat_density(target)
+    }
+    false
 }
 
 // Probe both connected runs before choosing a flat outlet. An occupied
 // interface can be exchanged vertically, never skipped during a sweep.
 priv fn spread_liquid(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, dir: i32, impact: bool) {
-    let limit = std.num.clamp(mat_dispersion(a[i]).to_i32(), 1, 6)
+    let m = a[i]
+    let limit = std.num.clamp(mat_dispersion(m).to_i32(), 1, 6)
     let best = i
     let velocity = 0i32
     for side in 0i32..2 {
@@ -151,7 +243,7 @@ priv fn spread_liquid(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, dir: i32,
         for step in 1i32..=limit {
             let j = motion_offset(i, sign * step, 0)
             if j == N || a[j] != MAT_AIR { break }
-            if sink_into(a, j + W, a[i]) {
+            if sink_into(a, t, j + W, m) {
                 transport(mut a, mut t, mut f, i, j, sign * 24, 8)
                 return
             }
@@ -167,7 +259,7 @@ priv fn spread_liquid(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, dir: i32,
     }
 }
 
-priv fn fall_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, liquid: bool, h: u32) {
+priv fn fall_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, x: u64, y: u64, liquid: bool, tick: u64, seed: u64) {
     let m = a[i]
     let vx = get_vx(a, i)
     let vy = get_vy(a, i)
@@ -179,24 +271,33 @@ priv fn fall_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, liquid: boo
     let dx = std.num.clamp(vx / 16, -steps, steps)
     let dest = i
     let lateral = vx
+    let px = x.to_i32()
+    let py = y.to_i32()
     for step in 1i32..=steps {
-        let straight = motion_offset(dest, 0, dy)
-        if straight == N { break }
+        let ny = py + dy
+        if ny < 0 || ny >= H.to_i32() { break }
+        let straight = (ny.to_u64() * W) + px.to_u64()
         if a[straight] != MAT_AIR {
-            if dest == i && dy > 0 && sink_into(a, straight, m) { dest = straight }
+            if dest == i && dy > 0 && sink_into(a, t, straight, m) { dest = straight }
             break
         }
         let hop = step * dx / steps - (step - 1) * dx / steps
         if hop != 0 && lateral != 0 {
-            let side = motion_offset(dest, hop, 0)
-            let diagonal = motion_offset(straight, hop, 0)
-            if side < N && diagonal < N && a[side] == MAT_AIR && a[diagonal] == MAT_AIR {
-                dest = diagonal
-                continue
+            let nx = px + hop
+            if nx >= 0 && nx < W.to_i32() {
+                let side = (py.to_u64() * W) + nx.to_u64()
+                let diagonal = (ny.to_u64() * W) + nx.to_u64()
+                if a[side] == MAT_AIR && a[diagonal] == MAT_AIR {
+                    dest = diagonal
+                    px = nx
+                    py = ny
+                    continue
+                }
             }
             lateral = 0
         }
         dest = straight
+        py = ny
     }
     if dest != i {
         transport(mut a, mut t, mut f, i, dest, lateral * 3 / 4, speed)
@@ -205,27 +306,37 @@ priv fn fall_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, liquid: boo
     let impact = vy >= 16
     if impact { add_sound_telemetry(mut f, if liquid { HDR_SND_WATER } else { HDR_SND_SAND }, vy / 8) }
     set_vel(mut a, i, 0, 0)
-    if !liquid && get_flags(a, i) & FLAG_WET != 0 && h & 7 != 0 {
-        f[OFF_CHUNK_NEXT + (i / W / CHUNK) * CHW + i % W / CHUNK] = 1
-        return
+    let h: u32 = 0u32
+    let have_h = false
+    if !liquid && get_flags(a, i) & FLAG_WET != 0 {
+        h = hash_cell(seed, tick, x, y, 1)
+        have_h = true
+        if h & 7 != 0 {
+            f[OFF_CHUNK_NEXT + (y / CHUNK) * CHW + (x / CHUNK)] = 1
+            return
+        }
     }
-    let dir = if vx < 0 || vx == 0 && h & 1 == 0 { -1i32 } else { 1 }
+    let dir = if vx < 0 { -1i32 } else if vx > 0 { 1 } else {
+        if !have_h { h = hash_cell(seed, tick, x, y, 1) }
+        if h & 1 == 0 { -1i32 } else { 1i32 }
+    }
     for side in 0i32..2 {
-        let dx = if side == 0 { dir } else { -dir }
-        let j = motion_offset(i, dx, 1)
-        if sink_into(a, j, m) && !is_solid_like(a[j - W]) {
-            transport(mut a, mut t, mut f, i, j, dx * 12, 8)
+        let ddx = if side == 0 { dir } else { -dir }
+        let j = motion_offset(i, ddx, 1)
+        if sink_into(a, t, j, m) && !is_solid_like(a[j - W]) {
+            transport(mut a, mut t, mut f, i, j, ddx * 12, 8)
             return
         }
     }
     if liquid { spread_liquid(mut a, mut t, mut f, i, dir, impact) }
 }
 
-priv fn drift_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, tick: u64, h: u32) {
-    let b = i / W / COARSE * CW + i % W / COARSE
+priv fn drift_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, x: u64, y: u64, tick: u64, h: u32) {
+    let b = (y / COARSE) * CW + (x / COARSE)
     let wind = f[OFF_VEL_FX + b]
-    let heavy = mat_density(a[i]) >= 20 && mat_state(a[i]) == STATE_GAS
-    f[OFF_CHUNK_NEXT + i / W / CHUNK * CHW + i % W / CHUNK] = 1
+    let m = a[i]
+    let heavy = mat_density(m) >= 20 && KIN_STATE[m] == STATE_GAS
+    f[OFF_CHUNK_NEXT + (y / CHUNK) * CHW + (x / CHUNK)] = 1
     let lift = if heavy { 16i32 } else { -32 }
     let vy = lift + f[OFF_VEL_FY + b]
     let dy = if heavy && tick & 1 != 0 && vy == lift { 0i32 } else { std.num.clamp(vy, -1, 1) }
@@ -242,11 +353,38 @@ priv fn drift_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, tick: u64,
     }
 }
 
+test "water emitters sample independently and cryogenic liquids stop until thaw" {
+    let c = Vec.zeroed_u8(CELLS_U8_LEN)
+    let t = Vec.filled(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let s = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    clear_world(mut c, mut t, mut f, mut s, 7)
+    for x in 20u64..148 { place_cell(mut c, mut t, mut f, x, 10, MAT_SPAWNER, MAT_WATER, 0) }
+    place_cell(mut c, mut t, mut f, 8, 20, MAT_OIL, 0, 2449)
+    place_cell(mut c, mut t, mut f, 12, 20, MAT_MERCURY, 0, 2339)
+    step_kinematics(mut c, mut t, mut f, 1, 7)
+    let drops = 0u64
+    for x in 20u64..148 {
+        let wet = c[11 * W + x] == MAT_WATER
+        assert wet == ((hash_cell(7, 1, x, 10, 77) & 7) == 0)
+        if wet { drops += 1 }
+    }
+    assert drops > 0 && drops < 128
+    assert c[20 * W + 8] == MAT_OIL && c[20 * W + 12] == MAT_MERCURY
+    assert !sink_into(c, t, 20 * W + 8, MAT_SAND)
+    t[20 * W + 8] = 2450
+    t[20 * W + 12] = 2340
+    clear_step_flags(mut c)
+    step_kinematics(mut c, mut t, mut f, 2, 7)
+    assert c[21 * W + 8] == MAT_OIL && c[21 * W + 12] == MAT_MERCURY
+}
+
 // Device forces precede motion. Traverse global rows (including chunk order)
 // so chunk boundaries do not change which packet wins a contested hole.
 pub fn step_kinematics(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], tick: u64, seed: u64) {
     if !core_buffers_valid(cells_u8, cells_i32, fields_i32) { return }
     for pass in 0u64..3 {
+        if pass == 1 && fields_i32[HDR_GRAVITY_Y] == 0 { continue }
         for row in 0..H {
             let y = if pass == 1 { H - 1 - row } else { row }
             let reverse = (tick ^ y) & 1 != 0
@@ -254,17 +392,19 @@ pub fn step_kinematics(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32:
                 let cx = if reverse { CHW - 1 - col } else { col }
                 if fields_i32[OFF_CHUNK_ACTIVE + y / CHUNK * CHW + cx] == 0 { continue }
                 let base = y * W + cx * CHUNK
+                let strip = std.simd.u8x16.load(cells_u8, base)
+                if (strip == std.simd.u8x16.splat(MAT_AIR)).all() { continue }
                 for k in 0..CHUNK {
                     let i = base + (if reverse { CHUNK - 1 - k } else { k })
                     let m = cells_u8[i]
                     if m == MAT_AIR || get_flags(cells_u8, i) & FLAG_MOVED != 0 { continue }
-                    let s = mat_state(m)
+                    let s = KIN_STATE[m]
                     if pass == 0 && s == STATE_MECH {
-                        operate_device(mut cells_u8, mut cells_i32, mut fields_i32, i, tick)
-                    } else if pass == 1 && (s == STATE_POWDER || s == STATE_LIQUID) && fields_i32[HDR_GRAVITY_Y] != 0 {
-                        fall_packet(mut cells_u8, mut cells_i32, mut fields_i32, i, s == STATE_LIQUID, hash_cell(seed, tick, i % W, y, 1))
+                        operate_device(mut cells_u8, mut cells_i32, mut fields_i32, i, tick, seed)
+                    } else if pass == 1 && (s == STATE_POWDER || s == STATE_LIQUID) && !frozen_flow(cells_i32, i, m) {
+                        fall_packet(mut cells_u8, mut cells_i32, mut fields_i32, i, i % W, y, s == STATE_LIQUID, tick, seed)
                     } else if pass == 2 && m != MAT_LIGHTNING && (s == STATE_GAS || s == STATE_ENERGY) {
-                        drift_packet(mut cells_u8, mut cells_i32, mut fields_i32, i, tick, hash_cell(seed, tick, i % W, y, 2))
+                        drift_packet(mut cells_u8, mut cells_i32, mut fields_i32, i, i % W, y, tick, hash_cell(seed, tick, i % W, y, 2))
                     }
                 }
             }

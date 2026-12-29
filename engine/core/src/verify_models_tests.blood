@@ -1,0 +1,4023 @@
+namespace alchemy_core
+
+// ============================================================================
+// Blood-Native Formal Verification Models (pkg/verify finite-state proofs)
+// Models 1-4: Phase Plateaus, Reaction Lyapunov, Circuit/Arc TTL, Ecology
+// ============================================================================
+
+// --- MODEL 1: Phase Transition & Latent-Heat Plateau Machine ---
+
+// Model 1A: Ice <-> Water <-> Steam enthalpy plateau machine.
+
+@derive(Copy, Eq, Hash)
+priv enum M1WaterPhase {
+    Ice,
+    Water,
+    Steam,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum M1WaterAct {
+    HeatA,
+    CoolA,
+    ConductAB,
+    ConductBA,
+    Idle,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum M1WaterBug {
+    None,
+    NoHysteresis,
+    FreeHeat,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct M1WaterState {
+    ha: i32,
+    hb: i32,
+    pa: M1WaterPhase,
+    pb: M1WaterPhase,
+    mass_a: i32,
+    mass_b: i32,
+    store: i32,
+    last_pa: M1WaterPhase,
+    last_pb: M1WaterPhase,
+    flipped_back: bool,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum M1WaterPred {
+    Quiescent,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum M1WaterLaw {
+    ConductAB,
+    ConductBA,
+}
+
+@derive(Copy)
+priv struct M1WaterModel {
+    pub drive: bool,
+    pub bug: M1WaterBug,
+}
+
+priv const M1_H_MIN: i32 = 0
+priv const M1_H_S1: i32 = 6
+priv const M1_H_L1: i32 = 10
+priv const M1_H_S2: i32 = 16
+priv const M1_H_L2: i32 = 20
+priv const M1_H_MAX: i32 = 26
+priv const M1_TOTAL_E: i32 = 26
+priv const M1_MASS_A: i32 = 24
+priv const M1_MASS_B: i32 = 24
+priv const M1_STORE_CAP: i32 = 12
+priv const M1_T1: i32 = 3
+priv const M1_T2: i32 = 6
+priv const M1_MIN_TEMP: i32 = 1730
+priv const M1_MAX_TEMP: i32 = 4730
+
+// Normalized temperature T in 0..=9, monotone in H with latent plateaus.
+priv fn m1_water_t(h: i32) -> i32 {
+    if h < M1_H_S1 {
+        h / 2
+    } else if h < M1_H_L1 {
+        M1_T1
+    } else if h < M1_H_S2 {
+        M1_T1 + (h - M1_H_L1) / 2
+    } else if h <= M1_H_L2 {
+        M1_T2
+    } else {
+        M1_T2 + (h - M1_H_L2) / 2
+    }
+}
+
+priv fn m1_water_dk(t: i32) -> i32 {
+    M1_MIN_TEMP + (t * 1000) / 3
+}
+
+priv fn m1_water_next_phase(bug: M1WaterBug, old: M1WaterPhase, h: i32) -> M1WaterPhase {
+    match (bug) {
+        M1WaterBug.NoHysteresis => {
+            if h <= M1_H_S1 {
+                M1WaterPhase.Ice
+            } else if h < M1_H_L2 {
+                M1WaterPhase.Water
+            } else {
+                M1WaterPhase.Steam
+            }
+        },
+        M1WaterBug.None | M1WaterBug.FreeHeat => {
+            match (old) {
+                M1WaterPhase.Ice => if h >= M1_H_L1 { M1WaterPhase.Water } else { M1WaterPhase.Ice },
+                M1WaterPhase.Water => if h >= M1_H_L2 { M1WaterPhase.Steam } else if h <= M1_H_S1 { M1WaterPhase.Ice } else { M1WaterPhase.Water },
+                M1WaterPhase.Steam => if h <= M1_H_S2 { M1WaterPhase.Water } else { M1WaterPhase.Steam },
+            }
+        },
+    }
+}
+
+priv fn m1_water_emit(s: M1WaterState, new_ha: i32, new_hb: i32, new_store: i32, new_pa: M1WaterPhase, new_pb: M1WaterPhase) -> M1WaterState {
+    let flip_a: bool = (new_pa != s.pa) && (s.pa != s.last_pa) && (new_pa == s.last_pa)
+    let flip_b: bool = (new_pb != s.pb) && (s.pb != s.last_pb) && (new_pb == s.last_pb)
+    M1WaterState {
+        ha: new_ha,
+        hb: new_hb,
+        pa: new_pa,
+        pb: new_pb,
+        mass_a: s.mass_a,
+        mass_b: s.mass_b,
+        store: new_store,
+        last_pa: s.pa,
+        last_pb: s.pb,
+        flipped_back: flip_a || flip_b,
+    }
+}
+
+priv fn m1_water_phase_ok(p: M1WaterPhase, h: i32) -> bool {
+    match (p) {
+        M1WaterPhase.Ice => h < M1_H_L1,
+        M1WaterPhase.Water => h > M1_H_S1 && h < M1_H_L2,
+        M1WaterPhase.Steam => h > M1_H_S2,
+    }
+}
+
+priv fn m1_water_transition_illegal(from: M1WaterPhase, to: M1WaterPhase, h: i32) -> bool {
+    match (from, to) {
+        (M1WaterPhase.Ice, M1WaterPhase.Water) => h < M1_H_L1,
+        (M1WaterPhase.Water, M1WaterPhase.Ice) => h > M1_H_S1,
+        (M1WaterPhase.Water, M1WaterPhase.Steam) => h < M1_H_L2,
+        (M1WaterPhase.Steam, M1WaterPhase.Water) => h > M1_H_S2,
+        (M1WaterPhase.Ice, M1WaterPhase.Steam) => true,
+        (M1WaterPhase.Steam, M1WaterPhase.Ice) => true,
+        (M1WaterPhase.Ice, M1WaterPhase.Ice) => false,
+        (M1WaterPhase.Water, M1WaterPhase.Water) => false,
+        (M1WaterPhase.Steam, M1WaterPhase.Steam) => false,
+    }
+}
+
+priv fn m1_water_state(ha: i32, hb: i32, pa: M1WaterPhase, pb: M1WaterPhase, store: i32) -> M1WaterState {
+    M1WaterState {
+        ha: ha,
+        hb: hb,
+        pa: pa,
+        pb: pb,
+        mass_a: M1_MASS_A,
+        mass_b: M1_MASS_B,
+        store: store,
+        last_pa: pa,
+        last_pb: pb,
+        flipped_back: false,
+    }
+}
+
+impl verify.Named<M1WaterAct> for M1WaterModel {
+    fn action_name(_m: Self, a: M1WaterAct) -> str {
+        match (a) {
+            M1WaterAct.HeatA => "heat_a",
+            M1WaterAct.CoolA => "cool_a",
+            M1WaterAct.ConductAB => "conduct_ab",
+            M1WaterAct.ConductBA => "conduct_ba",
+            M1WaterAct.Idle => "idle",
+        }
+    }
+}
+
+impl verify.Model<M1WaterState, M1WaterAct> for M1WaterModel {
+    fn init(m: Self, mut out: Vec<M1WaterState>) {
+        if m.drive {
+            out.push(m1_water_state(12, 4, M1WaterPhase.Water, M1WaterPhase.Ice, 10))
+        } else {
+            out.push(m1_water_state(22, 4, M1WaterPhase.Steam, M1WaterPhase.Ice, 0))
+        }
+    }
+
+    fn actions(m: Self, s: M1WaterState, mut out: Vec<M1WaterAct>) {
+        let ta: i32 = m1_water_t(s.ha)
+        let tb: i32 = m1_water_t(s.hb)
+        if m.drive {
+            if s.store > 0 && s.ha < M1_H_MAX {
+                out.push(M1WaterAct.HeatA)
+            }
+            if s.ha > M1_H_MIN && s.store < M1_STORE_CAP {
+                out.push(M1WaterAct.CoolA)
+            }
+        }
+        if ta > tb {
+            out.push(M1WaterAct.ConductAB)
+        }
+        if tb > ta {
+            out.push(M1WaterAct.ConductBA)
+        }
+        out.push(M1WaterAct.Idle)
+    }
+
+    fn step(m: Self, s: M1WaterState, a: M1WaterAct) -> Option<M1WaterState> {
+        match (a) {
+            M1WaterAct.HeatA => {
+                if !m.drive || s.store <= 0 || s.ha >= M1_H_MAX { return Option.None }
+                let nha: i32 = s.ha + 1
+                let nstore: i32 = if m.bug is M1WaterBug.FreeHeat { s.store } else { s.store - 1 }
+                let npa: M1WaterPhase = m1_water_next_phase(m.bug, s.pa, nha)
+                Option.Some { value: m1_water_emit(s, nha, s.hb, nstore, npa, s.pb) }
+            },
+            M1WaterAct.CoolA => {
+                if !m.drive || s.ha <= M1_H_MIN || s.store >= M1_STORE_CAP { return Option.None }
+                let nha: i32 = s.ha - 1
+                let nstore: i32 = s.store + 1
+                let npa: M1WaterPhase = m1_water_next_phase(m.bug, s.pa, nha)
+                Option.Some { value: m1_water_emit(s, nha, s.hb, nstore, npa, s.pb) }
+            },
+            M1WaterAct.ConductAB => {
+                let ta: i32 = m1_water_t(s.ha)
+                let tb: i32 = m1_water_t(s.hb)
+                if ta <= tb { return Option.None }
+                let nha: i32 = s.ha - 1
+                let nhb: i32 = s.hb + 1
+                let npa: M1WaterPhase = m1_water_next_phase(m.bug, s.pa, nha)
+                let npb: M1WaterPhase = m1_water_next_phase(m.bug, s.pb, nhb)
+                Option.Some { value: m1_water_emit(s, nha, nhb, s.store, npa, npb) }
+            },
+            M1WaterAct.ConductBA => {
+                let ta: i32 = m1_water_t(s.ha)
+                let tb: i32 = m1_water_t(s.hb)
+                if tb <= ta { return Option.None }
+                let nha: i32 = s.ha + 1
+                let nhb: i32 = s.hb - 1
+                let npa: M1WaterPhase = m1_water_next_phase(m.bug, s.pa, nha)
+                let npb: M1WaterPhase = m1_water_next_phase(m.bug, s.pb, nhb)
+                Option.Some { value: m1_water_emit(s, nha, nhb, s.store, npa, npb) }
+            },
+            M1WaterAct.Idle => {
+                Option.Some { value: s }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: M1WaterState, mut broken: Vec<verify.FailureId>) {
+        if s.ha + s.hb + s.store != M1_TOTAL_E {
+            broken.push(verify.FailureId.invariant("energy", verify.FailureKind.Custom("enthalpy_created")))
+            return
+        }
+        if s.mass_a + s.mass_b != M1_MASS_A + M1_MASS_B {
+            broken.push(verify.FailureId.invariant("mass", verify.FailureKind.Custom("mass")))
+            return
+        }
+        let illegal_a: bool = (s.pa != s.last_pa) && m1_water_transition_illegal(s.last_pa, s.pa, s.ha)
+        let illegal_b: bool = (s.pb != s.last_pb) && m1_water_transition_illegal(s.last_pb, s.pb, s.hb)
+        if illegal_a || illegal_b || s.flipped_back {
+            broken.push(verify.FailureId.invariant("hysteresis", verify.FailureKind.Custom("plateau_ping_pong")))
+            return
+        }
+        let ta: i32 = m1_water_t(s.ha)
+        let tb: i32 = m1_water_t(s.hb)
+        let dka: i32 = m1_water_dk(ta)
+        let dkb: i32 = m1_water_dk(tb)
+        if ta < 0 || ta > 9 || tb < 0 || tb > 9 || dka < M1_MIN_TEMP || dka > M1_MAX_TEMP || dkb < M1_MIN_TEMP || dkb > M1_MAX_TEMP {
+            broken.push(verify.FailureId.invariant("temp_bound", verify.FailureKind.Custom("temp_bound")))
+            return
+        }
+        if !m1_water_phase_ok(s.pa, s.ha) || !m1_water_phase_ok(s.pb, s.hb) {
+            broken.push(verify.FailureId.invariant("phase_bounds", verify.FailureKind.Custom("phase_bounds")))
+            return
+        }
+        if s.store < 0 || s.store > M1_STORE_CAP || s.ha < M1_H_MIN || s.ha > M1_H_MAX || s.hb < M1_H_MIN || s.hb > M1_H_MAX {
+            broken.push(verify.FailureId.invariant("range", verify.FailureKind.Custom("range")))
+        }
+    }
+}
+
+impl verify.Temporal<M1WaterState, M1WaterAct, M1WaterPred, M1WaterLaw> for M1WaterModel {
+    fn holds(_m: Self, p: M1WaterPred, s: M1WaterState) -> bool {
+        match (p) {
+            M1WaterPred.Quiescent => m1_water_t(s.ha) == m1_water_t(s.hb),
+        }
+    }
+
+    fn law(_m: Self, a: M1WaterAct) -> Option<M1WaterLaw> {
+        match (a) {
+            M1WaterAct.ConductAB => Option.Some { value: M1WaterLaw.ConductAB },
+            M1WaterAct.ConductBA => Option.Some { value: M1WaterLaw.ConductBA },
+            M1WaterAct.HeatA => Option<M1WaterLaw>.None,
+            M1WaterAct.CoolA => Option<M1WaterLaw>.None,
+            M1WaterAct.Idle => Option<M1WaterLaw>.None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: M1WaterLaw) -> u8 {
+        match (law) {
+            M1WaterLaw.ConductAB => 0u8,
+            M1WaterLaw.ConductBA => 1u8,
+        }
+    }
+
+    fn properties(m: Self, mut props: Vec<verify.Property<M1WaterPred>>, mut fair: Vec<verify.Fairness<M1WaterLaw>>) {
+        if !m.drive {
+            props.push(verify.Property.AlwaysEventually { pred: M1WaterPred.Quiescent })
+            fair.push(verify.Fairness.Weak { law: M1WaterLaw.ConductAB })
+            fair.push(verify.Fairness.Weak { law: M1WaterLaw.ConductBA })
+        }
+    }
+}
+
+priv fn m1_water_init_state(m: M1WaterModel) -> M1WaterState {
+    let starts: Vec<M1WaterState> = []
+    verify.Model.init(m, mut starts)
+    starts[0]
+}
+
+priv fn m1_water_step_ok(m: M1WaterModel, s: M1WaterState, a: M1WaterAct) -> M1WaterState needs { std.test.Asserts } {
+    let got: Option<M1WaterState> = verify.Model.step(m, s, a)
+    if got is Option.Some { value: next } {
+        next
+    } else {
+        assert false
+        s
+    }
+}
+
+test "m1_water_plateau" {
+    let sp = verify.spec<M1WaterModel, M1WaterState, M1WaterAct>(M1WaterModel { drive: true, bug: M1WaterBug.None })
+    let found = sp.try_explore(.{ name: "m1_water_plateau", deadlock: true })
+    let states: u64 = found.space.states_len()
+    found.verdict.assert_proved()
+    assert states < 3000u64
+}
+
+test "m1_water_liveness" {
+    let sp = verify.spec<M1WaterModel, M1WaterState, M1WaterAct>(M1WaterModel { drive: false, bug: M1WaterBug.None })
+    let found = sp.try_explore(.{ name: "m1_water_liveness", deadlock: true })
+    let space = found.space.clone()
+    found.verdict.assert_proved()
+    let live: verify.Proof<M1WaterAct> = sp.try_liveness(space, .{ name: "m1_water_liveness" })
+    live.assert_proved()
+}
+
+test "m1_water_witnesses" {
+    let hot: M1WaterModel = M1WaterModel { drive: true, bug: M1WaterBug.None }
+    let passive: M1WaterModel = M1WaterModel { drive: false, bug: M1WaterBug.None }
+    let init_hot: M1WaterState = m1_water_init_state(hot)
+    let init_passive: M1WaterState = m1_water_init_state(passive)
+    assert init_hot.ha == 12 && init_hot.hb == 4 && init_hot.store == 10
+    assert init_hot.pa == M1WaterPhase.Water && init_hot.pb == M1WaterPhase.Ice
+    assert init_hot.ha + init_hot.hb + init_hot.store == M1_TOTAL_E
+    assert init_hot.mass_a + init_hot.mass_b == M1_MASS_A + M1_MASS_B
+    assert init_passive.ha == 22 && init_passive.hb == 4 && init_passive.store == 0
+    assert init_passive.pa == M1WaterPhase.Steam && init_passive.pb == M1WaterPhase.Ice
+    assert init_passive.ha + init_passive.hb + init_passive.store == M1_TOTAL_E
+    assert init_passive.mass_a + init_passive.mass_b == M1_MASS_A + M1_MASS_B
+
+    assert m1_water_t(M1_H_MIN) == 0 && m1_water_t(M1_H_MAX) == 9
+    assert m1_water_dk(m1_water_t(M1_H_MIN)) == M1_MIN_TEMP
+    assert m1_water_dk(m1_water_t(M1_H_MAX)) == M1_MAX_TEMP
+    assert m1_water_t(M1_H_S1) == M1_T1 && m1_water_t(M1_H_L1) == M1_T1
+    assert m1_water_t(M1_H_S2) == M1_T2 && m1_water_t(M1_H_L2) == M1_T2
+
+    let acts_hot: Vec<M1WaterAct> = []
+    verify.Model.actions(hot, init_hot, mut acts_hot)
+    assert acts_hot.len() == 4u64
+    let acts_pass: Vec<M1WaterAct> = []
+    verify.Model.actions(passive, init_passive, mut acts_pass)
+    assert acts_pass.len() == 2u64
+
+    let pre_melt: M1WaterState = m1_water_state(9, 5, M1WaterPhase.Ice, M1WaterPhase.Ice, 12)
+    let melted: M1WaterState = m1_water_step_ok(hot, pre_melt, M1WaterAct.HeatA)
+    assert melted.ha == 10 && melted.hb == 5 && melted.store == 11
+    assert melted.pa == M1WaterPhase.Water && melted.pb == M1WaterPhase.Ice
+    assert melted.last_pa == M1WaterPhase.Ice && melted.last_pb == M1WaterPhase.Ice
+    assert melted.flipped_back == false
+    assert m1_water_t(pre_melt.ha) == M1_T1 && m1_water_t(melted.ha) == M1_T1
+    assert melted.ha + melted.hb + melted.store == M1_TOTAL_E
+
+    let pre_freeze: M1WaterState = m1_water_state(7, 8, M1WaterPhase.Water, M1WaterPhase.Ice, 11)
+    let frozen: M1WaterState = m1_water_step_ok(hot, pre_freeze, M1WaterAct.CoolA)
+    assert frozen.ha == 6 && frozen.hb == 8 && frozen.store == 12
+    assert frozen.pa == M1WaterPhase.Ice && frozen.last_pa == M1WaterPhase.Water
+    assert frozen.flipped_back == false
+    assert m1_water_t(pre_freeze.ha) == M1_T1 && m1_water_t(frozen.ha) == M1_T1
+    assert frozen.ha + frozen.hb + frozen.store == M1_TOTAL_E
+
+    let pre_boil: M1WaterState = m1_water_state(19, 3, M1WaterPhase.Water, M1WaterPhase.Ice, 4)
+    let boiled: M1WaterState = m1_water_step_ok(hot, pre_boil, M1WaterAct.HeatA)
+    assert boiled.ha == 20 && boiled.hb == 3 && boiled.store == 3
+    assert boiled.pa == M1WaterPhase.Steam && boiled.last_pa == M1WaterPhase.Water
+    assert boiled.flipped_back == false
+    assert m1_water_t(pre_boil.ha) == M1_T2 && m1_water_t(boiled.ha) == M1_T2
+    assert boiled.ha + boiled.hb + boiled.store == M1_TOTAL_E
+
+    let pre_cond: M1WaterState = m1_water_state(17, 3, M1WaterPhase.Steam, M1WaterPhase.Ice, 6)
+    let condensed: M1WaterState = m1_water_step_ok(hot, pre_cond, M1WaterAct.CoolA)
+    assert condensed.ha == 16 && condensed.hb == 3 && condensed.store == 7
+    assert condensed.pa == M1WaterPhase.Water && condensed.last_pa == M1WaterPhase.Steam
+    assert condensed.flipped_back == false
+    assert m1_water_t(pre_cond.ha) == M1_T2 && m1_water_t(condensed.ha) == M1_T2
+    assert condensed.ha + condensed.hb + condensed.store == M1_TOTAL_E
+
+    let pre_flux: M1WaterState = m1_water_state(15, 9, M1WaterPhase.Water, M1WaterPhase.Ice, 2)
+    let fluxed: M1WaterState = m1_water_step_ok(hot, pre_flux, M1WaterAct.ConductAB)
+    assert fluxed.ha == 14 && fluxed.hb == 10 && fluxed.store == 2
+    assert fluxed.pa == M1WaterPhase.Water && fluxed.pb == M1WaterPhase.Water
+    assert fluxed.last_pb == M1WaterPhase.Ice
+    assert fluxed.ha + fluxed.hb + fluxed.store == M1_TOTAL_E
+
+    let equal_t: M1WaterState = m1_water_state(13, 13, M1WaterPhase.Water, M1WaterPhase.Water, 0)
+    assert (verify.Model.step(hot, equal_t, M1WaterAct.ConductAB) is Option.None)
+    assert (verify.Model.step(hot, equal_t, M1WaterAct.ConductBA) is Option.None)
+
+    let passive_flux: M1WaterState = m1_water_step_ok(passive, init_passive, M1WaterAct.ConductAB)
+    assert passive_flux.ha == 21 && passive_flux.hb == 5 && passive_flux.store == 0
+    assert passive_flux.ha + passive_flux.hb + passive_flux.store == M1_TOTAL_E
+}
+
+// Model 1B: Snow/Ice + Lava/Obsidian/Stone + MoltenIron quench plateau machine.
+// Cell a is the lower-T water row (Snow/Water/Ice) or its quench product (Steam).
+// Cell b is the rock/metal column (Lava/Stone/Obsidian or MoltenIron/Iron).
+
+@derive(Copy, Eq, Hash)
+priv enum M1VariantPhase {
+    Snow,
+    Water,
+    Ice,
+    Lava,
+    Stone,
+    Obsidian,
+    Steam,
+    MoltenIron,
+    Iron,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum M1VariantAct {
+    HeatA,
+    CoolA,
+    SnowA,
+    QuenchLavaWater,
+    SlowCoolLava,
+    SolidifyMetal,
+    Idle,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum M1VariantBug {
+    None,
+    LatentMismatch,
+}
+
+@derive(Copy)
+priv struct M1VariantModel {
+    pub bug: M1VariantBug,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct M1VariantState {
+    priv a: M1VariantPhase,
+    priv b: M1VariantPhase,
+    priv va: u8,
+    priv vb: u8,
+    priv ha: i32,
+    priv hb: i32,
+    priv store: i32,
+    priv lat: i32,
+}
+
+// Local material tag mirrors of the engine material IDs (kept M1_-prefixed so the
+// fragment is self-contained inside namespace alchemy_core).
+priv const M1_MAT_SNOW: u8 = 9u8
+priv const M1_MAT_WATER: u8 = 13u8
+priv const M1_MAT_LAVA: u8 = 17u8
+priv const M1_MAT_MOLTEN_METAL: u8 = 23u8
+priv const M1_MAT_STEAM: u8 = 27u8
+priv const M1_MAT_STONE: u8 = 37u8
+priv const M1_MAT_OBSIDIAN: u8 = 38u8
+priv const M1_MAT_ICE: u8 = 39u8
+priv const M1_MAT_IRON: u8 = 50u8
+
+// Latent gap for the Snow <-> Water <-> Ice row. Water carries M1_LATENT in
+// both the cell enthalpy (4 = 2 + 2) and the `lat` ledger; Snow and Ice are 0.
+priv const M1_LATENT: i32 = 2i32
+priv const M1_H_COLD_MAX: i32 = 2i32
+priv const M1_H_WATER: i32 = 4i32
+priv const M1_H_STEAM: i32 = 6i32
+priv const M1_H_ROCK: i32 = 2i32
+priv const M1_H_IRON: i32 = 2i32
+priv const M1_H_LAVA_MIN: i32 = 6i32
+priv const M1_H_LAVA_MAX: i32 = 8i32
+priv const M1_H_LAVA_INIT: i32 = 7i32
+priv const M1_H_MOLTEN_MIN: i32 = 6i32
+priv const M1_H_MOLTEN_MAX: i32 = 8i32
+priv const M1_H_MOLTEN_INIT: i32 = 7i32
+priv const M1_H_MOLTEN_SOLIDIFY: i32 = 7i32
+priv const M1_STORE_INIT: i32 = 2i32
+priv const M1_T_MIN: i32 = 0i32
+priv const M1_T_MAX: i32 = 8i32
+priv const M1_T_WATER: i32 = 3i32
+priv const M1_T_STEAM: i32 = 5i32
+priv const M1_V_TOTAL_E: i32 = 11i32
+priv const M1_V_TOTAL_MASS: i32 = 3i32
+
+priv fn m1_phase_mass(p: M1VariantPhase) -> i32 {
+    match p {
+        M1VariantPhase.Snow => 1i32,
+        M1VariantPhase.Water => 1i32,
+        M1VariantPhase.Ice => 1i32,
+        M1VariantPhase.Steam => 1i32,
+        M1VariantPhase.Lava => 2i32,
+        M1VariantPhase.Stone => 2i32,
+        M1VariantPhase.Obsidian => 2i32,
+        M1VariantPhase.MoltenIron => 2i32,
+        M1VariantPhase.Iron => 2i32,
+    }
+}
+
+priv fn m1_phase_variant(p: M1VariantPhase) -> u8 {
+    match p {
+        M1VariantPhase.Snow => M1_MAT_SNOW,
+        M1VariantPhase.Water => M1_MAT_WATER,
+        M1VariantPhase.Ice => M1_MAT_ICE,
+        M1VariantPhase.Lava => M1_MAT_LAVA,
+        M1VariantPhase.Stone => M1_MAT_STONE,
+        M1VariantPhase.Obsidian => M1_MAT_OBSIDIAN,
+        M1VariantPhase.Steam => M1_MAT_STEAM,
+        M1VariantPhase.MoltenIron => M1_MAT_IRON,
+        M1VariantPhase.Iron => M1_MAT_IRON,
+    }
+}
+
+priv fn m1_h_in_phase(p: M1VariantPhase, h: i32) -> bool {
+    match p {
+        M1VariantPhase.Snow => h >= 0i32 && h <= M1_H_COLD_MAX,
+        M1VariantPhase.Ice => h >= 0i32 && h <= M1_H_COLD_MAX,
+        M1VariantPhase.Water => h == M1_H_WATER,
+        M1VariantPhase.Steam => h == M1_H_STEAM,
+        M1VariantPhase.Lava => h >= M1_H_LAVA_MIN && h <= M1_H_LAVA_MAX,
+        M1VariantPhase.Stone => h == M1_H_ROCK,
+        M1VariantPhase.Obsidian => h == M1_H_ROCK,
+        M1VariantPhase.MoltenIron => h >= M1_H_MOLTEN_MIN && h <= M1_H_MOLTEN_MAX,
+        M1VariantPhase.Iron => h == M1_H_IRON,
+    }
+}
+
+priv fn m1_phase_ok(p: M1VariantPhase, v: u8, h: i32) -> bool {
+    v == m1_phase_variant(p) && m1_h_in_phase(p, h)
+}
+
+priv fn m1_temp(p: M1VariantPhase, h: i32) -> i32 {
+    match p {
+        M1VariantPhase.Water => M1_T_WATER,
+        M1VariantPhase.Steam => M1_T_STEAM,
+        M1VariantPhase.Snow => h,
+        M1VariantPhase.Ice => h,
+        M1VariantPhase.Lava => h,
+        M1VariantPhase.Stone => h,
+        M1VariantPhase.Obsidian => h,
+        M1VariantPhase.MoltenIron => h,
+        M1VariantPhase.Iron => h,
+    }
+}
+
+priv fn m1_latent_level(p: M1VariantPhase) -> i32 {
+    match p {
+        M1VariantPhase.Water => M1_LATENT,
+        _ => 0i32,
+    }
+}
+
+priv fn m1_state_mass(s: M1VariantState) -> i32 {
+    m1_phase_mass(s.a) + m1_phase_mass(s.b)
+}
+
+priv fn m1_state_energy(s: M1VariantState) -> i32 {
+    s.ha + s.hb + s.store
+}
+
+priv fn m1_state_latent(s: M1VariantState) -> i32 {
+    m1_latent_level(s.a) + m1_latent_level(s.b)
+}
+
+// Obsidian and Steam exist only as the quench pair A=Steam, B=Obsidian.
+priv fn m1_quench_pair_ok(a: M1VariantPhase, b: M1VariantPhase) -> bool {
+    if a == M1VariantPhase.Steam {
+        b == M1VariantPhase.Obsidian
+    } else if a == M1VariantPhase.Obsidian {
+        false
+    } else {
+        b != M1VariantPhase.Obsidian && b != M1VariantPhase.Steam
+    }
+}
+
+// Sound model: freezing Water releases M1_LATENT into the store and debits `lat`.
+// LatentMismatch keeps `lat` charged at M1_LATENT instead, so `variant_latent` fires
+// while mass, energy, temperature and phase bounds all stay intact.
+priv fn m1_freeze_water(m: M1VariantModel, s: M1VariantState, target: M1VariantPhase) -> Option<M1VariantState> {
+    if s.a == M1VariantPhase.Water && s.ha == M1_H_WATER {
+        let n = s
+        n.a = target
+        n.va = m1_phase_variant(target)
+        n.ha = M1_H_COLD_MAX
+        n.store = s.store + M1_LATENT
+        n.lat = if m.bug == M1VariantBug.LatentMismatch { M1_LATENT } else { s.lat - M1_LATENT }
+        Option.Some(n)
+    } else {
+        Option.None
+    }
+}
+
+priv fn m1_heat_a(s: M1VariantState) -> Option<M1VariantState> {
+    if s.a == M1VariantPhase.Snow || s.a == M1VariantPhase.Ice {
+        if s.ha == M1_H_COLD_MAX {
+            if s.store >= M1_LATENT {
+                let n = s
+                n.a = M1VariantPhase.Water
+                n.va = m1_phase_variant(M1VariantPhase.Water)
+                n.ha = M1_H_WATER
+                n.store = s.store - M1_LATENT
+                n.lat = s.lat + M1_LATENT
+                Option.Some(n)
+            } else {
+                Option.None
+            }
+        } else if s.ha >= 0i32 && s.ha < M1_H_COLD_MAX && s.store >= 1i32 {
+            let n = s
+            n.ha = s.ha + 1i32
+            n.store = s.store - 1i32
+            Option.Some(n)
+        } else {
+            Option.None
+        }
+    } else {
+        Option.None
+    }
+}
+
+priv fn m1_cool_a(m: M1VariantModel, s: M1VariantState) -> Option<M1VariantState> {
+    if s.a == M1VariantPhase.Water {
+        m1_freeze_water(m, s, M1VariantPhase.Ice)
+    } else if (s.a == M1VariantPhase.Snow || s.a == M1VariantPhase.Ice) && s.ha > 0i32 {
+        let n = s
+        n.ha = s.ha - 1i32
+        n.store = s.store + 1i32
+        Option.Some(n)
+    } else {
+        Option.None
+    }
+}
+
+priv fn m1_quench(s: M1VariantState) -> Option<M1VariantState> {
+    if s.a == M1VariantPhase.Water && s.b == M1VariantPhase.Lava
+        && s.ha == M1_H_WATER && s.hb >= M1_H_LAVA_MIN && s.hb <= M1_H_LAVA_MAX
+    {
+        let n = s
+        n.a = M1VariantPhase.Steam
+        n.va = m1_phase_variant(M1VariantPhase.Steam)
+        n.ha = M1_H_STEAM
+        n.b = M1VariantPhase.Obsidian
+        n.vb = m1_phase_variant(M1VariantPhase.Obsidian)
+        n.hb = M1_H_ROCK
+        n.store = s.store + s.ha + s.hb - M1_H_STEAM - M1_H_ROCK
+        let old_lat: i32 = m1_latent_level(s.a) + m1_latent_level(s.b)
+        let new_lat: i32 = m1_latent_level(M1VariantPhase.Steam) + m1_latent_level(M1VariantPhase.Obsidian)
+        n.lat = s.lat - old_lat + new_lat
+        Option.Some(n)
+    } else {
+        Option.None
+    }
+}
+
+priv fn m1_slow_cool_lava(s: M1VariantState) -> Option<M1VariantState> {
+    if s.b == M1VariantPhase.Lava && s.hb >= M1_H_LAVA_MIN && s.hb <= M1_H_LAVA_MAX {
+        let n = s
+        n.b = M1VariantPhase.Stone
+        n.vb = m1_phase_variant(M1VariantPhase.Stone)
+        n.hb = M1_H_ROCK
+        n.store = s.store + (s.hb - M1_H_ROCK)
+        Option.Some(n)
+    } else {
+        Option.None
+    }
+}
+
+priv fn m1_solidify_metal(s: M1VariantState) -> Option<M1VariantState> {
+    if s.b == M1VariantPhase.MoltenIron && s.vb == M1_MAT_IRON
+        && s.hb >= M1_H_MOLTEN_MIN && s.hb <= M1_H_MOLTEN_MAX && s.hb <= M1_H_MOLTEN_SOLIDIFY
+    {
+        let n = s
+        n.b = M1VariantPhase.Iron
+        n.vb = M1_MAT_IRON
+        n.hb = M1_H_IRON
+        n.store = s.store + (s.hb - M1_H_IRON)
+        Option.Some(n)
+    } else {
+        Option.None
+    }
+}
+
+priv fn m1_step(m: M1VariantModel, s: M1VariantState, a: M1VariantAct) -> Option<M1VariantState> {
+    match a {
+        M1VariantAct.HeatA => m1_heat_a(s),
+        M1VariantAct.CoolA => m1_cool_a(m, s),
+        M1VariantAct.SnowA => m1_freeze_water(m, s, M1VariantPhase.Snow),
+        M1VariantAct.QuenchLavaWater => m1_quench(s),
+        M1VariantAct.SlowCoolLava => m1_slow_cool_lava(s),
+        M1VariantAct.SolidifyMetal => m1_solidify_metal(s),
+        M1VariantAct.Idle => Option.Some(s),
+    }
+}
+
+impl verify.Model<M1VariantState, M1VariantAct> for M1VariantModel {
+    fn init(_m: Self, mut out: Vec<M1VariantState>) {
+        out.push(M1VariantState {
+            a: M1VariantPhase.Snow,
+            b: M1VariantPhase.Lava,
+            va: M1_MAT_SNOW,
+            vb: M1_MAT_LAVA,
+            ha: M1_H_COLD_MAX,
+            hb: M1_H_LAVA_INIT,
+            store: M1_STORE_INIT,
+            lat: 0i32,
+        })
+        out.push(M1VariantState {
+            a: M1VariantPhase.Snow,
+            b: M1VariantPhase.MoltenIron,
+            va: M1_MAT_SNOW,
+            vb: M1_MAT_IRON,
+            ha: M1_H_COLD_MAX,
+            hb: M1_H_MOLTEN_INIT,
+            store: M1_STORE_INIT,
+            lat: 0i32,
+        })
+    }
+
+    fn actions(m: Self, s: M1VariantState, mut out: Vec<M1VariantAct>) {
+        let all: [M1VariantAct; 7] = [
+            M1VariantAct.HeatA,
+            M1VariantAct.CoolA,
+            M1VariantAct.SnowA,
+            M1VariantAct.QuenchLavaWater,
+            M1VariantAct.SlowCoolLava,
+            M1VariantAct.SolidifyMetal,
+            M1VariantAct.Idle,
+        ]
+        for i in 0..7 {
+            match m1_step(m, s, all[i]) {
+                Option.Some(_) => out.push(all[i]),
+                Option.None => (),
+            }
+        }
+    }
+
+    fn step(m: Self, s: M1VariantState, a: M1VariantAct) -> Option<M1VariantState> {
+        m1_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: M1VariantState, mut broken: Vec<verify.FailureId>) {
+        if s.lat < 0i32 || s.lat != m1_state_latent(s) {
+            broken.push(verify.FailureId.invariant("variant_latent", verify.FailureKind.Custom("latent_mismatch")))
+            return
+        }
+        if m1_state_mass(s) != M1_V_TOTAL_MASS {
+            broken.push(verify.FailureId.invariant("mass", verify.FailureKind.Custom("mass_not_conserved")))
+            return
+        }
+        if m1_state_energy(s) != M1_V_TOTAL_E || s.store < 0i32 {
+            broken.push(verify.FailureId.invariant("energy", verify.FailureKind.Custom("enthalpy_created")))
+            return
+        }
+        let ta: i32 = m1_temp(s.a, s.ha)
+        let tb: i32 = m1_temp(s.b, s.hb)
+        if ta < M1_T_MIN || ta > M1_T_MAX || tb < M1_T_MIN || tb > M1_T_MAX {
+            broken.push(verify.FailureId.invariant("temp_bound", verify.FailureKind.Custom("temp_out_of_range")))
+            return
+        }
+        if !m1_phase_ok(s.a, s.va, s.ha) || !m1_phase_ok(s.b, s.vb, s.hb) || !m1_quench_pair_ok(s.a, s.b) {
+            broken.push(verify.FailureId.invariant("phase_consistency", verify.FailureKind.Custom("phase_decode_mismatch")))
+            return
+        }
+    }
+}
+
+impl verify.Named<M1VariantAct> for M1VariantModel {
+    fn action_name(_m: Self, a: M1VariantAct) -> str {
+        match a {
+            M1VariantAct.HeatA => "heat_a",
+            M1VariantAct.CoolA => "cool_a",
+            M1VariantAct.SnowA => "snow_a",
+            M1VariantAct.QuenchLavaWater => "quench_lava_water",
+            M1VariantAct.SlowCoolLava => "slow_cool_lava",
+            M1VariantAct.SolidifyMetal => "solidify_metal",
+            M1VariantAct.Idle => "idle",
+        }
+    }
+}
+
+test "m1_variant_plateau" {
+    let found = verify.spec<M1VariantModel, M1VariantState, M1VariantAct>(M1VariantModel { bug: M1VariantBug.None }).try_explore(.{ name: "m1_variant_plateau", deadlock: true })
+    found.verdict.assert_proved()
+    let states: u64 = found.space.states_len()
+    assert states > 0u64 && states < 2000u64
+}
+
+test "m1_variant_witnesses" {
+    let m = M1VariantModel { bug: M1VariantBug.None }
+    let starts: Vec<M1VariantState> = []
+    verify.Model.init(m, mut starts)
+    assert starts.len() == 2u64
+    let root: M1VariantState = starts[0]
+    assert root.a == M1VariantPhase.Snow && root.b == M1VariantPhase.Lava
+    assert m1_state_mass(root) == M1_V_TOTAL_MASS && m1_state_energy(root) == M1_V_TOTAL_E
+    assert root.lat == 0i32
+    assert M1_MAT_IRON == m1_phase_variant(M1VariantPhase.MoltenIron)
+    assert M1_MAT_MOLTEN_METAL != M1_MAT_IRON
+
+    // Snow -> Water melt: latent is absorbed from the store and banked in `lat`.
+    let Option.Some(w) = verify.Model.step(m, root, M1VariantAct.HeatA) else {
+        assert false
+        return
+    }
+    assert w.a == M1VariantPhase.Water && w.ha == M1_H_WATER && w.va == M1_MAT_WATER
+    assert w.store == 0i32 && w.lat == M1_LATENT
+    assert m1_state_mass(w) == M1_V_TOTAL_MASS && m1_state_energy(w) == M1_V_TOTAL_E
+
+    // Water -> Ice freeze: latent is released, so enthalpy and ledger return to the cold row.
+    let Option.Some(ice) = verify.Model.step(m, w, M1VariantAct.CoolA) else {
+        assert false
+        return
+    }
+    assert ice.a == M1VariantPhase.Ice && ice.ha == M1_H_COLD_MAX && ice.va == M1_MAT_ICE
+    assert ice.lat == 0i32 && ice.store == M1_STORE_INIT
+    assert ice.ha + ice.store == root.ha + root.store
+    assert m1_state_mass(ice) == M1_V_TOTAL_MASS && m1_state_energy(ice) == M1_V_TOTAL_E
+
+    // Ice -> Water -> Snow reverse cycle: the round trip returns exactly to the root.
+    let Option.Some(w2) = verify.Model.step(m, ice, M1VariantAct.HeatA) else {
+        assert false
+        return
+    }
+    assert w2.a == M1VariantPhase.Water && w2.lat == M1_LATENT
+    let Option.Some(snow) = verify.Model.step(m, w2, M1VariantAct.SnowA) else {
+        assert false
+        return
+    }
+    assert snow.a == M1VariantPhase.Snow && snow.va == M1_MAT_SNOW
+    assert snow == root
+    assert m1_state_mass(snow) == M1_V_TOTAL_MASS && m1_state_energy(snow) == M1_V_TOTAL_E
+
+    // Lava + Water -> Obsidian + Steam quench: mass and energy are conserved.
+    let Option.Some(q) = verify.Model.step(m, w, M1VariantAct.QuenchLavaWater) else {
+        assert false
+        return
+    }
+    assert q.a == M1VariantPhase.Steam && q.ha == M1_H_STEAM && q.va == M1_MAT_STEAM
+    assert q.b == M1VariantPhase.Obsidian && q.hb == M1_H_ROCK && q.vb == M1_MAT_OBSIDIAN
+    assert q.lat == 0i32 && q.store == M1_V_TOTAL_E - M1_H_STEAM - M1_H_ROCK
+    assert m1_state_mass(q) == M1_V_TOTAL_MASS && m1_state_energy(q) == M1_V_TOTAL_E
+
+    // Slow cool Lava -> Stone.
+    let Option.Some(sc) = verify.Model.step(m, root, M1VariantAct.SlowCoolLava) else {
+        assert false
+        return
+    }
+    assert sc.b == M1VariantPhase.Stone && sc.hb == M1_H_ROCK && sc.vb == M1_MAT_STONE
+    assert sc.a == M1VariantPhase.Snow
+    assert sc.store == root.store + (root.hb - M1_H_ROCK)
+    assert m1_state_mass(sc) == M1_V_TOTAL_MASS && m1_state_energy(sc) == M1_V_TOTAL_E
+
+    // MoltenIron -> Iron solidify keeps the MAT_IRON origin variant.
+    let root2: M1VariantState = starts[1]
+    assert root2.a == M1VariantPhase.Snow && root2.b == M1VariantPhase.MoltenIron
+    assert root2.vb == M1_MAT_IRON && root2.hb == M1_H_MOLTEN_INIT
+    assert m1_state_mass(root2) == M1_V_TOTAL_MASS && m1_state_energy(root2) == M1_V_TOTAL_E
+    let Option.Some(sol) = verify.Model.step(m, root2, M1VariantAct.SolidifyMetal) else {
+        assert false
+        return
+    }
+    assert sol.b == M1VariantPhase.Iron && sol.vb == M1_MAT_IRON && sol.hb == M1_H_IRON
+    assert sol.a == M1VariantPhase.Snow
+    assert sol.store == root2.store + (root2.hb - M1_H_IRON)
+    assert m1_state_mass(sol) == M1_V_TOTAL_MASS && m1_state_energy(sol) == M1_V_TOTAL_E
+
+    // Idle is always legal and blocked actions refuse.
+    let Option.Some(idle) = verify.Model.step(m, root, M1VariantAct.Idle) else {
+        assert false
+        return
+    }
+    assert idle == root
+    assert verify.Model.step(m, root, M1VariantAct.QuenchLavaWater) is Option.None
+    assert verify.Model.step(m, root2, M1VariantAct.QuenchLavaWater) is Option.None
+}
+
+// Model 1A / 1B fail-first mutation harness: each planted mutant must violate with its exact
+// `FailureId`, its trace witness must replay to a state that `Model.check` flags the same way,
+// and `verify.breaks` + `verify.assert_all_break` must catch all three.
+
+priv fn m1_id_matches(id: verify.FailureId, op: str, why: str) -> bool {
+    if id.op != op { return false }
+    match id.kind {
+        verify.FailureKind.Custom(name) => name == why,
+        _ => false,
+    }
+}
+
+priv fn m1_has_id(ids: Vec<verify.FailureId>, op: str, why: str) -> bool {
+    for i in 0u64..ids.len() {
+        if m1_id_matches(ids[i].clone(), op, why) { return true }
+    }
+    false
+}
+
+priv fn m1_witness_steps<A: std.Clone>(proof: verify.Proof<A>) -> Vec<A> {
+    match proof {
+        verify.Proof.Violated { witness: verify.Witness.Trace { steps }, .. } => steps.clone(),
+        _ => [],
+    }
+}
+
+priv fn m1_run_from<M: verify.Model<S, A>, S: std.Clone, A: std.Clone>(model: M, start: S, trace: Vec<A>) -> Option<S> {
+    let cur: S = start.clone()
+    for i in 0u64..trace.len() {
+        match verify.Model.step(model, cur.clone(), trace[i].clone()) {
+            Option.Some(next) => cur = next,
+            Option.None => return Option.None,
+        }
+    }
+    Option.Some(cur)
+}
+
+priv fn m1_trace_reproduces<M: verify.Model<S, A>, S: std.Clone, A: std.Clone>(
+    model: M,
+    proof: verify.Proof<A>,
+    op: str,
+    why: str,
+) -> bool {
+    let starts: Vec<S> = []
+    verify.Model.init(model, mut starts)
+    let trace: Vec<A> = m1_witness_steps(proof)
+    if trace.len() == 0u64 { return false }
+    for i in 0u64..starts.len() {
+        match m1_run_from<M, S, A>(model, starts[i].clone(), trace.clone()) {
+            Option.Some(cur) => {
+                let broken: Vec<verify.FailureId> = []
+                verify.Model.check(model, cur, mut broken)
+                if m1_has_id(broken, op, why) { return true }
+            },
+            Option.None => (),
+        }
+    }
+    false
+}
+
+test "m1 mutant harness: id matcher and witness extractor reject mismatches" {
+    assert m1_id_matches(verify.FailureId.invariant("energy", verify.FailureKind.Custom("enthalpy_created")), "energy", "enthalpy_created")
+    assert !m1_id_matches(verify.FailureId.invariant("energy", verify.FailureKind.Custom("enthalpy_created")), "hysteresis", "enthalpy_created")
+    assert !m1_id_matches(verify.FailureId.invariant("energy", verify.FailureKind.Custom("enthalpy_created")), "energy", "plateau_ping_pong")
+    assert !m1_id_matches(verify.FailureId.invariant("state", verify.FailureKind.Deadlock), "state", "deadlock")
+    let ok: verify.Proof<M1WaterAct> = verify.Proof.Proved { stats: verify.ProofStats.Graph { states: 1, edges: 0, depth: 0u32, folded: 0, sccs: 1, fair: 0 } }
+    assert m1_witness_steps(ok).len() == 0u64
+}
+
+test "m1 mutants: every planted bug violates with its exact FailureId" {
+    let v1a = verify.spec<M1WaterModel, M1WaterState, M1WaterAct>(M1WaterModel { drive: true, bug: M1WaterBug.NoHysteresis }).try_explore(.{ name: "m1_water_bug_nohyst" }).verdict
+    v1a.clone().assert_violated()
+    if v1a is verify.Proof.Violated { id, .. } {
+        assert m1_id_matches(id, "hysteresis", "plateau_ping_pong")
+    } else {
+        assert false
+    }
+
+    let v1b = verify.spec<M1WaterModel, M1WaterState, M1WaterAct>(M1WaterModel { drive: true, bug: M1WaterBug.FreeHeat }).try_explore(.{ name: "m1_water_bug_freeheat" }).verdict
+    v1b.clone().assert_violated()
+    if v1b is verify.Proof.Violated { id, .. } {
+        assert m1_id_matches(id, "energy", "enthalpy_created")
+    } else {
+        assert false
+    }
+
+    let v1c = verify.spec<M1VariantModel, M1VariantState, M1VariantAct>(M1VariantModel { bug: M1VariantBug.LatentMismatch }).try_explore(.{ name: "m1_variant_bug_latent" }).verdict
+    v1c.clone().assert_violated()
+    if v1c is verify.Proof.Violated { id, .. } {
+        assert m1_id_matches(id, "variant_latent", "latent_mismatch")
+    } else {
+        assert false
+    }
+}
+
+test "m1 mutants: fail-first break gate catches all three planted bugs" {
+    let v1a = verify.spec<M1WaterModel, M1WaterState, M1WaterAct>(M1WaterModel { drive: true, bug: M1WaterBug.NoHysteresis }).try_explore(.{ name: "m1_water_bug_nohyst" }).verdict
+    let v1b = verify.spec<M1WaterModel, M1WaterState, M1WaterAct>(M1WaterModel { drive: true, bug: M1WaterBug.FreeHeat }).try_explore(.{ name: "m1_water_bug_freeheat" }).verdict
+    let v1c = verify.spec<M1VariantModel, M1VariantState, M1VariantAct>(M1VariantModel { bug: M1VariantBug.LatentMismatch }).try_explore(.{ name: "m1_variant_bug_latent" }).verdict
+
+    let b1a = verify.breaks("m1_nohysteresis", v1a, op: Option.Some("hysteresis"), kind: Option.Some(verify.FailureKind.Custom("plateau_ping_pong")))
+    let b1b = verify.breaks("m1_freeheat", v1b, op: Option.Some("energy"), kind: Option.Some(verify.FailureKind.Custom("enthalpy_created")))
+    let b1c = verify.breaks("m1_latent_mismatch", v1c, op: Option.Some("variant_latent"), kind: Option.Some(verify.FailureKind.Custom("latent_mismatch")))
+
+    verify.assert_all_break([b1a, b1b, b1c])
+}
+
+test "m1 mutants: witness traces replay through Model.init/step/check to the planted FailureId" {
+    let v1a = verify.spec<M1WaterModel, M1WaterState, M1WaterAct>(M1WaterModel { drive: true, bug: M1WaterBug.NoHysteresis }).try_explore(.{ name: "m1_water_bug_nohyst" }).verdict
+    assert m1_trace_reproduces<M1WaterModel, M1WaterState, M1WaterAct>(M1WaterModel { drive: true, bug: M1WaterBug.NoHysteresis }, v1a, "hysteresis", "plateau_ping_pong")
+
+    let v1b = verify.spec<M1WaterModel, M1WaterState, M1WaterAct>(M1WaterModel { drive: true, bug: M1WaterBug.FreeHeat }).try_explore(.{ name: "m1_water_bug_freeheat" }).verdict
+    assert m1_trace_reproduces<M1WaterModel, M1WaterState, M1WaterAct>(M1WaterModel { drive: true, bug: M1WaterBug.FreeHeat }, v1b, "energy", "enthalpy_created")
+
+    let v1c = verify.spec<M1VariantModel, M1VariantState, M1VariantAct>(M1VariantModel { bug: M1VariantBug.LatentMismatch }).try_explore(.{ name: "m1_variant_bug_latent" }).verdict
+    assert m1_trace_reproduces<M1VariantModel, M1VariantState, M1VariantAct>(M1VariantModel { bug: M1VariantBug.LatentMismatch }, v1c, "variant_latent", "latent_mismatch")
+}
+
+
+// --- MODEL 2: Pairwise Chemical/Alchemical Reaction Lyapunov Machine ---
+
+// Model 2A: M2ChemModel — closed-vessel chemical/redox reaction Lyapunov machine.
+// Token masses: Acid 8, Iron 8, Base 8, Water 18, H2 2, O2 16, Steam 18, Gunpowder 12,
+// O2_gp 4, Thermite 24; products Slurry 14, Brine 16, Ash 8, Smoke 8, MoltenIron 12, Slag 12.
+// Lyapunov weights per token mass: store 10, acid 4, iron 4, base 4, gp 4, th 4, h2 14,
+// o2 1, steam 2, water 1; product species and gp_o2 weight 0 (gp_o2 mass 4 still counts in mass).
+// All names are prefixed M2_ / m2_ for concatenation into namespace alchemy_core.
+
+priv const M2_CHEM_MASS0: i32 = 90
+priv const M2_CHEM_PHI0: i32 = 320
+
+priv const M2_CHEM_MAX_ACID: i16 = 2
+priv const M2_CHEM_MAX_IRON: i16 = 1
+priv const M2_CHEM_MAX_BASE: i16 = 1
+priv const M2_CHEM_MAX_WATER: i16 = 1
+priv const M2_CHEM_MAX_H2: i16 = 2
+priv const M2_CHEM_MAX_O2: i16 = 1
+priv const M2_CHEM_MAX_STEAM: i16 = 1
+priv const M2_CHEM_MAX_GP: i16 = 1
+priv const M2_CHEM_MAX_GP_O2: i16 = 1
+priv const M2_CHEM_MAX_TH: i16 = 1
+priv const M2_CHEM_MAX_SLURRY: i16 = 1
+priv const M2_CHEM_MAX_BRINE: i16 = 1
+priv const M2_CHEM_MAX_ASH: i16 = 1
+priv const M2_CHEM_MAX_SMOKE: i16 = 1
+priv const M2_CHEM_MAX_MOLTEN: i16 = 1
+priv const M2_CHEM_MAX_SLAG: i16 = 1
+priv const M2_CHEM_MAX_STORE: i16 = 3
+
+@derive(Eq, Hash, Copy)
+pub struct M2ChemState {
+    pub acid_n: i16,
+    pub iron_n: i16,
+    pub base_n: i16,
+    pub water_n: i16,
+    pub h2_n: i16,
+    pub o2_n: i16,
+    pub steam_n: i16,
+    pub gp_n: i16,
+    pub gp_o2_n: i16,
+    pub th_n: i16,
+    pub slurry_n: i16,
+    pub brine_n: i16,
+    pub ash_n: i16,
+    pub smoke_n: i16,
+    pub molten_n: i16,
+    pub slag_n: i16,
+    pub store: i16,
+    pub commits_tick: i16,
+    pub committed: bool,
+    pub ceiling: i32,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum M2ChemAct {
+    AcidIron,
+    AcidBase,
+    Electrolyze,
+    CombustH2O2,
+    Condense,
+    BurnGunpowder,
+    BurnThermite,
+    Tick,
+}
+
+@derive(Copy, Eq)
+pub enum M2ChemBug {
+    None,
+    FreeElectrolysis,
+    MassLeak,
+}
+
+@derive(Copy)
+pub struct M2ChemModel {
+    pub bug: M2ChemBug,
+}
+
+priv fn m2_chem_phi(s: M2ChemState) -> i32 {
+    s.store.to_i32() * 10i32 + s.acid_n.to_i32() * 32i32 + s.iron_n.to_i32() * 32i32 + s.base_n.to_i32() * 32i32 + s.gp_n.to_i32() * 48i32 + s.th_n.to_i32() * 96i32 + s.h2_n.to_i32() * 28i32 + s.o2_n.to_i32() * 16i32 + s.steam_n.to_i32() * 36i32 + s.water_n.to_i32() * 18i32
+}
+
+priv fn m2_chem_mass(m: M2ChemModel, s: M2ChemState) -> i32 {
+    // Planted bug MassLeak: AcidIron slurry packet weighs 15 instead of 14.
+    let slurry_w: i32 = if m.bug is M2ChemBug.MassLeak { 15i32 } else { 14i32 }
+    let mass: i32 = s.acid_n.to_i32() * 8i32 + s.iron_n.to_i32() * 8i32 + s.base_n.to_i32() * 8i32 + s.water_n.to_i32() * 18i32 + s.h2_n.to_i32() * 2i32 + s.o2_n.to_i32() * 16i32 + s.steam_n.to_i32() * 18i32 + s.gp_n.to_i32() * 12i32 + s.th_n.to_i32() * 24i32 + s.gp_o2_n.to_i32() * 4i32 + s.slurry_n.to_i32() * slurry_w + s.brine_n.to_i32() * 16i32 + s.ash_n.to_i32() * 8i32 + s.smoke_n.to_i32() * 8i32 + s.molten_n.to_i32() * 12i32 + s.slag_n.to_i32() * 12i32
+    mass
+}
+
+priv fn m2_chem_init_state() -> M2ChemState {
+    M2ChemState {
+        acid_n: 2,
+        iron_n: 1,
+        base_n: 1,
+        water_n: 1,
+        h2_n: 0,
+        o2_n: 0,
+        steam_n: 0,
+        gp_n: 1,
+        gp_o2_n: 1,
+        th_n: 1,
+        slurry_n: 0,
+        brine_n: 0,
+        ash_n: 0,
+        smoke_n: 0,
+        molten_n: 0,
+        slag_n: 0,
+        store: 3,
+        commits_tick: 0,
+        committed: false,
+        ceiling: M2_CHEM_PHI0,
+    }
+}
+
+priv fn m2_chem_acid_iron_enabled(s: M2ChemState) -> bool {
+    s.commits_tick == 0 && s.acid_n >= 1 && s.iron_n >= 1
+}
+
+priv fn m2_chem_acid_base_enabled(s: M2ChemState) -> bool {
+    s.commits_tick == 0 && s.acid_n >= 1 && s.base_n >= 1
+}
+
+priv fn m2_chem_electrolyze_enabled(s: M2ChemState) -> bool {
+    s.commits_tick == 0 && s.water_n >= 1 && s.store >= 3
+}
+
+priv fn m2_chem_combust_enabled(s: M2ChemState) -> bool {
+    s.commits_tick == 0 && s.h2_n >= 1 && s.o2_n >= 1
+}
+
+priv fn m2_chem_condense_enabled(s: M2ChemState) -> bool {
+    s.commits_tick == 0 && s.steam_n >= 1
+}
+
+priv fn m2_chem_gunpowder_enabled(s: M2ChemState) -> bool {
+    s.commits_tick == 0 && s.gp_n >= 1 && s.gp_o2_n >= 1
+}
+
+priv fn m2_chem_thermite_enabled(s: M2ChemState) -> bool {
+    s.commits_tick == 0 && s.th_n >= 1
+}
+
+priv fn m2_chem_counts_ok(s: M2ChemState) -> bool {
+    let ok_a: bool = s.acid_n >= 0 && s.acid_n <= M2_CHEM_MAX_ACID && s.iron_n >= 0 && s.iron_n <= M2_CHEM_MAX_IRON && s.base_n >= 0 && s.base_n <= M2_CHEM_MAX_BASE && s.water_n >= 0 && s.water_n <= M2_CHEM_MAX_WATER
+    let ok_b: bool = s.h2_n >= 0 && s.h2_n <= M2_CHEM_MAX_H2 && s.o2_n >= 0 && s.o2_n <= M2_CHEM_MAX_O2 && s.steam_n >= 0 && s.steam_n <= M2_CHEM_MAX_STEAM && s.gp_n >= 0 && s.gp_n <= M2_CHEM_MAX_GP && s.gp_o2_n >= 0 && s.gp_o2_n <= M2_CHEM_MAX_GP_O2
+    let ok_c: bool = s.th_n >= 0 && s.th_n <= M2_CHEM_MAX_TH && s.slurry_n >= 0 && s.slurry_n <= M2_CHEM_MAX_SLURRY && s.brine_n >= 0 && s.brine_n <= M2_CHEM_MAX_BRINE && s.ash_n >= 0 && s.ash_n <= M2_CHEM_MAX_ASH && s.smoke_n >= 0 && s.smoke_n <= M2_CHEM_MAX_SMOKE
+    let ok_d: bool = s.molten_n >= 0 && s.molten_n <= M2_CHEM_MAX_MOLTEN && s.slag_n >= 0 && s.slag_n <= M2_CHEM_MAX_SLAG
+    ok_a && ok_b && ok_c && ok_d
+}
+
+priv fn m2_chem_step(m: M2ChemModel, s: M2ChemState, a: M2ChemAct) -> Option<M2ChemState> {
+    match (a) {
+        M2ChemAct.AcidIron => if !m2_chem_acid_iron_enabled(s) {
+            Option.None
+        } else {
+            let n: M2ChemState = M2ChemState {
+                acid_n: s.acid_n - 1i16,
+                iron_n: s.iron_n - 1i16,
+                h2_n: s.h2_n + 1i16,
+                slurry_n: s.slurry_n + 1i16,
+                committed: true,
+                commits_tick: 1i16,
+                ceiling: m2_chem_phi(s),
+                ..s
+            }
+            Option.Some(n)
+        },
+        M2ChemAct.AcidBase => if !m2_chem_acid_base_enabled(s) {
+            Option.None
+        } else {
+            let n: M2ChemState = M2ChemState {
+                acid_n: s.acid_n - 1i16,
+                base_n: s.base_n - 1i16,
+                brine_n: s.brine_n + 1i16,
+                committed: true,
+                commits_tick: 1i16,
+                ceiling: m2_chem_phi(s),
+                ..s
+            }
+            Option.Some(n)
+        },
+        M2ChemAct.Electrolyze => if !m2_chem_electrolyze_enabled(s) {
+            Option.None
+        } else {
+            // Planted bug FreeElectrolysis: skip the paid store debit.
+            let debit: i16 = if m.bug is M2ChemBug.FreeElectrolysis { 0i16 } else { 3i16 }
+            let n: M2ChemState = M2ChemState {
+                water_n: s.water_n - 1i16,
+                h2_n: s.h2_n + 1i16,
+                o2_n: s.o2_n + 1i16,
+                store: s.store - debit,
+                committed: true,
+                commits_tick: 1i16,
+                ceiling: m2_chem_phi(s),
+                ..s
+            }
+            Option.Some(n)
+        },
+        M2ChemAct.CombustH2O2 => if !m2_chem_combust_enabled(s) {
+            Option.None
+        } else {
+            let n: M2ChemState = M2ChemState {
+                h2_n: s.h2_n - 1i16,
+                o2_n: s.o2_n - 1i16,
+                steam_n: s.steam_n + 1i16,
+                committed: true,
+                commits_tick: 1i16,
+                ceiling: m2_chem_phi(s),
+                ..s
+            }
+            Option.Some(n)
+        },
+        M2ChemAct.Condense => if !m2_chem_condense_enabled(s) {
+            Option.None
+        } else {
+            let n: M2ChemState = M2ChemState {
+                steam_n: s.steam_n - 1i16,
+                water_n: s.water_n + 1i16,
+                committed: true,
+                commits_tick: 1i16,
+                ceiling: m2_chem_phi(s),
+                ..s
+            }
+            Option.Some(n)
+        },
+        M2ChemAct.BurnGunpowder => if !m2_chem_gunpowder_enabled(s) {
+            Option.None
+        } else {
+            let n: M2ChemState = M2ChemState {
+                gp_n: s.gp_n - 1i16,
+                gp_o2_n: s.gp_o2_n - 1i16,
+                ash_n: s.ash_n + 1i16,
+                smoke_n: s.smoke_n + 1i16,
+                committed: true,
+                commits_tick: 1i16,
+                ceiling: m2_chem_phi(s),
+                ..s
+            }
+            Option.Some(n)
+        },
+        M2ChemAct.BurnThermite => if !m2_chem_thermite_enabled(s) {
+            Option.None
+        } else {
+            let n: M2ChemState = M2ChemState {
+                th_n: s.th_n - 1i16,
+                molten_n: s.molten_n + 1i16,
+                slag_n: s.slag_n + 1i16,
+                committed: true,
+                commits_tick: 1i16,
+                ceiling: m2_chem_phi(s),
+                ..s
+            }
+            Option.Some(n)
+        },
+        M2ChemAct.Tick => Option.Some(M2ChemState {
+            commits_tick: 0i16,
+            committed: false,
+            ceiling: m2_chem_phi(s),
+            ..s
+        }),
+    }
+}
+
+priv fn m2_chem_check(m: M2ChemModel, s: M2ChemState, mut broken: Vec<verify.FailureId>) {
+    let phi: i32 = m2_chem_phi(s)
+    if s.committed && phi > s.ceiling - 1i32 {
+        if m.bug is M2ChemBug.FreeElectrolysis {
+            broken.push(verify.FailureId.invariant("lyapunov", verify.FailureKind.Custom("free_energy")))
+        } else {
+            broken.push(verify.FailureId.invariant("lyapunov", verify.FailureKind.Custom("non_decreasing_phi")))
+        }
+    }
+    if !s.committed && phi > s.ceiling {
+        broken.push(verify.FailureId.invariant("lyapunov", verify.FailureKind.Custom("non_decreasing_phi")))
+    }
+    if m2_chem_mass(m, s) != M2_CHEM_MASS0 {
+        broken.push(verify.FailureId.invariant("mass", verify.FailureKind.Custom("mass_drift")))
+    }
+    if !m2_chem_counts_ok(s) {
+        broken.push(verify.FailureId.invariant("m2_chem_bounds", verify.FailureKind.Custom("count_out_of_range")))
+    }
+    if s.store < 0 || s.store > M2_CHEM_MAX_STORE {
+        broken.push(verify.FailureId.invariant("m2_chem_store", verify.FailureKind.Custom("store_out_of_range")))
+    }
+    if s.commits_tick < 0 || s.commits_tick > 1 {
+        broken.push(verify.FailureId.invariant("m2_chem_lock", verify.FailureKind.Custom("commits_tick_out_of_range")))
+    }
+    if s.committed && s.commits_tick != 1 {
+        broken.push(verify.FailureId.invariant("m2_chem_lock", verify.FailureKind.Custom("committed_without_lock")))
+    }
+    if !s.committed && s.commits_tick != 0 {
+        broken.push(verify.FailureId.invariant("m2_chem_lock", verify.FailureKind.Custom("lock_without_committed")))
+    }
+    if s.ceiling < 0 || s.ceiling > M2_CHEM_PHI0 {
+        broken.push(verify.FailureId.invariant("m2_chem_ceiling", verify.FailureKind.Custom("ceiling_out_of_range")))
+    }
+}
+
+impl verify.Model<M2ChemState, M2ChemAct> for M2ChemModel {
+    fn init(_m: Self, mut out: Vec<M2ChemState>) {
+        out.push(m2_chem_init_state())
+    }
+
+    fn actions(_m: Self, s: M2ChemState, mut out: Vec<M2ChemAct>) {
+        if m2_chem_acid_iron_enabled(s) {
+            out.push(M2ChemAct.AcidIron)
+        }
+        if m2_chem_acid_base_enabled(s) {
+            out.push(M2ChemAct.AcidBase)
+        }
+        if m2_chem_electrolyze_enabled(s) {
+            out.push(M2ChemAct.Electrolyze)
+        }
+        if m2_chem_combust_enabled(s) {
+            out.push(M2ChemAct.CombustH2O2)
+        }
+        if m2_chem_condense_enabled(s) {
+            out.push(M2ChemAct.Condense)
+        }
+        if m2_chem_gunpowder_enabled(s) {
+            out.push(M2ChemAct.BurnGunpowder)
+        }
+        if m2_chem_thermite_enabled(s) {
+            out.push(M2ChemAct.BurnThermite)
+        }
+        out.push(M2ChemAct.Tick)
+    }
+
+    fn step(m: Self, s: M2ChemState, a: M2ChemAct) -> Option<M2ChemState> {
+        m2_chem_step(m, s, a)
+    }
+
+    fn check(m: Self, s: M2ChemState, mut broken: Vec<verify.FailureId>) {
+        m2_chem_check(m, s, mut broken)
+    }
+}
+
+impl verify.Named<M2ChemAct> for M2ChemModel {
+    fn action_name(_m: Self, a: M2ChemAct) -> str {
+        match (a) {
+            M2ChemAct.AcidIron => "acid_iron",
+            M2ChemAct.AcidBase => "acid_base",
+            M2ChemAct.Electrolyze => "electrolyze",
+            M2ChemAct.CombustH2O2 => "combust_h2_o2",
+            M2ChemAct.Condense => "condense",
+            M2ChemAct.BurnGunpowder => "burn_gunpowder",
+            M2ChemAct.BurnThermite => "burn_thermite",
+            M2ChemAct.Tick => "tick",
+        }
+    }
+}
+
+// Model 2B: M2AlchModel — alchemical finite-reagent depletion machine.
+// Alkahest packet (8) + Target (16) -> Slurry (24), spending 1 Alkahest charge.
+// Philosopher's Stone packet (8, retained) + Lead (24) -> Gold (24), spending 1 Stone charge.
+// Closed mass MASS0 = 8 + 8 + 16 + 24 = 56. Potential PHI0 = 10 + 10 + 2 + 2 = 24.
+
+priv const M2_ALCH_MASS0: i32 = 56
+priv const M2_ALCH_PHI0: i32 = 24
+priv const M2_ALCH_ALKAHEST_MASS: i32 = 8
+priv const M2_ALCH_TARGET_MASS: i32 = 16
+priv const M2_ALCH_STONE_MASS: i32 = 8
+priv const M2_ALCH_LEAD_MASS: i32 = 24
+priv const M2_ALCH_GOLD_MASS: i32 = 24
+priv const M2_ALCH_SLURRY_MASS: i32 = 24
+
+@derive(Eq, Hash, Copy)
+pub struct M2AlchState {
+    pub alk_charge: i32,
+    pub stone_charge: i32,
+    pub alkahest_n: i32,
+    pub target_n: i32,
+    pub stone_n: i32,
+    pub lead_n: i32,
+    pub gold_n: i32,
+    pub slurry_n: i32,
+    pub commits_tick: i32,
+    pub committed: bool,
+    pub ceiling: i32,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum M2AlchAct {
+    AlkahestDissolve,
+    TransmuteLead,
+    Tick,
+    ReverseTransmute,
+}
+
+@derive(Copy, Eq)
+pub enum M2AlchPred { Exhausted }
+
+@derive(Copy, Eq)
+pub enum M2AlchLaw { Dissolve, Transmute }
+
+@derive(Copy, Eq)
+pub enum M2AlchBug { None, InfiniteStone }
+
+@derive(Copy)
+pub struct M2AlchModel { pub bug: M2AlchBug }
+
+// Exact Lyapunov potential: solvent charge 10, stone charge 10, lead 2, target 2; products weigh 0.
+priv fn m2_alch_phi(s: M2AlchState) -> i32 {
+    s.alk_charge * 10 + s.stone_charge * 10 + s.lead_n * 2 + s.target_n * 2
+}
+
+// Exact closed mass ledger over packets.
+priv fn m2_alch_mass(s: M2AlchState) -> i32 {
+    s.alkahest_n * M2_ALCH_ALKAHEST_MASS
+        + s.stone_n * M2_ALCH_STONE_MASS
+        + s.target_n * M2_ALCH_TARGET_MASS
+        + s.lead_n * M2_ALCH_LEAD_MASS
+        + s.gold_n * M2_ALCH_GOLD_MASS
+        + s.slurry_n * M2_ALCH_SLURRY_MASS
+}
+
+priv fn m2_alch_init_state() -> M2AlchState {
+    M2AlchState {
+        alk_charge: 1,
+        stone_charge: 1,
+        alkahest_n: 1,
+        target_n: 1,
+        stone_n: 1,
+        lead_n: 1,
+        gold_n: 0,
+        slurry_n: 0,
+        commits_tick: 0,
+        committed: false,
+        ceiling: M2_ALCH_PHI0,
+    }
+}
+
+// No reaction enabled (ignores the per-tick commit lock and bug-only reverse).
+priv fn m2_alch_exhausted(s: M2AlchState) -> bool {
+    let dissolve_ready = s.alkahest_n > 0 && s.alk_charge > 0 && s.target_n > 0
+    let transmute_ready = s.stone_n > 0 && s.stone_charge > 0 && s.lead_n > 0
+    !(dissolve_ready || transmute_ready)
+}
+
+priv fn m2_alch_step(m: M2AlchModel, s: M2AlchState, a: M2AlchAct) -> Option<M2AlchState> {
+    match (a) {
+        M2AlchAct.AlkahestDissolve => {
+            if s.alkahest_n >= 1 && s.alk_charge > 0 && s.target_n >= 1 && s.commits_tick == 0 {
+                Option.Some { value: M2AlchState {
+                    alkahest_n: s.alkahest_n - 1,
+                    alk_charge: s.alk_charge - 1,
+                    target_n: s.target_n - 1,
+                    stone_n: s.stone_n,
+                    stone_charge: s.stone_charge,
+                    lead_n: s.lead_n,
+                    gold_n: s.gold_n,
+                    slurry_n: s.slurry_n + 1,
+                    commits_tick: 1,
+                    committed: true,
+                    ceiling: m2_alch_phi(s),
+                } }
+            } else {
+                Option.None
+            }
+        },
+        M2AlchAct.TransmuteLead => {
+            if s.stone_n >= 1 && s.stone_charge > 0 && s.lead_n >= 1 && s.commits_tick == 0 {
+                // Planted bug InfiniteStone: Stone charge never decrements.
+                let n_stone: i32 = if m.bug is M2AlchBug.InfiniteStone { s.stone_charge } else { s.stone_charge - 1 }
+                Option.Some { value: M2AlchState {
+                    alkahest_n: s.alkahest_n,
+                    alk_charge: s.alk_charge,
+                    target_n: s.target_n,
+                    stone_n: s.stone_n,
+                    stone_charge: n_stone,
+                    lead_n: s.lead_n - 1,
+                    gold_n: s.gold_n + 1,
+                    slurry_n: s.slurry_n,
+                    commits_tick: 1,
+                    committed: true,
+                    ceiling: m2_alch_phi(s),
+                } }
+            } else {
+                Option.None
+            }
+        },
+        M2AlchAct.Tick => {
+            Option.Some { value: M2AlchState {
+                alkahest_n: s.alkahest_n,
+                alk_charge: s.alk_charge,
+                target_n: s.target_n,
+                stone_n: s.stone_n,
+                stone_charge: s.stone_charge,
+                lead_n: s.lead_n,
+                gold_n: s.gold_n,
+                slurry_n: s.slurry_n,
+                commits_tick: 0,
+                committed: false,
+                ceiling: m2_alch_phi(s),
+            } }
+        },
+        M2AlchAct.ReverseTransmute => {
+            match (m.bug) {
+                M2AlchBug.None => Option.None,
+                M2AlchBug.InfiniteStone => {
+                    if s.gold_n > 0 && s.commits_tick == 0 {
+                        Option.Some { value: M2AlchState {
+                            alkahest_n: s.alkahest_n,
+                            alk_charge: s.alk_charge,
+                            target_n: s.target_n,
+                            stone_n: s.stone_n,
+                            stone_charge: s.stone_charge,
+                            lead_n: s.lead_n + 1,
+                            gold_n: s.gold_n - 1,
+                            slurry_n: s.slurry_n,
+                            commits_tick: 1,
+                            committed: true,
+                            ceiling: m2_alch_phi(s),
+                        } }
+                    } else {
+                        Option.None
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn m2_alch_check(_m: M2AlchModel, s: M2AlchState, mut broken: Vec<verify.FailureId>) {
+    if s.alkahest_n < 0 || s.alk_charge < 0 || s.target_n < 0 || s.stone_n < 0 || s.stone_charge < 0 || s.lead_n < 0 || s.gold_n < 0 || s.slurry_n < 0 {
+        broken.push(verify.FailureId.invariant("bounds", verify.FailureKind.Custom("negative_count")))
+    }
+    if s.commits_tick < 0 || s.commits_tick > 1 {
+        broken.push(verify.FailureId.invariant("bounds", verify.FailureKind.Custom("commit_lock_bounds")))
+    }
+    if s.ceiling < 0 {
+        broken.push(verify.FailureId.invariant("bounds", verify.FailureKind.Custom("negative_ceiling")))
+    }
+    let phi = m2_alch_phi(s)
+    if s.committed {
+        if phi > s.ceiling - 1 {
+            broken.push(verify.FailureId.invariant("lyapunov", verify.FailureKind.Custom("non_decreasing_phi")))
+        }
+    } else {
+        if phi > s.ceiling {
+            broken.push(verify.FailureId.invariant("lyapunov", verify.FailureKind.Custom("non_decreasing_phi")))
+        }
+    }
+    if m2_alch_mass(s) != M2_ALCH_MASS0 {
+        broken.push(verify.FailureId.invariant("mass", verify.FailureKind.Custom("mass_drift")))
+    }
+}
+
+impl verify.Named<M2AlchAct> for M2AlchModel {
+    fn action_name(_m: Self, a: M2AlchAct) -> str {
+        match (a) {
+            M2AlchAct.AlkahestDissolve => "alkahest_dissolve",
+            M2AlchAct.TransmuteLead => "transmute_lead",
+            M2AlchAct.Tick => "tick",
+            M2AlchAct.ReverseTransmute => "reverse_transmute",
+        }
+    }
+}
+
+impl verify.Model<M2AlchState, M2AlchAct> for M2AlchModel {
+    fn init(_m: Self, mut out: Vec<M2AlchState>) {
+        out.push(m2_alch_init_state())
+    }
+
+    fn actions(m: Self, s: M2AlchState, mut out: Vec<M2AlchAct>) {
+        if s.alkahest_n >= 1 && s.alk_charge > 0 && s.target_n >= 1 && s.commits_tick == 0 {
+            out.push(M2AlchAct.AlkahestDissolve)
+        }
+        if s.stone_n >= 1 && s.stone_charge > 0 && s.lead_n >= 1 && s.commits_tick == 0 {
+            out.push(M2AlchAct.TransmuteLead)
+        }
+        match (m.bug) {
+            M2AlchBug.None => {},
+            M2AlchBug.InfiniteStone => {
+                if s.gold_n > 0 && s.commits_tick == 0 {
+                    out.push(M2AlchAct.ReverseTransmute)
+                }
+            },
+        }
+        out.push(M2AlchAct.Tick)
+    }
+
+    fn step(m: Self, s: M2AlchState, a: M2AlchAct) -> Option<M2AlchState> {
+        m2_alch_step(m, s, a)
+    }
+
+    fn check(m: Self, s: M2AlchState, mut broken: Vec<verify.FailureId>) {
+        m2_alch_check(m, s, mut broken)
+    }
+}
+
+impl verify.Temporal<M2AlchState, M2AlchAct, M2AlchPred, M2AlchLaw> for M2AlchModel {
+    fn holds(_m: Self, p: M2AlchPred, s: M2AlchState) -> bool {
+        match (p) {
+            M2AlchPred.Exhausted => m2_alch_exhausted(s),
+        }
+    }
+
+    fn law(_m: Self, a: M2AlchAct) -> Option<M2AlchLaw> {
+        match (a) {
+            M2AlchAct.AlkahestDissolve => Option.Some { value: M2AlchLaw.Dissolve },
+            M2AlchAct.TransmuteLead => Option.Some { value: M2AlchLaw.Transmute },
+            M2AlchAct.Tick => Option.None,
+            M2AlchAct.ReverseTransmute => Option.None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: M2AlchLaw) -> u8 {
+        match (law) {
+            M2AlchLaw.Dissolve => 0u8,
+            M2AlchLaw.Transmute => 1u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<M2AlchPred>>, mut fair: Vec<verify.Fairness<M2AlchLaw>>) {
+        props.push(verify.Property.EventuallyAlways { pred: M2AlchPred.Exhausted })
+        fair.push(verify.Fairness.Weak { law: M2AlchLaw.Dissolve })
+        fair.push(verify.Fairness.Weak { law: M2AlchLaw.Transmute })
+    }
+}
+
+// Tests: Model 2A clean witnesses.
+
+test "M2 chemistry clean closed model proves lyapunov and exhausts" {
+    let model = M2ChemModel { bug: M2ChemBug.None }
+    let spec = verify.spec<M2ChemModel, M2ChemState, M2ChemAct>(model)
+    let found = spec.try_explore(.{ name: "m2_chem_closed", deadlock: true, max_states: Option.Some(2000u64) })
+    assert found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } && states > 0u64 && edges > 0u64
+    assert found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } && states == 240u64 && states < 2000u64
+    assert found.space.is_exhausted()
+    assert found.space.states_len() == 240u64
+    assert verify.Named.action_name(model, M2ChemAct.AcidIron) == "acid_iron"
+    assert verify.Named.action_name(model, M2ChemAct.AcidBase) == "acid_base"
+    assert verify.Named.action_name(model, M2ChemAct.Electrolyze) == "electrolyze"
+    assert verify.Named.action_name(model, M2ChemAct.CombustH2O2) == "combust_h2_o2"
+    assert verify.Named.action_name(model, M2ChemAct.Condense) == "condense"
+    assert verify.Named.action_name(model, M2ChemAct.BurnGunpowder) == "burn_gunpowder"
+    assert verify.Named.action_name(model, M2ChemAct.BurnThermite) == "burn_thermite"
+    assert verify.Named.action_name(model, M2ChemAct.Tick) == "tick"
+}
+
+test "M2 chemistry commits drop phi, preserve mass, lock and unlock" {
+    let model = M2ChemModel { bug: M2ChemBug.None }
+    let starts: Vec<M2ChemState> = []
+    verify.Model.init(model, mut starts)
+    assert starts.len() == 1u64
+    let s0: M2ChemState = starts[0]
+    assert M2_CHEM_MASS0 == 90i32
+    assert M2_CHEM_PHI0 == 320i32
+    assert m2_chem_phi(s0) == M2_CHEM_PHI0
+    assert m2_chem_mass(model, s0) == M2_CHEM_MASS0
+    assert s0.acid_n == 2 && s0.iron_n == 1 && s0.base_n == 1 && s0.water_n == 1
+    assert s0.gp_n == 1 && s0.gp_o2_n == 1 && s0.th_n == 1 && s0.store == 3
+    assert s0.commits_tick == 0 && !s0.committed && s0.ceiling == M2_CHEM_PHI0
+
+    let blocked_combust: Option<M2ChemState> = m2_chem_step(model, s0, M2ChemAct.CombustH2O2)
+    assert blocked_combust.is_none()
+    let blocked_condense: Option<M2ChemState> = m2_chem_step(model, s0, M2ChemAct.Condense)
+    assert blocked_condense.is_none()
+
+    let iron0: Option<M2ChemState> = m2_chem_step(model, s0, M2ChemAct.AcidIron)
+    let .Some(s1) = iron0 else {
+        assert false
+        return
+    }
+    assert m2_chem_phi(s1) == m2_chem_phi(s0) - 36i32
+    assert m2_chem_phi(s1) < m2_chem_phi(s0)
+    assert m2_chem_mass(model, s1) == M2_CHEM_MASS0
+    assert s1.committed && s1.commits_tick == 1i16 && s1.ceiling == m2_chem_phi(s0)
+    assert s1.acid_n == 1 && s1.iron_n == 0 && s1.h2_n == 1 && s1.slurry_n == 1
+
+    let locked_base: Option<M2ChemState> = m2_chem_step(model, s1, M2ChemAct.AcidBase)
+    assert locked_base.is_none()
+    let locked_iron: Option<M2ChemState> = m2_chem_step(model, s1, M2ChemAct.AcidIron)
+    assert locked_iron.is_none()
+
+    let tick1: Option<M2ChemState> = m2_chem_step(model, s1, M2ChemAct.Tick)
+    let .Some(s2) = tick1 else {
+        assert false
+        return
+    }
+    assert s2.commits_tick == 0 && !s2.committed
+    assert s2.ceiling == m2_chem_phi(s1)
+    assert m2_chem_phi(s2) == m2_chem_phi(s1)
+    assert s2.acid_n == 1 && s2.iron_n == 0 && s2.h2_n == 1 && s2.slurry_n == 1
+
+    let base0: Option<M2ChemState> = m2_chem_step(model, s2, M2ChemAct.AcidBase)
+    let .Some(s3) = base0 else {
+        assert false
+        return
+    }
+    assert m2_chem_phi(s3) == m2_chem_phi(s2) - 64i32
+    assert m2_chem_mass(model, s3) == M2_CHEM_MASS0
+    assert s3.acid_n == 0 && s3.base_n == 0 && s3.brine_n == 1
+
+    let e0: Option<M2ChemState> = m2_chem_step(model, s0, M2ChemAct.Electrolyze)
+    let .Some(e1) = e0 else {
+        assert false
+        return
+    }
+    assert m2_chem_phi(e1) == m2_chem_phi(s0) - 4i32
+    assert m2_chem_mass(model, e1) == M2_CHEM_MASS0
+    assert e1.water_n == 0 && e1.store == 0 && e1.h2_n == 1 && e1.o2_n == 1
+
+    let e1t: Option<M2ChemState> = m2_chem_step(model, e1, M2ChemAct.Tick)
+    let .Some(e2) = e1t else {
+        assert false
+        return
+    }
+    let c0: Option<M2ChemState> = m2_chem_step(model, e2, M2ChemAct.CombustH2O2)
+    let .Some(e3) = c0 else {
+        assert false
+        return
+    }
+    assert m2_chem_phi(e3) == m2_chem_phi(e2) - 8i32
+    assert m2_chem_mass(model, e3) == M2_CHEM_MASS0
+    assert e3.h2_n == 0 && e3.o2_n == 0 && e3.steam_n == 1
+
+    let e3t: Option<M2ChemState> = m2_chem_step(model, e3, M2ChemAct.Tick)
+    let .Some(e4) = e3t else {
+        assert false
+        return
+    }
+    let d0: Option<M2ChemState> = m2_chem_step(model, e4, M2ChemAct.Condense)
+    let .Some(e5) = d0 else {
+        assert false
+        return
+    }
+    assert m2_chem_phi(e5) == m2_chem_phi(e4) - 18i32
+    assert m2_chem_mass(model, e5) == M2_CHEM_MASS0
+    assert e5.water_n == 1 && e5.steam_n == 0
+
+    assert m2_chem_phi(s0) > m2_chem_phi(e1)
+    assert m2_chem_phi(e1) > m2_chem_phi(e3)
+    assert m2_chem_phi(e3) > m2_chem_phi(e5)
+    assert m2_chem_phi(e5) == 290i32
+}
+
+test "M2 chemistry exhausted state blocks every reaction but tick succeeds" {
+    let model = M2ChemModel { bug: M2ChemBug.None }
+    let starts: Vec<M2ChemState> = []
+    verify.Model.init(model, mut starts)
+    let s0: M2ChemState = starts[0]
+
+    let a = m2_test_commit_and_tick(model, s0, M2ChemAct.AcidIron)
+    let .Some(s1) = a else {
+        assert false
+        return
+    }
+    let b = m2_test_commit_and_tick(model, s1, M2ChemAct.AcidBase)
+    let .Some(s2) = b else {
+        assert false
+        return
+    }
+    let c = m2_test_commit_and_tick(model, s2, M2ChemAct.BurnGunpowder)
+    let .Some(s3) = c else {
+        assert false
+        return
+    }
+    let d = m2_test_commit_and_tick(model, s3, M2ChemAct.BurnThermite)
+    let .Some(s4) = d else {
+        assert false
+        return
+    }
+    let e = m2_test_commit_and_tick(model, s4, M2ChemAct.Electrolyze)
+    let .Some(s5) = e else {
+        assert false
+        return
+    }
+    let f = m2_test_commit_and_tick(model, s5, M2ChemAct.CombustH2O2)
+    let .Some(s6) = f else {
+        assert false
+        return
+    }
+    let g = m2_test_commit_and_tick(model, s6, M2ChemAct.Condense)
+    let .Some(s7) = g else {
+        assert false
+        return
+    }
+
+    assert s7.acid_n == 0 && s7.iron_n == 0 && s7.base_n == 0 && s7.steam_n == 0
+    assert s7.gp_n == 0 && s7.gp_o2_n == 0 && s7.th_n == 0 && s7.o2_n == 0 && s7.store == 0
+    assert s7.water_n == 1 && s7.h2_n == 1
+    assert s7.commits_tick == 0 && !s7.committed && s7.ceiling == m2_chem_phi(s7)
+    assert m2_chem_phi(s7) == 46i32
+    assert m2_chem_mass(model, s7) == M2_CHEM_MASS0
+
+    let no_iron: Option<M2ChemState> = m2_chem_step(model, s7, M2ChemAct.AcidIron)
+    let no_base: Option<M2ChemState> = m2_chem_step(model, s7, M2ChemAct.AcidBase)
+    let no_electro: Option<M2ChemState> = m2_chem_step(model, s7, M2ChemAct.Electrolyze)
+    let no_combust: Option<M2ChemState> = m2_chem_step(model, s7, M2ChemAct.CombustH2O2)
+    let no_condense: Option<M2ChemState> = m2_chem_step(model, s7, M2ChemAct.Condense)
+    let no_gunpowder: Option<M2ChemState> = m2_chem_step(model, s7, M2ChemAct.BurnGunpowder)
+    let no_thermite: Option<M2ChemState> = m2_chem_step(model, s7, M2ChemAct.BurnThermite)
+    assert no_iron.is_none() && no_base.is_none() && no_electro.is_none() && no_combust.is_none()
+    assert no_condense.is_none() && no_gunpowder.is_none() && no_thermite.is_none()
+
+    let tick: Option<M2ChemState> = m2_chem_step(model, s7, M2ChemAct.Tick)
+    let .Some(s8) = tick else {
+        assert false
+        return
+    }
+    assert s8 == s7
+    assert m2_chem_phi(s8) == 46i32
+    assert m2_chem_mass(model, s8) == M2_CHEM_MASS0
+}
+
+priv fn m2_test_commit_and_tick(m: M2ChemModel, s: M2ChemState, a: M2ChemAct) -> Option<M2ChemState> {
+    let committed: Option<M2ChemState> = m2_chem_step(m, s, a)
+    let .Some(cs) = committed else {
+        return Option.None
+    }
+    m2_chem_step(m, cs, M2ChemAct.Tick)
+}
+
+// Tests: Model 2B clean exploration, liveness and witnesses.
+
+test "m2 alch explore" {
+    let model = M2AlchModel { bug: M2AlchBug.None }
+    let sp = verify.spec<M2AlchModel, M2AlchState, M2AlchAct>(model)
+    let found = sp.try_explore(.{ name: "m2_alch_closed", deadlock: true, max_states: Option.Some(2000u64) })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+    assert found.space.states_len() == 7u64
+    assert found.space.states_len() < 2000u64
+}
+
+test "m2 alch liveness" {
+    let model = M2AlchModel { bug: M2AlchBug.None }
+    let sp = verify.spec<M2AlchModel, M2AlchState, M2AlchAct>(model)
+    let found = sp.try_explore(.{ name: "m2_alch_closed", deadlock: true })
+    found.verdict.assert_proved()
+    let live: verify.Proof<M2AlchAct> = sp.try_liveness(found.space.clone(), .{ name: "m2_alch_live" })
+    live.assert_proved()
+}
+
+test "m2 alch witness" {
+    let model = M2AlchModel { bug: M2AlchBug.None }
+    let s0 = m2_alch_init_state()
+    assert m2_alch_phi(s0) == M2_ALCH_PHI0
+    assert m2_alch_mass(s0) == M2_ALCH_MASS0
+
+    // AlkahestDissolve consumes Alkahest + Target into Slurry, locks the tick.
+    let .Some(d1) = m2_alch_step(model, s0, M2AlchAct.AlkahestDissolve) else { assert false; return }
+    assert d1.alkahest_n == 0
+    assert d1.alk_charge == 0
+    assert d1.target_n == 0
+    assert d1.slurry_n == 1
+    assert d1.committed
+    assert d1.commits_tick == 1
+    assert d1.ceiling == M2_ALCH_PHI0
+    assert m2_alch_mass(d1) == M2_ALCH_MASS0
+    assert m2_alch_phi(d1) == 12
+    assert m2_alch_phi(s0) - m2_alch_phi(d1) == 12
+    assert m2_alch_phi(s0) - m2_alch_phi(d1) >= 1
+
+    // Commit lock blocks a second reaction in the same tick.
+    assert m2_alch_step(model, d1, M2AlchAct.TransmuteLead) is .None
+    assert m2_alch_step(model, d1, M2AlchAct.AlkahestDissolve) is .None
+
+    // Tick clears the lock, keeps mass and reactants, resets the ceiling to current phi.
+    let .Some(d2) = m2_alch_step(model, d1, M2AlchAct.Tick) else { assert false; return }
+    assert d2.commits_tick == 0
+    assert !d2.committed
+    assert d2.ceiling == m2_alch_phi(d1)
+    assert d2.slurry_n == 1
+    assert m2_alch_mass(d2) == M2_ALCH_MASS0
+
+    // TransmuteLead decrements stone charge, converts Lead to Gold, conserves mass, drops phi 12.
+    let .Some(d3) = m2_alch_step(model, d2, M2AlchAct.TransmuteLead) else { assert false; return }
+    assert d3.stone_n == 1
+    assert d3.stone_charge == 0
+    assert d3.lead_n == 0
+    assert d3.gold_n == 1
+    assert d3.committed
+    assert d3.commits_tick == 1
+    assert m2_alch_mass(d3) == M2_ALCH_MASS0
+    assert m2_alch_phi(d2) - m2_alch_phi(d3) == 12
+    assert m2_alch_phi(d3) == 0
+
+    // TransmuteLead from initial state also drops phi exactly 12 and conserves mass.
+    let .Some(t1) = m2_alch_step(model, s0, M2AlchAct.TransmuteLead) else { assert false; return }
+    assert t1.stone_n == 1
+    assert t1.stone_charge == 0
+    assert t1.lead_n == 0
+    assert t1.gold_n == 1
+    assert t1.alkahest_n == 1
+    assert t1.target_n == 1
+    assert m2_alch_mass(t1) == M2_ALCH_MASS0
+    assert m2_alch_phi(s0) - m2_alch_phi(t1) == 12
+
+    // Exhausted state: no reaction operates, Tick still operates.
+    let .Some(e) = m2_alch_step(model, d3, M2AlchAct.Tick) else { assert false; return }
+    assert m2_alch_exhausted(e)
+    assert m2_alch_step(model, e, M2AlchAct.AlkahestDissolve) is .None
+    assert m2_alch_step(model, e, M2AlchAct.TransmuteLead) is .None
+    assert m2_alch_step(model, e, M2AlchAct.ReverseTransmute) is .None
+    assert m2_alch_step(model, e, M2AlchAct.Tick) is .Some(_)
+    assert m2_alch_mass(e) == M2_ALCH_MASS0
+}
+
+// Tests: planted-bug mutants caught by assert_violated + verify.breaks + assert_all_break.
+
+test "m2 alch infinite stone breaks lyapunov" {
+    let verdict = verify.spec<M2AlchModel, M2AlchState, M2AlchAct>(M2AlchModel { bug: M2AlchBug.InfiniteStone }).try_explore(.{ name: "m2_alch_infinite", deadlock: true }).verdict
+    verdict.clone().assert_violated()
+    let id_ok: bool = match verdict.clone() {
+        verify.Proof.Violated { id, .. } => id.op == "lyapunov" && id.kind == verify.FailureKind.Custom("non_decreasing_phi"),
+        _ => false,
+    }
+    assert id_ok
+    let checks: Vec<verify.BreakVerdict> = []
+    checks.push(verify.breaks("M2AlchBug.InfiniteStone", verdict, op: Option.Some("lyapunov"), kind: Option.Some(verify.FailureKind.Custom("non_decreasing_phi"))))
+    checks[0].clone().assert_caught()
+    verify.assert_all_break(checks)
+}
+
+test "m2 alch infinite stone witness keeps stone and raises phi" {
+    let bug = M2AlchModel { bug: M2AlchBug.InfiniteStone }
+    let s0 = m2_alch_init_state()
+    assert s0.stone_charge == 1 && s0.lead_n == 1 && s0.gold_n == 0
+    let Option.Some(s1) = m2_alch_step(bug, s0, M2AlchAct.TransmuteLead) else { assert false; return }
+    assert s1.stone_charge == 1 && s1.lead_n == 0 && s1.gold_n == 1
+    assert s1.committed && s1.commits_tick == 1 && s1.ceiling == m2_alch_phi(s0)
+    assert m2_alch_phi(s1) == m2_alch_phi(s0) - 2 && m2_alch_phi(s1) <= s1.ceiling - 1
+    let Option.Some(t1) = m2_alch_step(bug, s1, M2AlchAct.Tick) else { assert false; return }
+    assert !t1.committed && t1.commits_tick == 0 && t1.ceiling == m2_alch_phi(s1)
+    let Option.Some(s2) = m2_alch_step(bug, t1, M2AlchAct.ReverseTransmute) else { assert false; return }
+    assert s2.stone_charge == 1 && s2.lead_n == 1 && s2.gold_n == 0
+    assert s2.committed && s2.ceiling == m2_alch_phi(t1)
+    assert m2_alch_phi(s2) > s2.ceiling - 1
+    assert m2_alch_phi(s2) == m2_alch_phi(s0)
+    let broken: Vec<verify.FailureId> = []
+    m2_alch_check(bug, s2, mut broken)
+    assert broken.len() >= 1u64
+    assert broken[0].op == "lyapunov" && broken[0].kind == verify.FailureKind.Custom("non_decreasing_phi")
+}
+
+test "m2 chem free electrolysis breaks lyapunov" {
+    let verdict = verify.spec<M2ChemModel, M2ChemState, M2ChemAct>(M2ChemModel { bug: M2ChemBug.FreeElectrolysis }).try_explore(.{ name: "m2_chem_free", deadlock: true }).verdict
+    verdict.clone().assert_violated()
+    let id_ok: bool = match verdict.clone() {
+        verify.Proof.Violated { id, .. } => id.op == "lyapunov" && id.kind == verify.FailureKind.Custom("free_energy"),
+        _ => false,
+    }
+    assert id_ok
+    let checks: Vec<verify.BreakVerdict> = []
+    checks.push(verify.breaks("M2ChemBug.FreeElectrolysis", verdict, op: Option.Some("lyapunov"), kind: Option.Some(verify.FailureKind.Custom("free_energy"))))
+    checks[0].clone().assert_caught()
+    verify.assert_all_break(checks)
+}
+
+test "m2 chem mass leak breaks mass" {
+    let verdict = verify.spec<M2ChemModel, M2ChemState, M2ChemAct>(M2ChemModel { bug: M2ChemBug.MassLeak }).try_explore(.{ name: "m2_chem_mass", deadlock: true }).verdict
+    verdict.clone().assert_violated()
+    let id_ok: bool = match verdict.clone() {
+        verify.Proof.Violated { id, .. } => id.op == "mass" && id.kind == verify.FailureKind.Custom("mass_drift"),
+        _ => false,
+    }
+    assert id_ok
+    let checks: Vec<verify.BreakVerdict> = []
+    checks.push(verify.breaks("M2ChemBug.MassLeak", verdict, op: Option.Some("mass"), kind: Option.Some(verify.FailureKind.Custom("mass_drift"))))
+    checks[0].clone().assert_caught()
+    verify.assert_all_break(checks)
+}
+
+test "m2 all mutants break" {
+    let checks: Vec<verify.BreakVerdict> = []
+    let alch_verdict = verify.spec<M2AlchModel, M2AlchState, M2AlchAct>(M2AlchModel { bug: M2AlchBug.InfiniteStone }).try_explore(.{ name: "m2_alch_all", deadlock: true }).verdict
+    checks.push(verify.breaks("M2AlchBug.InfiniteStone", alch_verdict, op: Option.Some("lyapunov"), kind: Option.Some(verify.FailureKind.Custom("non_decreasing_phi"))))
+    let free_verdict = verify.spec<M2ChemModel, M2ChemState, M2ChemAct>(M2ChemModel { bug: M2ChemBug.FreeElectrolysis }).try_explore(.{ name: "m2_chem_free_all", deadlock: true }).verdict
+    checks.push(verify.breaks("M2ChemBug.FreeElectrolysis", free_verdict, op: Option.Some("lyapunov"), kind: Option.Some(verify.FailureKind.Custom("free_energy"))))
+    let leak_verdict = verify.spec<M2ChemModel, M2ChemState, M2ChemAct>(M2ChemModel { bug: M2ChemBug.MassLeak }).try_explore(.{ name: "m2_chem_mass_all", deadlock: true }).verdict
+    checks.push(verify.breaks("M2ChemBug.MassLeak", leak_verdict, op: Option.Some("mass"), kind: Option.Some(verify.FailureKind.Custom("mass_drift"))))
+    assert checks.len() == 3u64
+    verify.assert_all_break(checks)
+}
+
+test "m2 chem clean and alch clean still prove" {
+    let cp = verify.spec<M2ChemModel, M2ChemState, M2ChemAct>(M2ChemModel { bug: M2ChemBug.None }).try_explore(.{ name: "m2_chem_clean", deadlock: true }).verdict
+    cp.assert_proved()
+    let ap = verify.spec<M2AlchModel, M2AlchState, M2AlchAct>(M2AlchModel { bug: M2AlchBug.None }).try_explore(.{ name: "m2_alch_clean", deadlock: true }).verdict
+    ap.assert_proved()
+    assert m2_chem_mass(M2ChemModel { bug: M2ChemBug.None }, m2_chem_init_state()) == M2_CHEM_MASS0
+    assert m2_chem_phi(m2_chem_init_state()) == M2_CHEM_PHI0
+    assert m2_alch_mass(m2_alch_init_state()) == M2_ALCH_MASS0
+    assert m2_alch_phi(m2_alch_init_state()) == M2_ALCH_PHI0
+}
+
+
+// --- MODEL 3: Electrical Circuit, Capacitor & Dielectric Arc TTL Machine ---
+
+// Model 3: Electrical Circuit, Capacitor & Dielectric Arc TTL Machine.
+// Circuit model (3A), Arc TTL + liveness model (3B), and planted-bug mutants (3C).
+
+// M3CircuitModel: Battery + Capacitor charge/discharge rounding and Cryo Superconductor quench.
+
+priv const M3_CAP_MAX: i32 = 3
+priv const M3_BAT_MAX: i32 = 8
+priv const M3_HEAT_MAX: i32 = 8
+priv const M3_TEMP_MIN: i32 = 1
+priv const M3_TEMP_MAX: i32 = 3
+priv const M3_INIT_E: i32 = 5
+priv const M3_INIT_USABLE: i32 = 5
+
+// Planted bug variants: Sound, CapRoundTripGain mints one battery unit per discharge,
+// QuenchBypass keeps the superconductor unquenched above temp 1.
+@derive(Copy, Eq)
+pub enum M3CircuitBug { Sound, CapRoundTripGain, QuenchBypass }
+
+@derive(Copy, Eq, Hash)
+pub struct M3CircuitState {
+    pub battery: i32,
+    pub cap_q: i32,
+    pub load_heat: i32,
+    pub sc_temp: i32,
+    pub sc_quenched: bool,
+    pub cap_op_done: bool,
+    pub prev_usable: i32,
+    pub total_e_prev: i32,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum M3CircuitAct { ChargeCap, DischargeCap, HeatCryo, CoolCryo, Tick }
+
+@derive(Copy)
+pub struct M3CircuitModel { pub bug: M3CircuitBug }
+
+// Cap energy E(q) = q * q: 0 -> 0, 1 -> 1, 2 -> 4, 3 -> 9.
+priv fn m3_cap_energy(q: i32) -> i32 { q * q }
+
+priv fn m3_usable(s: M3CircuitState) -> i32 { s.battery + m3_cap_energy(s.cap_q) }
+
+priv fn m3_total_energy(s: M3CircuitState) -> i32 { s.battery + m3_cap_energy(s.cap_q) + s.load_heat }
+
+// Superconducting sc_temp <= 1 is lossless; quenched sc_temp >= 2 adds one loss.
+priv fn m3_charge_loss(temp: i32) -> i32 { if temp <= 1 { 0 } else { 1 } }
+
+// Charge rounds UP: exact delta plus charge loss.
+priv fn m3_charge_cost(q: i32, temp: i32) -> i32 { m3_cap_energy(q + 1) - m3_cap_energy(q) + m3_charge_loss(temp) }
+
+// Discharge rounds DOWN: exact delta credited to load heat.
+priv fn m3_discharge_credit(q: i32) -> i32 { m3_cap_energy(q) - m3_cap_energy(q - 1) }
+
+priv fn m3_can_charge(s: M3CircuitState) -> bool {
+    !s.cap_op_done && s.cap_q < M3_CAP_MAX && s.battery >= m3_charge_cost(s.cap_q, s.sc_temp) && s.load_heat + m3_charge_loss(s.sc_temp) <= M3_HEAT_MAX
+}
+
+priv fn m3_can_discharge(m: M3CircuitModel, s: M3CircuitState) -> bool {
+    if s.cap_op_done || s.cap_q <= 0 || s.load_heat + m3_discharge_credit(s.cap_q) > M3_HEAT_MAX {
+        false
+    } else if m.bug is M3CircuitBug.CapRoundTripGain {
+        s.battery < M3_BAT_MAX
+    } else {
+        true
+    }
+}
+
+impl verify.Model<M3CircuitState, M3CircuitAct> for M3CircuitModel {
+    fn init(_m: Self, mut out: Vec<M3CircuitState>) {
+        out.push(M3CircuitState { battery: 5, cap_q: 0, load_heat: 0, sc_temp: 1, sc_quenched: false, cap_op_done: false, prev_usable: 5, total_e_prev: 5 })
+    }
+
+    fn actions(m: Self, s: M3CircuitState, mut out: Vec<M3CircuitAct>) {
+        if m3_can_charge(s) {
+            out.push(M3CircuitAct.ChargeCap)
+        }
+        if m3_can_discharge(m, s) {
+            out.push(M3CircuitAct.DischargeCap)
+        }
+        if s.sc_temp < M3_TEMP_MAX && s.battery >= 1 && s.load_heat < M3_HEAT_MAX {
+            out.push(M3CircuitAct.HeatCryo)
+        }
+        if s.sc_temp > M3_TEMP_MIN && s.battery >= 1 && s.load_heat < M3_HEAT_MAX {
+            out.push(M3CircuitAct.CoolCryo)
+        }
+        // Tick is always legal, so no state is a deadlock and capacitor work re-arms.
+        out.push(M3CircuitAct.Tick)
+    }
+
+    fn step(m: Self, s: M3CircuitState, a: M3CircuitAct) -> Option<M3CircuitState> {
+        match (a) {
+            M3CircuitAct.ChargeCap => {
+                if m3_can_charge(s) {
+                    let q1: i32 = s.cap_q + 1
+                    let loss: i32 = m3_charge_loss(s.sc_temp)
+                    let cost: i32 = m3_charge_cost(s.cap_q, s.sc_temp)
+                    Option.Some { value: M3CircuitState { battery: s.battery - cost, cap_q: q1, load_heat: s.load_heat + loss, sc_temp: s.sc_temp, sc_quenched: s.sc_quenched, cap_op_done: true, prev_usable: m3_usable(s), total_e_prev: m3_total_energy(s) } }
+                } else {
+                    Option.None
+                }
+            }
+            M3CircuitAct.DischargeCap => {
+                if m3_can_discharge(m, s) {
+                    let delta: i32 = m3_discharge_credit(s.cap_q)
+                    if m.bug is M3CircuitBug.CapRoundTripGain {
+                        Option.Some { value: M3CircuitState { battery: s.battery + 1, cap_q: s.cap_q - 1, load_heat: s.load_heat + delta, sc_temp: s.sc_temp, sc_quenched: s.sc_quenched, cap_op_done: true, prev_usable: m3_usable(s), total_e_prev: m3_total_energy(s) } }
+                    } else {
+                        Option.Some { value: M3CircuitState { battery: s.battery, cap_q: s.cap_q - 1, load_heat: s.load_heat + delta, sc_temp: s.sc_temp, sc_quenched: s.sc_quenched, cap_op_done: true, prev_usable: m3_usable(s), total_e_prev: m3_total_energy(s) } }
+                    }
+                } else {
+                    Option.None
+                }
+            }
+            M3CircuitAct.HeatCryo => {
+                if s.sc_temp < M3_TEMP_MAX && s.battery >= 1 && s.load_heat < M3_HEAT_MAX {
+                    let nt: i32 = s.sc_temp + 1
+                    let nq: bool = if m.bug is M3CircuitBug.QuenchBypass { false } else { nt >= 2 }
+                    Option.Some { value: M3CircuitState { battery: s.battery - 1, cap_q: s.cap_q, load_heat: s.load_heat + 1, sc_temp: nt, sc_quenched: nq, cap_op_done: s.cap_op_done, prev_usable: m3_usable(s), total_e_prev: m3_total_energy(s) } }
+                } else {
+                    Option.None
+                }
+            }
+            M3CircuitAct.CoolCryo => {
+                if s.sc_temp > M3_TEMP_MIN && s.battery >= 1 && s.load_heat < M3_HEAT_MAX {
+                    let nt: i32 = s.sc_temp - 1
+                    let nq: bool = if m.bug is M3CircuitBug.QuenchBypass { false } else { nt >= 2 }
+                    Option.Some { value: M3CircuitState { battery: s.battery - 1, cap_q: s.cap_q, load_heat: s.load_heat + 1, sc_temp: nt, sc_quenched: nq, cap_op_done: s.cap_op_done, prev_usable: m3_usable(s), total_e_prev: m3_total_energy(s) } }
+                } else {
+                    Option.None
+                }
+            }
+            M3CircuitAct.Tick => Option.Some { value: M3CircuitState { battery: s.battery, cap_q: s.cap_q, load_heat: s.load_heat, sc_temp: s.sc_temp, sc_quenched: s.sc_quenched, cap_op_done: false, prev_usable: m3_usable(s), total_e_prev: m3_total_energy(s) } },
+        }
+    }
+
+    fn check(_m: Self, s: M3CircuitState, mut broken: Vec<verify.FailureId>) {
+        if s.battery < 0 || s.battery > M3_BAT_MAX || s.cap_q < 0 || s.cap_q > M3_CAP_MAX || s.load_heat < 0 || s.load_heat > M3_HEAT_MAX || s.sc_temp < M3_TEMP_MIN || s.sc_temp > M3_TEMP_MAX || s.prev_usable < 0 || s.total_e_prev < 0 {
+            broken.push(verify.FailureId.invariant("bounds", verify.FailureKind.Custom("out_of_range")))
+        }
+        if m3_total_energy(s) != M3_INIT_E || m3_total_energy(s) != s.total_e_prev {
+            broken.push(verify.FailureId.invariant("energy", verify.FailureKind.Custom("energy_created")))
+        }
+        if m3_usable(s) > s.prev_usable {
+            broken.push(verify.FailureId.invariant("usable", verify.FailureKind.Custom("usable_gain")))
+        }
+        if s.sc_temp >= 2 && !s.sc_quenched {
+            broken.push(verify.FailureId.invariant("quench", verify.FailureKind.Custom("quench_bypass")))
+        }
+    }
+}
+
+priv fn m3_expect_step(m: M3CircuitModel, s: M3CircuitState, a: M3CircuitAct) -> M3CircuitState {
+    let Option.Some(next) = verify.Model.step(m, s, a) else {
+        assert false
+        return s
+    }
+    next
+}
+
+priv fn m3_step_is_none(m: M3CircuitModel, s: M3CircuitState, a: M3CircuitAct) -> bool {
+    if verify.Model.step(m, s, a) is Option.Some(_) {
+        false
+    } else {
+        true
+    }
+}
+
+test "M3 circuit sound explore proves energy conservation and quench invariants" {
+    let spec = verify.spec<M3CircuitModel, M3CircuitState, M3CircuitAct>(M3CircuitModel { bug: M3CircuitBug.Sound })
+    let found = spec.try_explore(verify.ExploreOptions { name: "m3_circuit_closed", deadlock: true })
+    found.verdict.clone().assert_proved()
+    assert found.space.states_len() > 0u64
+    assert found.space.states_len() < 2000u64
+}
+
+test "M3 circuit charge discharge and quench witnesses" {
+    let m: M3CircuitModel = M3CircuitModel { bug: M3CircuitBug.Sound }
+    let s0: M3CircuitState = M3CircuitState { battery: 5, cap_q: 0, load_heat: 0, sc_temp: 1, sc_quenched: false, cap_op_done: false, prev_usable: 5, total_e_prev: 5 }
+
+    // The initial state and the whole witness chain satisfy every invariant.
+    let init_broken: Vec<verify.FailureId> = []
+    verify.Model.check(m, s0, mut init_broken)
+    assert init_broken.len() == 0u64
+    assert m3_usable(s0) == M3_INIT_USABLE
+    assert m3_total_energy(s0) == M3_INIT_E
+
+    // ChargeCap at temp 1 is lossless: cost 1, battery 4, cap_q 1, heat 0.
+    let s1: M3CircuitState = m3_expect_step(m, s0, M3CircuitAct.ChargeCap)
+    assert s1.battery == 4
+    assert s1.cap_q == 1
+    assert s1.load_heat == 0
+    assert s1.sc_temp == 1
+    assert !s1.sc_quenched
+    assert s1.cap_op_done
+    assert s1.prev_usable == 5
+    assert s1.total_e_prev == m3_total_energy(s0)
+    assert m3_total_energy(s1) == M3_INIT_E
+    assert m3_usable(s1) <= s0.prev_usable
+
+    // A repeated ChargeCap in the same tick is refused; Tick re-arms the capacitor.
+    assert m3_step_is_none(m, s1, M3CircuitAct.ChargeCap)
+    assert m3_step_is_none(m, s1, M3CircuitAct.DischargeCap)
+    let s2: M3CircuitState = m3_expect_step(m, s1, M3CircuitAct.Tick)
+    assert !s2.cap_op_done
+    assert s2.battery == 4
+    assert s2.cap_q == 1
+    assert s2.prev_usable == m3_usable(s1)
+    assert m3_total_energy(s2) == M3_INIT_E
+    assert m3_usable(s2) <= s1.prev_usable
+
+    // ChargeCap q 1 -> 2 costs 3 (rounds up): battery 1, cap_q 2.
+    let s3: M3CircuitState = m3_expect_step(m, s2, M3CircuitAct.ChargeCap)
+    assert s3.battery == 1
+    assert s3.cap_q == 2
+    assert s3.load_heat == 0
+    assert s3.cap_op_done
+    assert m3_total_energy(s3) == M3_INIT_E
+    assert m3_usable(s3) <= s2.prev_usable
+
+    let s4: M3CircuitState = m3_expect_step(m, s3, M3CircuitAct.Tick)
+    assert !s4.cap_op_done
+    assert m3_total_energy(s4) == M3_INIT_E
+    assert m3_usable(s4) <= s3.prev_usable
+
+    // DischargeCap 2 -> 1 credits delta 3 to load heat.
+    let s5: M3CircuitState = m3_expect_step(m, s4, M3CircuitAct.DischargeCap)
+    assert s5.battery == 1
+    assert s5.cap_q == 1
+    assert s5.load_heat == 3
+    assert s5.cap_op_done
+    assert s5.prev_usable == m3_usable(s4)
+    assert m3_total_energy(s5) == M3_INIT_E
+    assert m3_usable(s5) <= s4.prev_usable
+
+    let s6: M3CircuitState = m3_expect_step(m, s5, M3CircuitAct.Tick)
+    assert !s6.cap_op_done
+    assert m3_total_energy(s6) == M3_INIT_E
+    assert m3_usable(s6) <= s5.prev_usable
+
+    // DischargeCap 1 -> 0 credits 1 more into load heat.
+    let s7: M3CircuitState = m3_expect_step(m, s6, M3CircuitAct.DischargeCap)
+    assert s7.battery == 1
+    assert s7.cap_q == 0
+    assert s7.load_heat == 4
+    assert s7.cap_op_done
+    assert m3_total_energy(s7) == M3_INIT_E
+    assert m3_usable(s7) <= s6.prev_usable
+
+    // HeatCryo 1 -> 2 quenches the superconductor and drains one battery.
+    let s8: M3CircuitState = m3_expect_step(m, s7, M3CircuitAct.HeatCryo)
+    assert s8.sc_temp == 2
+    assert s8.sc_quenched
+    assert s8.battery == 0
+    assert s8.load_heat == 5
+    assert s8.cap_q == 0
+    assert s8.prev_usable == m3_usable(s7)
+    assert s8.total_e_prev == m3_total_energy(s7)
+    assert m3_total_energy(s8) == M3_INIT_E
+    assert m3_usable(s8) <= s7.prev_usable
+    let ok_broken: Vec<verify.FailureId> = []
+    verify.Model.check(m, s8, mut ok_broken)
+    assert ok_broken.len() == 0u64
+
+    // Guarded actions are refused when disabled.
+    assert m3_step_is_none(m, s0, M3CircuitAct.DischargeCap)
+    let low: M3CircuitState = M3CircuitState { battery: 0, cap_q: 0, load_heat: 0, sc_temp: 1, sc_quenched: false, cap_op_done: false, prev_usable: 0, total_e_prev: 0 }
+    assert m3_step_is_none(m, low, M3CircuitAct.ChargeCap)
+    let hot: M3CircuitState = M3CircuitState { battery: 2, cap_q: 0, load_heat: 0, sc_temp: 3, sc_quenched: true, cap_op_done: false, prev_usable: 2, total_e_prev: 2 }
+    assert m3_step_is_none(m, hot, M3CircuitAct.HeatCryo)
+    let cold: M3CircuitState = M3CircuitState { battery: 2, cap_q: 0, load_heat: 0, sc_temp: 1, sc_quenched: false, cap_op_done: false, prev_usable: 2, total_e_prev: 2 }
+    assert m3_step_is_none(m, cold, M3CircuitAct.CoolCryo)
+
+    // Quenched charging adds one loss: q 0 -> 1 at temp 2 costs 2, heat rises by 1.
+    let q0: M3CircuitState = M3CircuitState { battery: 3, cap_q: 0, load_heat: 0, sc_temp: 2, sc_quenched: true, cap_op_done: false, prev_usable: 3, total_e_prev: 3 }
+    assert m3_cap_energy(0) == 0
+    assert m3_cap_energy(1) == 1
+    assert m3_cap_energy(2) == 4
+    assert m3_cap_energy(3) == 9
+    assert m3_charge_loss(1) == 0
+    assert m3_charge_loss(2) == 1
+    assert m3_charge_cost(0, 1) == 1
+    assert m3_charge_cost(0, 2) == 2
+    assert m3_charge_cost(1, 2) == 4
+    assert m3_discharge_credit(1) == 1
+    assert m3_discharge_credit(2) == 3
+    assert m3_discharge_credit(3) == 5
+    let q1: M3CircuitState = m3_expect_step(m, q0, M3CircuitAct.ChargeCap)
+    assert q1.battery == 1
+    assert q1.cap_q == 1
+    assert q1.load_heat == 1
+    assert q1.sc_temp == 2
+    assert q1.sc_quenched
+    assert q1.cap_op_done
+    assert m3_total_energy(q1) == 3
+    assert m3_usable(q1) <= q0.prev_usable
+
+    // CoolCryo 2 -> 1 clears the quench flag.
+    let q2: M3CircuitState = m3_expect_step(m, q1, M3CircuitAct.Tick)
+    assert !q2.cap_op_done
+    assert q2.prev_usable == m3_usable(q1)
+    let q3: M3CircuitState = m3_expect_step(m, q2, M3CircuitAct.CoolCryo)
+    assert q3.sc_temp == 1
+    assert !q3.sc_quenched
+    assert q3.battery == 0
+    assert q3.load_heat == 2
+    assert q3.cap_q == 1
+    assert m3_total_energy(q3) == 3
+    assert m3_usable(q3) <= q2.prev_usable
+}
+
+// M3ArcModel: dielectric lightning arc TTL, bounded branching, refractory cooldown,
+// and temporal liveness. All names are prefixed M3_ / m3_.
+
+priv const M3_ARC_BATTERY: i32 = 4
+priv const M3_ARC_FIRE_COST: i32 = 2
+priv const M3_ARC_BRANCH_COST: i32 = 1
+priv const M3_ARC_FIRE_TTL: i32 = 3
+priv const M3_ARC_TTL_MAX: i32 = 6
+priv const M3_ARC_BRANCH_MAX: i32 = 2
+priv const M3_ARC_REFRACT_MAX: i32 = 2
+
+@derive(Copy, Eq)
+pub enum M3ArcBug { Sound, TtlReload }
+
+@derive(Copy, Eq, Hash)
+pub struct M3ArcState {
+    pub battery: i32,
+    pub paid: i32,
+    pub ttl: i32,
+    pub branches: i32,
+    pub refractory: i32,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum M3ArcAct { FireArc, BranchArc, Tick }
+
+@derive(Copy, Eq, Hash)
+pub enum M3ArcPred { QuiescentOff }
+
+@derive(Copy, Eq, Hash)
+pub enum M3ArcLaw { TickFair }
+
+@derive(Copy)
+pub struct M3ArcModel { pub bug: M3ArcBug }
+
+priv fn m3_fire_enabled(s: M3ArcState) -> bool {
+    s.battery >= M3_ARC_FIRE_COST && s.ttl == 0 && s.refractory == 0
+}
+
+priv fn m3_branch_enabled(s: M3ArcState) -> bool {
+    s.ttl > 0 && s.branches < M3_ARC_BRANCH_MAX && s.battery >= M3_ARC_BRANCH_COST
+}
+
+priv fn m3_quiescent(s: M3ArcState) -> bool {
+    s.ttl == 0 && s.branches == 0 && s.refractory == 0
+}
+
+priv fn m3_ledger_ok(s: M3ArcState) -> bool {
+    s.battery >= 0 && s.battery <= M3_ARC_BATTERY && s.paid >= 0 && s.paid <= M3_ARC_BATTERY && s.battery + s.paid == M3_ARC_BATTERY
+}
+
+priv fn m3_step_fire(s: M3ArcState) -> Option<M3ArcState> {
+    if !m3_fire_enabled(s) {
+        Option.None
+    } else {
+        Option.Some(M3ArcState {
+            battery: s.battery - M3_ARC_FIRE_COST,
+            paid: s.paid + M3_ARC_FIRE_COST,
+            ttl: M3_ARC_FIRE_TTL,
+            branches: 1,
+            refractory: 0,
+        })
+    }
+}
+
+priv fn m3_step_branch(s: M3ArcState) -> Option<M3ArcState> {
+    if !m3_branch_enabled(s) {
+        Option.None
+    } else {
+        Option.Some(M3ArcState {
+            battery: s.battery - M3_ARC_BRANCH_COST,
+            paid: s.paid + M3_ARC_BRANCH_COST,
+            ttl: s.ttl,
+            branches: s.branches + 1,
+            refractory: s.refractory,
+        })
+    }
+}
+
+priv fn m3_step_tick(m: M3ArcModel, s: M3ArcState) -> Option<M3ArcState> {
+    if s.ttl > 0 {
+        let nt: i32 = s.ttl - 1
+        if nt == 0 {
+            if m.bug is M3ArcBug.TtlReload {
+                Option.Some(M3ArcState {
+                    battery: s.battery,
+                    paid: s.paid,
+                    ttl: M3_ARC_TTL_MAX + 1,
+                    branches: s.branches,
+                    refractory: s.refractory,
+                })
+            } else {
+                Option.Some(M3ArcState {
+                    battery: s.battery,
+                    paid: s.paid,
+                    ttl: 0,
+                    branches: 0,
+                    refractory: M3_ARC_REFRACT_MAX,
+                })
+            }
+        } else {
+            Option.Some(M3ArcState {
+                battery: s.battery,
+                paid: s.paid,
+                ttl: nt,
+                branches: s.branches,
+                refractory: s.refractory,
+            })
+        }
+    } else if s.refractory > 0 {
+        Option.Some(M3ArcState {
+            battery: s.battery,
+            paid: s.paid,
+            ttl: 0,
+            branches: 0,
+            refractory: s.refractory - 1,
+        })
+    } else {
+        Option.Some(M3ArcState {
+            battery: s.battery,
+            paid: s.paid,
+            ttl: 0,
+            branches: 0,
+            refractory: 0,
+        })
+    }
+}
+
+impl verify.Model<M3ArcState, M3ArcAct> for M3ArcModel {
+    fn init(_m: Self, mut out: Vec<M3ArcState>) {
+        out.push(M3ArcState { battery: M3_ARC_BATTERY, paid: 0, ttl: 0, branches: 0, refractory: 0 })
+    }
+
+    fn actions(_m: Self, s: M3ArcState, mut out: Vec<M3ArcAct>) {
+        if m3_fire_enabled(s) {
+            out.push(M3ArcAct.FireArc)
+        }
+        if m3_branch_enabled(s) {
+            out.push(M3ArcAct.BranchArc)
+        }
+        out.push(M3ArcAct.Tick)
+    }
+
+    fn step(m: Self, s: M3ArcState, a: M3ArcAct) -> Option<M3ArcState> {
+        match (a) {
+            M3ArcAct.FireArc => m3_step_fire(s),
+            M3ArcAct.BranchArc => m3_step_branch(s),
+            M3ArcAct.Tick => m3_step_tick(m, s),
+        }
+    }
+
+    fn check(_m: Self, s: M3ArcState, mut broken: Vec<verify.FailureId>) {
+        if s.ttl < 0 || s.ttl > M3_ARC_TTL_MAX {
+            broken.push(verify.FailureId.invariant("arc_ttl", verify.FailureKind.Custom("ttl_overflow")))
+        }
+        if !m3_ledger_ok(s) {
+            broken.push(verify.FailureId.invariant("arc_energy", verify.FailureKind.Custom("arc_energy_minted")))
+        }
+        if s.branches < 0 || s.branches > M3_ARC_BRANCH_MAX || s.refractory < 0 || s.refractory > M3_ARC_REFRACT_MAX {
+            broken.push(verify.FailureId.invariant("arc_bounds", verify.FailureKind.Custom("out_of_range")))
+        }
+        if s.branches > 0 && s.ttl == 0 {
+            broken.push(verify.FailureId.invariant("arc_branch", verify.FailureKind.Custom("branch_without_ttl")))
+        }
+    }
+}
+
+impl verify.Named<M3ArcAct> for M3ArcModel {
+    fn action_name(_m: Self, a: M3ArcAct) -> str {
+        match (a) {
+            M3ArcAct.FireArc => "fire_arc",
+            M3ArcAct.BranchArc => "branch_arc",
+            M3ArcAct.Tick => "tick",
+        }
+    }
+}
+
+impl verify.Temporal<M3ArcState, M3ArcAct, M3ArcPred, M3ArcLaw> for M3ArcModel {
+    fn holds(_m: Self, p: M3ArcPred, s: M3ArcState) -> bool {
+        match (p) {
+            M3ArcPred.QuiescentOff => m3_quiescent(s),
+        }
+    }
+
+    fn law(_m: Self, a: M3ArcAct) -> Option<M3ArcLaw> {
+        match (a) {
+            M3ArcAct.Tick => Option.Some(M3ArcLaw.TickFair),
+            M3ArcAct.FireArc => Option<M3ArcLaw>.None,
+            M3ArcAct.BranchArc => Option<M3ArcLaw>.None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: M3ArcLaw) -> u8 {
+        match (law) {
+            M3ArcLaw.TickFair => 0u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<M3ArcPred>>, mut fair: Vec<verify.Fairness<M3ArcLaw>>) {
+        props.push(verify.Property.EventuallyAlways { pred: M3ArcPred.QuiescentOff })
+        fair.push(verify.Fairness.Weak { law: M3ArcLaw.TickFair })
+    }
+}
+
+test "M3 arc closed explore and liveness prove bounded TTL and quiescence" {
+    let model = M3ArcModel { bug: M3ArcBug.Sound }
+    let spec = verify.spec<M3ArcModel, M3ArcState, M3ArcAct>(model)
+    let found = spec.try_explore(verify.ExploreOptions { name: "m3_arc_closed", deadlock: true })
+    found.verdict.clone().assert_proved()
+    let states: u64 = found.space.states_len()
+    assert states > 0u64
+    assert states < 2000u64
+    let tick_law = verify.Temporal.law(model, M3ArcAct.Tick)
+    assert tick_law.is_some()
+    let fire_law = verify.Temporal.law(model, M3ArcAct.FireArc)
+    assert fire_law.is_none()
+    let branch_law = verify.Temporal.law(model, M3ArcAct.BranchArc)
+    assert branch_law.is_none()
+    assert verify.Temporal.law_bit(model, M3ArcLaw.TickFair) == 0u8
+    let live: verify.Proof<M3ArcAct> = spec.try_liveness(found.space.clone(), .{ name: "m3_arc_live" })
+    live.assert_proved()
+}
+
+test "M3 arc fire branch tick refractory witnesses" {
+    let model = M3ArcModel { bug: M3ArcBug.Sound }
+    assert verify.Named.action_name(model, M3ArcAct.FireArc) == "fire_arc"
+    assert verify.Named.action_name(model, M3ArcAct.BranchArc) == "branch_arc"
+    assert verify.Named.action_name(model, M3ArcAct.Tick) == "tick"
+    let starts: Vec<M3ArcState> = []
+    verify.Model.init(model, mut starts)
+    assert starts.len() == 1u64
+    let s0: M3ArcState = starts[0]
+    assert s0.battery == 4 && s0.paid == 0 && s0.ttl == 0 && s0.branches == 0 && s0.refractory == 0
+    assert verify.Temporal.holds(model, M3ArcPred.QuiescentOff, s0)
+
+    let fire0: Option<M3ArcState> = verify.Model.step(model, s0, M3ArcAct.FireArc)
+    let .Some(s1) = fire0 else {
+        assert false
+        return
+    }
+    assert s1.battery == 2 && s1.paid == 2 && s1.ttl == 3 && s1.branches == 1 && s1.refractory == 0
+    assert s1.battery + s1.paid == 4
+    assert !verify.Temporal.holds(model, M3ArcPred.QuiescentOff, s1)
+
+    let branch1: Option<M3ArcState> = verify.Model.step(model, s1, M3ArcAct.BranchArc)
+    let .Some(s2) = branch1 else {
+        assert false
+        return
+    }
+    assert s2.battery == 1 && s2.paid == 3 && s2.ttl == 3 && s2.branches == 2 && s2.refractory == 0
+    assert s2.battery + s2.paid == 4
+
+    let third: Option<M3ArcState> = verify.Model.step(model, s2, M3ArcAct.BranchArc)
+    assert third.is_none()
+    assert s2.battery + s2.paid == 4
+
+    let t1: Option<M3ArcState> = verify.Model.step(model, s2, M3ArcAct.Tick)
+    let .Some(s3) = t1 else {
+        assert false
+        return
+    }
+    assert s3.battery == 1 && s3.paid == 3 && s3.ttl == 2 && s3.branches == 2 && s3.refractory == 0
+    assert s3.battery + s3.paid == 4
+
+    let t2: Option<M3ArcState> = verify.Model.step(model, s3, M3ArcAct.Tick)
+    let .Some(s4) = t2 else {
+        assert false
+        return
+    }
+    assert s4.battery == 1 && s4.paid == 3 && s4.ttl == 1 && s4.branches == 2 && s4.refractory == 0
+    assert s4.battery + s4.paid == 4
+
+    let t3: Option<M3ArcState> = verify.Model.step(model, s4, M3ArcAct.Tick)
+    let .Some(s5) = t3 else {
+        assert false
+        return
+    }
+    assert s5.battery == 1 && s5.paid == 3 && s5.ttl == 0 && s5.branches == 0 && s5.refractory == 2
+    assert s5.battery + s5.paid == 4
+    assert !verify.Temporal.holds(model, M3ArcPred.QuiescentOff, s5)
+
+    let blocked_fire: Option<M3ArcState> = verify.Model.step(model, s5, M3ArcAct.FireArc)
+    assert blocked_fire.is_none()
+    let blocked_branch: Option<M3ArcState> = verify.Model.step(model, s5, M3ArcAct.BranchArc)
+    assert blocked_branch.is_none()
+
+    let hot_refract = M3ArcState { battery: 2, paid: 2, ttl: 0, branches: 0, refractory: 2 }
+    let hot_fire: Option<M3ArcState> = verify.Model.step(model, hot_refract, M3ArcAct.FireArc)
+    assert hot_fire.is_none()
+    let hot_branch: Option<M3ArcState> = verify.Model.step(model, hot_refract, M3ArcAct.BranchArc)
+    assert hot_branch.is_none()
+
+    let r1: Option<M3ArcState> = verify.Model.step(model, s5, M3ArcAct.Tick)
+    let .Some(s6) = r1 else {
+        assert false
+        return
+    }
+    assert s6.battery == 1 && s6.paid == 3 && s6.ttl == 0 && s6.branches == 0 && s6.refractory == 1
+    assert s6.battery + s6.paid == 4
+
+    let r2: Option<M3ArcState> = verify.Model.step(model, s6, M3ArcAct.Tick)
+    let .Some(s7) = r2 else {
+        assert false
+        return
+    }
+    assert s7.battery == 1 && s7.paid == 3 && s7.ttl == 0 && s7.branches == 0 && s7.refractory == 0
+    assert s7.battery + s7.paid == 4
+    assert verify.Temporal.holds(model, M3ArcPred.QuiescentOff, s7)
+
+    let idle: Option<M3ArcState> = verify.Model.step(model, s7, M3ArcAct.Tick)
+    let idle_same: bool = match (idle) {
+        Option.Some(v) => v == s7,
+        Option.None => false,
+    }
+    assert idle_same
+
+    assert s7.battery == 1 && s7.ttl == 0 && s7.refractory == 0
+    let exhausted_fire: Option<M3ArcState> = verify.Model.step(model, s7, M3ArcAct.FireArc)
+    assert exhausted_fire.is_none()
+    let exhausted_branch: Option<M3ArcState> = verify.Model.step(model, s7, M3ArcAct.BranchArc)
+    assert exhausted_branch.is_none()
+    let exhausted_tick: Option<M3ArcState> = verify.Model.step(model, s7, M3ArcAct.Tick)
+    let exhausted_same: bool = match (exhausted_tick) {
+        Option.Some(v) => v == s7,
+        Option.None => false,
+    }
+    assert exhausted_same
+    assert s7.battery + s7.paid == 4
+}
+
+// Leaf 3C: planted-bug mutant tests for Model 3A (circuit) and Model 3B (arc).
+// Relies on sibling contracts only: M3Circuit and M3Arc types, m3_total_energy, M3_INIT_E,
+// M3_ARC_TTL_MAX (same package and namespace).
+
+priv fn m3_circuit_init(m: M3CircuitModel) -> M3CircuitState needs { std.test.Asserts } {
+    let starts: Vec<M3CircuitState> = []
+    verify.Model.init(m, mut starts)
+    assert starts.len() == 1u64
+    starts[0]
+}
+
+priv fn m3_circuit_step(m: M3CircuitModel, s: M3CircuitState, a: M3CircuitAct) -> M3CircuitState needs { std.test.Asserts } {
+    match (verify.Model.step(m, s, a)) {
+        Option.Some { value } => value,
+        Option.None => {
+            std.test.fail_msg("M3 circuit witness step was refused by the model")
+            s
+        },
+    }
+}
+
+priv fn m3_arc_init(m: M3ArcModel) -> M3ArcState needs { std.test.Asserts } {
+    let starts: Vec<M3ArcState> = []
+    verify.Model.init(m, mut starts)
+    assert starts.len() == 1u64
+    starts[0]
+}
+
+priv fn m3_arc_step(m: M3ArcModel, s: M3ArcState, a: M3ArcAct) -> M3ArcState needs { std.test.Asserts } {
+    match (verify.Model.step(m, s, a)) {
+        Option.Some { value } => value,
+        Option.None => {
+            std.test.fail_msg("M3 arc witness step was refused by the model")
+            s
+        },
+    }
+}
+
+test "M3 circuit mutant CapRoundTripGain mints energy" {
+    let bug_model: M3CircuitModel = M3CircuitModel { bug: M3CircuitBug.CapRoundTripGain }
+    let spec = verify.spec<M3CircuitModel, M3CircuitState, M3CircuitAct>(bug_model)
+    let found = spec.try_explore(verify.ExploreOptions { name: "m3_circuit_gain_bug", deadlock: true })
+    let verdict: verify.Proof<M3CircuitAct> = found.verdict.clone()
+    verdict.clone().assert_violated()
+
+    let caught: verify.BreakVerdict = verify.breaks(
+        "cap_round_trip_gain",
+        verdict.clone(),
+        op: Option.Some("energy"),
+        kind: Option.Some(verify.FailureKind.Custom("energy_created")),
+    )
+    caught.assert_caught()
+    let checks: Vec<verify.BreakVerdict> = [caught]
+    verify.assert_all_break(checks)
+
+    // Concrete witness: ChargeCap, Tick, DischargeCap.
+    // Mutant discharge credits +1 battery on top of the heat, so total energy grows to 6.
+    assert M3_INIT_E == 5i32
+    let start_bug: M3CircuitState = m3_circuit_init(bug_model)
+    let charged_b: M3CircuitState = m3_circuit_step(bug_model, start_bug, M3CircuitAct.ChargeCap)
+    assert charged_b.battery == 4i32
+    assert charged_b.cap_q == 1i32
+    assert charged_b.load_heat == 0i32
+    assert m3_total_energy(charged_b) == M3_INIT_E
+    let ticked_b: M3CircuitState = m3_circuit_step(bug_model, charged_b, M3CircuitAct.Tick)
+    let discharged_b: M3CircuitState = m3_circuit_step(bug_model, ticked_b, M3CircuitAct.DischargeCap)
+    assert discharged_b.battery == 5i32
+    assert discharged_b.cap_q == 0i32
+    assert discharged_b.load_heat == 1i32
+    assert m3_total_energy(discharged_b) == M3_INIT_E + 1i32
+    assert m3_total_energy(discharged_b) > M3_INIT_E
+
+    // Sound model: the same actions conserve total energy at M3_INIT_E.
+    let sound_model: M3CircuitModel = M3CircuitModel { bug: M3CircuitBug.Sound }
+    let start_sound: M3CircuitState = m3_circuit_init(sound_model)
+    let charged_s: M3CircuitState = m3_circuit_step(sound_model, start_sound, M3CircuitAct.ChargeCap)
+    let ticked_s: M3CircuitState = m3_circuit_step(sound_model, charged_s, M3CircuitAct.Tick)
+    let discharged_s: M3CircuitState = m3_circuit_step(sound_model, ticked_s, M3CircuitAct.DischargeCap)
+    assert discharged_s.battery == 4i32
+    assert discharged_s.cap_q == 0i32
+    assert discharged_s.load_heat == 1i32
+    assert m3_total_energy(discharged_s) == M3_INIT_E
+}
+
+test "M3 circuit mutant QuenchBypass keeps superconductor lossless" {
+    let bug_model: M3CircuitModel = M3CircuitModel { bug: M3CircuitBug.QuenchBypass }
+    let spec = verify.spec<M3CircuitModel, M3CircuitState, M3CircuitAct>(bug_model)
+    let found = spec.try_explore(verify.ExploreOptions { name: "m3_circuit_quench_bug", deadlock: true })
+    let verdict: verify.Proof<M3CircuitAct> = found.verdict.clone()
+    verdict.clone().assert_violated()
+
+    let caught: verify.BreakVerdict = verify.breaks(
+        "quench_bypass",
+        verdict.clone(),
+        op: Option.Some("quench"),
+        kind: Option.Some(verify.FailureKind.Custom("quench_bypass")),
+    )
+    caught.assert_caught()
+    let checks: Vec<verify.BreakVerdict> = [caught]
+    verify.assert_all_break(checks)
+
+    // Concrete witness: reach sc_temp == 1, then HeatCryo into the quench threshold.
+    // Sound sets sc_quenched true at sc_temp >= 2; the mutant leaves it false.
+    let start_bug: M3CircuitState = m3_circuit_init(bug_model)
+    let pre_bug: M3CircuitState = if start_bug.sc_temp >= 1i32 {
+        start_bug
+    } else {
+        m3_circuit_step(bug_model, start_bug, M3CircuitAct.HeatCryo)
+    }
+    assert pre_bug.sc_temp == 1i32
+    assert !pre_bug.sc_quenched
+    assert m3_total_energy(pre_bug) == M3_INIT_E
+    let hot_bug: M3CircuitState = m3_circuit_step(bug_model, pre_bug, M3CircuitAct.HeatCryo)
+    assert !hot_bug.sc_quenched
+    assert hot_bug.sc_temp >= 2i32
+    // Quench is the only failing invariant: total energy stays conserved.
+    assert m3_total_energy(hot_bug) == M3_INIT_E
+
+    let sound_model: M3CircuitModel = M3CircuitModel { bug: M3CircuitBug.Sound }
+    let start_sound: M3CircuitState = m3_circuit_init(sound_model)
+    let pre_sound: M3CircuitState = if start_sound.sc_temp >= 1i32 {
+        start_sound
+    } else {
+        m3_circuit_step(sound_model, start_sound, M3CircuitAct.HeatCryo)
+    }
+    assert pre_sound.sc_temp == 1i32
+    assert !pre_sound.sc_quenched
+    let hot_sound: M3CircuitState = m3_circuit_step(sound_model, pre_sound, M3CircuitAct.HeatCryo)
+    assert hot_sound.sc_quenched
+    assert hot_sound.sc_temp >= 2i32
+    assert m3_total_energy(hot_sound) == M3_INIT_E
+}
+
+test "M3 arc mutant TtlReload overflows TTL and breaks quiescence" {
+    let bug_model: M3ArcModel = M3ArcModel { bug: M3ArcBug.TtlReload }
+    let spec = verify.spec<M3ArcModel, M3ArcState, M3ArcAct>(bug_model)
+    let found = spec.try_explore(verify.ExploreOptions { name: "m3_arc_ttl_bug", deadlock: true })
+    let verdict: verify.Proof<M3ArcAct> = found.verdict.clone()
+    verdict.clone().assert_violated()
+
+    let caught: verify.BreakVerdict = verify.breaks(
+        "arc_ttl_reload",
+        verdict.clone(),
+        op: Option.Some("arc_ttl"),
+        kind: Option.Some(verify.FailureKind.Custom("ttl_overflow")),
+    )
+    caught.assert_caught()
+    let checks: Vec<verify.BreakVerdict> = [caught]
+    verify.assert_all_break(checks)
+
+    // Concrete witness: FireArc, then three Ticks. On the tick that should reach ttl 0 the
+    // mutant reloads ttl to 7, above M3_ARC_TTL_MAX.
+    assert M3_ARC_TTL_MAX == 6i32
+    let start_bug: M3ArcState = m3_arc_init(bug_model)
+    let fired_bug: M3ArcState = m3_arc_step(bug_model, start_bug, M3ArcAct.FireArc)
+    assert fired_bug.battery == 2i32
+    assert fired_bug.paid == 2i32
+    assert fired_bug.ttl == 3i32
+    assert fired_bug.branches == 1i32
+    let tick1_bug: M3ArcState = m3_arc_step(bug_model, fired_bug, M3ArcAct.Tick)
+    assert tick1_bug.ttl == 2i32
+    let tick2_bug: M3ArcState = m3_arc_step(bug_model, tick1_bug, M3ArcAct.Tick)
+    assert tick2_bug.ttl == 1i32
+    let tick3_bug: M3ArcState = m3_arc_step(bug_model, tick2_bug, M3ArcAct.Tick)
+    assert tick3_bug.ttl == 7i32
+    assert tick3_bug.ttl > M3_ARC_TTL_MAX
+    assert !verify.Temporal.holds(bug_model, M3ArcPred.QuiescentOff, tick3_bug)
+
+    // Sound model: the same Tick sequence reaches 0, then the refractory cooldown returns to rest.
+    let sound_model: M3ArcModel = M3ArcModel { bug: M3ArcBug.Sound }
+    let start_sound: M3ArcState = m3_arc_init(sound_model)
+    let fired_sound: M3ArcState = m3_arc_step(sound_model, start_sound, M3ArcAct.FireArc)
+    assert fired_sound.ttl == 3i32
+    assert fired_sound.branches == 1i32
+    let tick1_sound: M3ArcState = m3_arc_step(sound_model, fired_sound, M3ArcAct.Tick)
+    assert tick1_sound.ttl == 2i32
+    let tick2_sound: M3ArcState = m3_arc_step(sound_model, tick1_sound, M3ArcAct.Tick)
+    assert tick2_sound.ttl == 1i32
+    let tick3_sound: M3ArcState = m3_arc_step(sound_model, tick2_sound, M3ArcAct.Tick)
+    assert tick3_sound.ttl == 0i32
+    assert tick3_sound.branches == 0i32
+    assert tick3_sound.refractory == 2i32
+    let tick4_sound: M3ArcState = m3_arc_step(sound_model, tick3_sound, M3ArcAct.Tick)
+    assert tick4_sound.refractory == 1i32
+    let tick5_sound: M3ArcState = m3_arc_step(sound_model, tick4_sound, M3ArcAct.Tick)
+    assert tick5_sound.refractory == 0i32
+    assert tick5_sound.ttl == 0i32
+    assert tick5_sound.branches == 0i32
+    assert verify.Temporal.holds(sound_model, M3ArcPred.QuiescentOff, tick5_sound)
+}
+
+test "M3 mutants all break with expected failure ids" {
+    let gain_spec = verify.spec<M3CircuitModel, M3CircuitState, M3CircuitAct>(M3CircuitModel { bug: M3CircuitBug.CapRoundTripGain })
+    let gain_found = gain_spec.try_explore(verify.ExploreOptions { name: "m3_circuit_gain_bug", deadlock: true })
+    let gain_verdict: verify.Proof<M3CircuitAct> = gain_found.verdict.clone()
+    gain_verdict.clone().assert_violated()
+    let gain_caught: verify.BreakVerdict = verify.breaks(
+        "cap_round_trip_gain",
+        gain_verdict,
+        op: Option.Some("energy"),
+        kind: Option.Some(verify.FailureKind.Custom("energy_created")),
+    )
+    gain_caught.assert_caught()
+
+    let quench_spec = verify.spec<M3CircuitModel, M3CircuitState, M3CircuitAct>(M3CircuitModel { bug: M3CircuitBug.QuenchBypass })
+    let quench_found = quench_spec.try_explore(verify.ExploreOptions { name: "m3_circuit_quench_bug", deadlock: true })
+    let quench_verdict: verify.Proof<M3CircuitAct> = quench_found.verdict.clone()
+    quench_verdict.clone().assert_violated()
+    let quench_caught: verify.BreakVerdict = verify.breaks(
+        "quench_bypass",
+        quench_verdict,
+        op: Option.Some("quench"),
+        kind: Option.Some(verify.FailureKind.Custom("quench_bypass")),
+    )
+    quench_caught.assert_caught()
+
+    let ttl_spec = verify.spec<M3ArcModel, M3ArcState, M3ArcAct>(M3ArcModel { bug: M3ArcBug.TtlReload })
+    let ttl_found = ttl_spec.try_explore(verify.ExploreOptions { name: "m3_arc_ttl_bug", deadlock: true })
+    let ttl_verdict: verify.Proof<M3ArcAct> = ttl_found.verdict.clone()
+    ttl_verdict.clone().assert_violated()
+    let ttl_caught: verify.BreakVerdict = verify.breaks(
+        "arc_ttl_reload",
+        ttl_verdict,
+        op: Option.Some("arc_ttl"),
+        kind: Option.Some(verify.FailureKind.Custom("ttl_overflow")),
+    )
+    ttl_caught.assert_caught()
+
+    let checks: Vec<verify.BreakVerdict> = [gain_caught, quench_caught, ttl_caught]
+    assert verify.all_break(checks) is Result.Ok(_)
+    verify.assert_all_break(checks)
+}
+
+
+// --- MODEL 4: Living Ecology Moisture, Light & Nutrient Machine ---
+
+// Model 4: Living Ecology Moisture, Light & Nutrient Machine
+// 4A Plant lifecycle, 4B decomposition/recycling, planted-bug mutant gates.
+
+
+@derive(Copy, Eq, Hash)
+priv enum M4Stage { Empty, Seed, Root, Stem, Leaf }
+
+@derive(Copy, Eq, Hash)
+priv struct M4PlantState {
+    pub stage: M4Stage = M4Stage.Empty,
+    pub bio_a: i32 = 0,
+    pub bio_b: i32 = 0,
+    pub light: i32 = 0,
+    pub moisture: i32 = 0,
+    pub co2: i32 = 0,
+    pub o2: i32 = 0,
+    pub soil: i32 = 0,
+    pub ash: i32 = 0,
+    pub born_without_parent: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum M4PlantAct { Germinate, GrowStem, GrowLeaf, SpreadVineMoss, HeatOrChloramineDeath, SpontaneousGen, Tick }
+
+@derive(Copy, Eq, Hash)
+priv enum M4PlantBug { Sound, SpontaneousGen, DeathLeak }
+
+@derive(Copy, Eq, Hash)
+priv struct M4PlantModel { pub bug: M4PlantBug = M4PlantBug.Sound }
+
+@derive(Copy, Eq, Hash)
+priv enum M4PlantPred { NoPhotosynthesis }
+
+@derive(Copy, Eq, Hash)
+priv enum M4PlantLaw { Photo }
+
+priv const M4_PLANT_MASS0: i32 = 38
+
+priv fn m4_plant_init_state() -> M4PlantState {
+    M4PlantState {
+        stage: M4Stage.Seed,
+        bio_a: 6,
+        bio_b: 0,
+        light: 2,
+        moisture: 8,
+        co2: 12,
+        o2: 0,
+        soil: 12,
+        ash: 0,
+        born_without_parent: false,
+    }
+}
+
+priv fn m4_plant_mass(s: M4PlantState) -> i32 {
+    s.bio_a + s.bio_b + s.moisture + s.co2 + s.o2 + s.soil + s.ash
+}
+
+priv fn m4_plant_stage_rank(st: M4Stage) -> i32 {
+    match st {
+        M4Stage.Empty => 0,
+        M4Stage.Seed => 2,
+        M4Stage.Root => 1,
+        M4Stage.Stem => 0,
+        M4Stage.Leaf => 0,
+    }
+}
+
+priv fn m4_plant_phi(s: M4PlantState) -> i32 {
+    s.light * 30 + s.bio_a * 2 + s.bio_b * 2 + s.moisture * 3 + m4_plant_stage_rank(s.stage)
+}
+
+priv fn m4_plant_grow_ok(s: M4PlantState) -> bool {
+    s.light >= 1 && s.co2 >= 6 && s.moisture >= 2 && s.o2 + 4 <= 16
+}
+
+priv fn m4_plant_bounds_ok(s: M4PlantState) -> bool {
+    if s.light < 0 || s.light > 2 { return false }
+    if s.moisture < 0 || s.moisture > 12 { return false }
+    if s.co2 < 0 || s.co2 > 24 { return false }
+    if s.o2 < 0 || s.o2 > 16 { return false }
+    if s.soil < 0 || s.soil > 36 { return false }
+    if s.ash < 0 || s.ash > 24 { return false }
+    if s.bio_a < 0 || s.bio_b < 0 { return false }
+    true
+}
+
+priv fn m4_plant_actions(m: M4PlantModel, s: M4PlantState, mut out: Vec<M4PlantAct>) {
+    if s.stage == M4Stage.Seed && s.bio_a >= 6 && s.moisture >= 2 {
+        out.push(M4PlantAct.Germinate)
+    }
+    if s.stage == M4Stage.Root && m4_plant_grow_ok(s) {
+        out.push(M4PlantAct.GrowStem)
+    }
+    if s.stage == M4Stage.Stem && m4_plant_grow_ok(s) {
+        out.push(M4PlantAct.GrowLeaf)
+    }
+    if (s.stage == M4Stage.Leaf || s.stage == M4Stage.Stem) && s.bio_a >= 10 && s.bio_b == 0 {
+        out.push(M4PlantAct.SpreadVineMoss)
+    }
+    if s.bio_a > 0 || s.bio_b > 0 {
+        out.push(M4PlantAct.HeatOrChloramineDeath)
+    }
+    if m.bug == M4PlantBug.SpontaneousGen && s.stage == M4Stage.Empty && s.bio_b == 0 {
+        out.push(M4PlantAct.SpontaneousGen)
+    }
+    out.push(M4PlantAct.Tick)
+}
+
+priv fn m4_plant_step(m: M4PlantModel, s: M4PlantState, a: M4PlantAct) -> Option<M4PlantState> {
+    match a {
+        M4PlantAct.Germinate => {
+            if s.stage == M4Stage.Seed && s.bio_a >= 6 && s.moisture >= 2 {
+                .Some(M4PlantState {
+                    stage: M4Stage.Root,
+                    bio_a: s.bio_a + 2,
+                    bio_b: s.bio_b,
+                    light: s.light,
+                    moisture: s.moisture - 2,
+                    co2: s.co2,
+                    o2: s.o2,
+                    soil: s.soil,
+                    ash: s.ash,
+                    born_without_parent: s.born_without_parent,
+                })
+            } else {
+                .None
+            }
+        },
+        M4PlantAct.GrowStem => {
+            if s.stage == M4Stage.Root && m4_plant_grow_ok(s) {
+                .Some(M4PlantState {
+                    stage: M4Stage.Stem,
+                    bio_a: s.bio_a + 4,
+                    bio_b: s.bio_b,
+                    light: s.light - 1,
+                    moisture: s.moisture - 2,
+                    co2: s.co2 - 6,
+                    o2: s.o2 + 4,
+                    soil: s.soil,
+                    ash: s.ash,
+                    born_without_parent: s.born_without_parent,
+                })
+            } else {
+                .None
+            }
+        },
+        M4PlantAct.GrowLeaf => {
+            if s.stage == M4Stage.Stem && m4_plant_grow_ok(s) {
+                .Some(M4PlantState {
+                    stage: M4Stage.Leaf,
+                    bio_a: s.bio_a + 4,
+                    bio_b: s.bio_b,
+                    light: s.light - 1,
+                    moisture: s.moisture - 2,
+                    co2: s.co2 - 6,
+                    o2: s.o2 + 4,
+                    soil: s.soil,
+                    ash: s.ash,
+                    born_without_parent: s.born_without_parent,
+                })
+            } else {
+                .None
+            }
+        },
+        M4PlantAct.SpreadVineMoss => {
+            if (s.stage == M4Stage.Leaf || s.stage == M4Stage.Stem) && s.bio_a >= 10 && s.bio_b == 0 {
+                .Some(M4PlantState {
+                    stage: s.stage,
+                    bio_a: s.bio_a - 4,
+                    bio_b: s.bio_b + 4,
+                    light: s.light,
+                    moisture: s.moisture,
+                    co2: s.co2,
+                    o2: s.o2,
+                    soil: s.soil,
+                    ash: s.ash,
+                    born_without_parent: s.born_without_parent,
+                })
+            } else {
+                .None
+            }
+        },
+        M4PlantAct.HeatOrChloramineDeath => {
+            if s.bio_a <= 0 && s.bio_b <= 0 {
+                .None
+            } else if m.bug == M4PlantBug.DeathLeak {
+                .Some(M4PlantState {
+                    stage: M4Stage.Empty,
+                    bio_a: 0,
+                    bio_b: 0,
+                    light: s.light,
+                    moisture: s.moisture,
+                    co2: s.co2,
+                    o2: s.o2,
+                    soil: s.soil,
+                    ash: s.ash,
+                    born_without_parent: s.born_without_parent,
+                })
+            } else {
+                let total: i32 = s.bio_a + s.bio_b
+                let to_ash: i32 = total / 2
+                let to_soil: i32 = total - to_ash
+                .Some(M4PlantState {
+                    stage: M4Stage.Empty,
+                    bio_a: 0,
+                    bio_b: 0,
+                    light: s.light,
+                    moisture: s.moisture,
+                    co2: s.co2,
+                    o2: s.o2,
+                    soil: s.soil + to_soil,
+                    ash: s.ash + to_ash,
+                    born_without_parent: s.born_without_parent,
+                })
+            }
+        },
+        M4PlantAct.SpontaneousGen => {
+            if m.bug == M4PlantBug.SpontaneousGen && s.stage == M4Stage.Empty && s.bio_b == 0 {
+                .Some(M4PlantState {
+                    stage: s.stage,
+                    bio_a: s.bio_a,
+                    bio_b: s.bio_b + 4,
+                    light: s.light,
+                    moisture: s.moisture,
+                    co2: s.co2,
+                    o2: s.o2,
+                    soil: s.soil,
+                    ash: s.ash,
+                    born_without_parent: true,
+                })
+            } else {
+                .None
+            }
+        },
+        M4PlantAct.Tick => .Some(s),
+    }
+}
+
+impl verify.Model<M4PlantState, M4PlantAct> for M4PlantModel {
+    fn init(_m: Self, mut out: Vec<M4PlantState>) {
+        out.push(m4_plant_init_state())
+    }
+    fn actions(m: Self, s: M4PlantState, mut out: Vec<M4PlantAct>) {
+        m4_plant_actions(m, s, mut out)
+    }
+    fn step(m: Self, s: M4PlantState, a: M4PlantAct) -> Option<M4PlantState> {
+        m4_plant_step(m, s, a)
+    }
+    fn check(_m: Self, s: M4PlantState, mut broken: Vec<verify.FailureId>) {
+        let total: i32 = m4_plant_mass(s)
+        if s.born_without_parent {
+            broken.push(verify.FailureId.invariant("spontaneous", verify.FailureKind.Custom("no_parent_birth")))
+        } else if s.stage == M4Stage.Empty && total != M4_PLANT_MASS0 {
+            broken.push(verify.FailureId.invariant("decay", verify.FailureKind.Custom("biomass_leaked")))
+        } else if total != M4_PLANT_MASS0 {
+            broken.push(verify.FailureId.invariant("mass", verify.FailureKind.Custom("mass_conservation")))
+        }
+        if !m4_plant_bounds_ok(s) {
+            broken.push(verify.FailureId.invariant("bounds", verify.FailureKind.Custom("out_of_bounds")))
+        }
+    }
+}
+
+impl verify.Named<M4PlantAct> for M4PlantModel {
+    fn action_name(_m: Self, a: M4PlantAct) -> str {
+        match a {
+            M4PlantAct.Germinate => "germinate",
+            M4PlantAct.GrowStem => "grow_stem",
+            M4PlantAct.GrowLeaf => "grow_leaf",
+            M4PlantAct.SpreadVineMoss => "spread_vine_moss",
+            M4PlantAct.HeatOrChloramineDeath => "heat_or_chloramine_death",
+            M4PlantAct.SpontaneousGen => "spontaneous_gen",
+            M4PlantAct.Tick => "tick",
+        }
+    }
+}
+
+impl verify.Temporal<M4PlantState, M4PlantAct, M4PlantPred, M4PlantLaw> for M4PlantModel {
+    fn holds(_m: Self, p: M4PlantPred, s: M4PlantState) -> bool {
+        match p {
+            M4PlantPred.NoPhotosynthesis => !((s.stage == M4Stage.Root || s.stage == M4Stage.Stem) && m4_plant_grow_ok(s)),
+        }
+    }
+    fn law(_m: Self, a: M4PlantAct) -> Option<M4PlantLaw> {
+        match a {
+            M4PlantAct.GrowStem => .Some(M4PlantLaw.Photo),
+            M4PlantAct.GrowLeaf => .Some(M4PlantLaw.Photo),
+            M4PlantAct.Germinate => .None,
+            M4PlantAct.SpreadVineMoss => .None,
+            M4PlantAct.HeatOrChloramineDeath => .None,
+            M4PlantAct.SpontaneousGen => .None,
+            M4PlantAct.Tick => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: M4PlantLaw) -> u8 {
+        match law {
+            M4PlantLaw.Photo => 0u8,
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<M4PlantPred>>, mut fair: Vec<verify.Fairness<M4PlantLaw>>) {
+        props.push(verify.Property.EventuallyAlways { pred: M4PlantPred.NoPhotosynthesis })
+        fair.push(verify.Fairness.Weak { law: M4PlantLaw.Photo })
+    }
+}
+
+test "m4 plant sound model explores cleanly, conserving mass and dropping phi" {
+    let sp = verify.spec<M4PlantModel, M4PlantState, M4PlantAct>(M4PlantModel { bug: M4PlantBug.Sound })
+    let found = sp.try_explore(.{ name: "m4_plant", deadlock: true })
+    assert found.verdict is verify.Proof.Proved { .. }
+    let n: u64 = found.space.states_len()
+    assert n < 2000u64
+    assert n == 10u64
+    let sound: M4PlantModel = M4PlantModel { bug: M4PlantBug.Sound }
+    for i in 0..n {
+        let .Some(s) = found.space.get_cloned(i) else { assert false; return }
+        assert m4_plant_mass(s) == M4_PLANT_MASS0
+        assert m4_plant_bounds_ok(s)
+        let phi0: i32 = m4_plant_phi(s)
+        let acts: Vec<M4PlantAct> = []
+        m4_plant_actions(sound, s, mut acts)
+        assert acts.len() > 0u64
+        for j in 0..acts.len() {
+            let a: M4PlantAct = acts[j]
+            let stepped: Option<M4PlantState> = m4_plant_step(sound, s, a)
+            assert stepped is .Some(_)
+            if stepped is .Some(t) {
+                assert m4_plant_mass(t) == M4_PLANT_MASS0
+                assert m4_plant_bounds_ok(t)
+                let phi1: i32 = m4_plant_phi(t)
+                assert phi1 <= phi0
+                match a {
+                    M4PlantAct.Germinate => { assert phi1 == phi0 - 3 },
+                    M4PlantAct.GrowStem => { assert phi1 == phi0 - 29 },
+                    M4PlantAct.GrowLeaf => { assert phi1 == phi0 - 28 },
+                    M4PlantAct.SpreadVineMoss => { assert phi1 == phi0 },
+                    M4PlantAct.HeatOrChloramineDeath => { assert phi1 < phi0 },
+                    M4PlantAct.SpontaneousGen => { assert false },
+                    M4PlantAct.Tick => { assert phi1 == phi0 },
+                }
+            }
+        }
+    }
+}
+
+test "m4 plant sound model reaches eventually-always no photosynthesis" {
+    let sp = verify.spec<M4PlantModel, M4PlantState, M4PlantAct>(M4PlantModel { bug: M4PlantBug.Sound })
+    let found = sp.try_explore(.{ name: "m4_plant", deadlock: true })
+    assert found.verdict is verify.Proof.Proved { .. }
+    let live: verify.Proof<M4PlantAct> = sp.try_liveness(found.space.clone(), .{ name: "m4_plant" })
+    assert live is verify.Proof.Proved { .. }
+}
+
+test "m4 plant witness steps follow the plant lifecycle" {
+    let sound: M4PlantModel = M4PlantModel { bug: M4PlantBug.Sound }
+    let seed: M4PlantState = m4_plant_init_state()
+    assert seed.stage == M4Stage.Seed && seed.bio_a == 6 && seed.moisture == 8
+    assert m4_plant_mass(seed) == M4_PLANT_MASS0
+    let root_step: Option<M4PlantState> = m4_plant_step(sound, seed, M4PlantAct.Germinate)
+    assert root_step.is_some()
+    let root: M4PlantState = root_step ?? seed
+    assert root.stage == M4Stage.Root
+    assert root.bio_a == 8
+    assert root.moisture == 6
+    let stem_step: Option<M4PlantState> = m4_plant_step(sound, root, M4PlantAct.GrowStem)
+    assert stem_step.is_some()
+    let stem: M4PlantState = stem_step ?? seed
+    assert stem.stage == M4Stage.Stem
+    assert stem.bio_a == 12
+    assert stem.o2 == 4 && stem.co2 == 6 && stem.moisture == 4 && stem.light == 1
+    let leaf_step: Option<M4PlantState> = m4_plant_step(sound, stem, M4PlantAct.GrowLeaf)
+    assert leaf_step.is_some()
+    let leaf: M4PlantState = leaf_step ?? seed
+    assert leaf.stage == M4Stage.Leaf
+    assert leaf.bio_a == 16
+    assert leaf.o2 == 8 && leaf.co2 == 0 && leaf.moisture == 2 && leaf.light == 0
+    let spread_step: Option<M4PlantState> = m4_plant_step(sound, leaf, M4PlantAct.SpreadVineMoss)
+    assert spread_step.is_some()
+    let split: M4PlantState = spread_step ?? seed
+    assert split.stage == M4Stage.Leaf && split.bio_a == 12 && split.bio_b == 4
+    assert m4_plant_mass(split) == M4_PLANT_MASS0
+    let stem_spread: Option<M4PlantState> = m4_plant_step(sound, stem, M4PlantAct.SpreadVineMoss)
+    assert stem_spread.is_some()
+    let stem_split: M4PlantState = stem_spread ?? seed
+    assert stem_split.stage == M4Stage.Stem && stem_split.bio_a == 8 && stem_split.bio_b == 4
+    let death_step: Option<M4PlantState> = m4_plant_step(sound, leaf, M4PlantAct.HeatOrChloramineDeath)
+    assert death_step.is_some()
+    let dead: M4PlantState = death_step ?? leaf
+    assert dead.stage == M4Stage.Empty && dead.bio_a == 0 && dead.bio_b == 0
+    assert dead.soil == 20 && dead.ash == 8
+    assert m4_plant_mass(dead) == M4_PLANT_MASS0
+    let odd: M4PlantState = M4PlantState {
+        stage: M4Stage.Leaf,
+        bio_a: 9,
+        bio_b: 2,
+        light: 0,
+        moisture: 0,
+        co2: 0,
+        o2: 0,
+        soil: 10,
+        ash: 1,
+        born_without_parent: false,
+    }
+    let odd_step: Option<M4PlantState> = m4_plant_step(sound, odd, M4PlantAct.HeatOrChloramineDeath)
+    assert odd_step.is_some()
+    let odd_dead: M4PlantState = odd_step ?? odd
+    assert odd_dead.ash == 6 && odd_dead.soil == 16 && odd_dead.stage == M4Stage.Empty
+    let tick_step: Option<M4PlantState> = m4_plant_step(sound, seed, M4PlantAct.Tick)
+    let .Some(ticked) = tick_step else { assert false; return }
+    assert ticked == seed
+    assert m4_plant_step(sound, seed, M4PlantAct.GrowStem) is .None
+    assert m4_plant_step(sound, seed, M4PlantAct.GrowLeaf) is .None
+    assert m4_plant_step(sound, seed, M4PlantAct.SpreadVineMoss) is .None
+    assert m4_plant_step(sound, seed, M4PlantAct.SpontaneousGen) is .None
+    assert m4_plant_step(sound, root, M4PlantAct.Germinate) is .None
+    assert m4_plant_step(sound, root, M4PlantAct.GrowLeaf) is .None
+    assert m4_plant_step(sound, root, M4PlantAct.SpreadVineMoss) is .None
+    assert m4_plant_step(sound, dead, M4PlantAct.SpreadVineMoss) is .None
+    assert m4_plant_step(sound, dead, M4PlantAct.Germinate) is .None
+    assert m4_plant_step(sound, dead, M4PlantAct.HeatOrChloramineDeath) is .None
+    assert m4_plant_step(sound, split, M4PlantAct.SpreadVineMoss) is .None
+    assert m4_plant_step(sound, split, M4PlantAct.Germinate) is .None
+    assert m4_plant_step(sound, leaf, M4PlantAct.Germinate) is .None
+}
+
+test "m4 plant spread and growth guards reject blocked actions" {
+    let sound: M4PlantModel = M4PlantModel { bug: M4PlantBug.Sound }
+    let seed: M4PlantState = m4_plant_init_state()
+    let dry: M4PlantState = M4PlantState {
+        stage: M4Stage.Seed,
+        bio_a: 6,
+        bio_b: 0,
+        light: 2,
+        moisture: 1,
+        co2: 12,
+        o2: 0,
+        soil: 12,
+        ash: 0,
+        born_without_parent: false,
+    }
+    assert m4_plant_step(sound, dry, M4PlantAct.Germinate) is .None
+    let root: M4PlantState = M4PlantState {
+        stage: M4Stage.Root,
+        bio_a: 8,
+        bio_b: 0,
+        light: 2,
+        moisture: 6,
+        co2: 12,
+        o2: 0,
+        soil: 12,
+        ash: 0,
+        born_without_parent: false,
+    }
+    let no_light: M4PlantState = M4PlantState {
+        stage: M4Stage.Root,
+        bio_a: 8,
+        bio_b: 0,
+        light: 0,
+        moisture: 6,
+        co2: 12,
+        o2: 0,
+        soil: 12,
+        ash: 0,
+        born_without_parent: false,
+    }
+    let low_co2: M4PlantState = M4PlantState {
+        stage: M4Stage.Root,
+        bio_a: 8,
+        bio_b: 0,
+        light: 2,
+        moisture: 6,
+        co2: 5,
+        o2: 0,
+        soil: 12,
+        ash: 0,
+        born_without_parent: false,
+    }
+    let too_oxygenated: M4PlantState = M4PlantState {
+        stage: M4Stage.Root,
+        bio_a: 8,
+        bio_b: 0,
+        light: 2,
+        moisture: 6,
+        co2: 12,
+        o2: 13,
+        soil: 12,
+        ash: 0,
+        born_without_parent: false,
+    }
+    assert m4_plant_step(sound, no_light, M4PlantAct.GrowStem) is .None
+    assert m4_plant_step(sound, low_co2, M4PlantAct.GrowStem) is .None
+    assert m4_plant_step(sound, too_oxygenated, M4PlantAct.GrowStem) is .None
+    assert m4_plant_step(sound, root, M4PlantAct.GrowStem) is .Some(_)
+    let empty: M4PlantState = M4PlantState {
+        stage: M4Stage.Empty,
+        bio_a: 0,
+        bio_b: 0,
+        light: 2,
+        moisture: 8,
+        co2: 12,
+        o2: 0,
+        soil: 15,
+        ash: 3,
+        born_without_parent: false,
+    }
+    assert m4_plant_step(sound, empty, M4PlantAct.SpreadVineMoss) is .None
+    assert m4_plant_step(sound, empty, M4PlantAct.Germinate) is .None
+    assert m4_plant_step(sound, empty, M4PlantAct.HeatOrChloramineDeath) is .None
+    assert m4_plant_step(sound, empty, M4PlantAct.SpontaneousGen) is .None
+    let leaf_small: M4PlantState = M4PlantState {
+        stage: M4Stage.Leaf,
+        bio_a: 8,
+        bio_b: 0,
+        light: 0,
+        moisture: 2,
+        co2: 0,
+        o2: 8,
+        soil: 12,
+        ash: 0,
+        born_without_parent: false,
+    }
+    assert m4_plant_step(sound, leaf_small, M4PlantAct.SpreadVineMoss) is .None
+    let leaf_split: M4PlantState = M4PlantState {
+        stage: M4Stage.Leaf,
+        bio_a: 12,
+        bio_b: 4,
+        light: 0,
+        moisture: 2,
+        co2: 0,
+        o2: 8,
+        soil: 12,
+        ash: 0,
+        born_without_parent: false,
+    }
+    assert m4_plant_step(sound, leaf_split, M4PlantAct.SpreadVineMoss) is .None
+    let acts: Vec<M4PlantAct> = []
+    m4_plant_actions(sound, leaf_small, mut acts)
+    assert !acts.contains(M4PlantAct.SpreadVineMoss)
+    let seed_acts: Vec<M4PlantAct> = []
+    m4_plant_actions(sound, seed, mut seed_acts)
+    assert seed_acts.len() == 3u64
+    assert seed_acts.contains(M4PlantAct.Germinate)
+    assert seed_acts.contains(M4PlantAct.HeatOrChloramineDeath)
+    assert seed_acts.contains(M4PlantAct.Tick)
+    assert !seed_acts.contains(M4PlantAct.SpontaneousGen)
+}
+
+test "m4 spontaneous_gen bug breaks no_parent_birth" {
+    let sp = verify.spec<M4PlantModel, M4PlantState, M4PlantAct>(M4PlantModel { bug: M4PlantBug.SpontaneousGen })
+    let found = sp.try_explore(.{ name: "m4_plant", deadlock: true })
+    let verdict: verify.Proof<M4PlantAct> = found.verdict.clone()
+    verdict.clone().assert_violated()
+    if verdict is verify.Proof.Violated { id, .. } {
+        assert id.op == "spontaneous"
+        assert id.kind == verify.FailureKind.Custom("no_parent_birth")
+    } else {
+        assert false
+    }
+    let caught = verify.breaks("spontaneous_gen", verdict.clone(), op: Option.Some("spontaneous"), kind: Option.Some(verify.FailureKind.Custom("no_parent_birth")))
+    let blind = verify.breaks("spontaneous_gen_blind", verdict.clone(), .{})
+    verify.assert_all_break([caught, blind])
+}
+
+test "m4 death_leak bug breaks biomass_leaked" {
+    let leaked: M4PlantModel = M4PlantModel { bug: M4PlantBug.DeathLeak }
+    let seed: M4PlantState = m4_plant_init_state()
+    let death: Option<M4PlantState> = m4_plant_step(leaked, seed, M4PlantAct.HeatOrChloramineDeath)
+    let .Some(dead) = death else { assert false; return }
+    assert dead.stage == M4Stage.Empty && dead.bio_a == 0 && dead.bio_b == 0
+    assert dead.soil == seed.soil && dead.ash == seed.ash
+    assert m4_plant_mass(dead) < M4_PLANT_MASS0
+    let sp = verify.spec<M4PlantModel, M4PlantState, M4PlantAct>(leaked)
+    let found = sp.try_explore(.{ name: "m4_plant", deadlock: true })
+    let verdict: verify.Proof<M4PlantAct> = found.verdict.clone()
+    verdict.clone().assert_violated()
+    if verdict is verify.Proof.Violated { id, .. } {
+        assert id.op == "decay"
+        assert id.kind == verify.FailureKind.Custom("biomass_leaked")
+    } else {
+        assert false
+    }
+    let caught = verify.breaks("death_leak", verdict.clone(), op: Option.Some("decay"), kind: Option.Some(verify.FailureKind.Custom("biomass_leaked")))
+    verify.assert_all_break([caught])
+}
+
+@derive(Copy, Eq, Hash)
+priv struct M4DecompState {
+    pub wood: i32 = 12,
+    pub fungus: i32 = 4,
+    pub spore: i32 = 0,
+    pub termite: i32 = 4,
+    pub soil: i32 = 4,
+    pub ash: i32 = 0,
+    pub co2: i32 = 0,
+    pub chloramine: i32 = 2,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum M4DecompAct { TermiteFeed, FungusDigest, EmitSpore, SporeRecycle, ChloramineKill, Tick }
+
+@derive(Copy, Eq, Hash)
+priv enum M4DecompBug { Sound, TermiteMassInflation }
+
+@derive(Copy, Eq, Hash)
+priv struct M4DecompModel { pub bug: M4DecompBug = M4DecompBug.Sound }
+
+priv const M4_DECOMP_MASS0: i32 = 24
+
+priv fn m4_decomp_mass(s: M4DecompState) -> i32 {
+    s.wood + s.fungus + s.spore + s.termite + s.soil + s.ash + s.co2
+}
+
+priv fn m4_decomp_in_bounds(s: M4DecompState) -> bool {
+    let ok: bool = s.wood >= 0 && s.wood <= 12
+    if s.fungus < 0 || s.fungus > 24 { ok = false }
+    if s.spore < 0 || s.spore > 12 { ok = false }
+    if s.termite < 0 || s.termite > 24 { ok = false }
+    if s.soil < 0 || s.soil > 36 { ok = false }
+    if s.ash < 0 || s.ash > 24 { ok = false }
+    if s.co2 < 0 || s.co2 > 24 { ok = false }
+    if s.chloramine < 0 || s.chloramine > 2 { ok = false }
+    ok
+}
+
+priv fn m4_decomp_actions(_m: M4DecompModel, s: M4DecompState, mut out: Vec<M4DecompAct>) {
+    if s.termite >= 2 && s.wood >= 4 { out.push(M4DecompAct.TermiteFeed) }
+    if s.fungus >= 2 && s.wood >= 4 { out.push(M4DecompAct.FungusDigest) }
+    if s.fungus >= 4 && s.spore == 0 { out.push(M4DecompAct.EmitSpore) }
+    if s.spore >= 2 { out.push(M4DecompAct.SporeRecycle) }
+    if s.chloramine >= 1 && (s.termite > 0 || s.fungus > 0) { out.push(M4DecompAct.ChloramineKill) }
+    out.push(M4DecompAct.Tick)
+}
+
+priv fn m4_decomp_step(m: M4DecompModel, s: M4DecompState, a: M4DecompAct) -> Option<M4DecompState> {
+    match (a) {
+        M4DecompAct.Tick => Option.Some(s),
+        M4DecompAct.TermiteFeed => {
+            if s.termite >= 2 && s.wood >= 4 {
+                match (m.bug) {
+                    M4DecompBug.Sound => Option.Some(M4DecompState {
+                        wood: s.wood - 4,
+                        fungus: s.fungus,
+                        spore: s.spore,
+                        termite: s.termite + 2,
+                        soil: s.soil + 1,
+                        ash: s.ash,
+                        co2: s.co2 + 1,
+                        chloramine: s.chloramine,
+                    }),
+                    M4DecompBug.TermiteMassInflation => Option.Some(M4DecompState {
+                        wood: s.wood - 4,
+                        fungus: s.fungus,
+                        spore: s.spore,
+                        termite: s.termite + 3,
+                        soil: s.soil + 2,
+                        ash: s.ash,
+                        co2: s.co2,
+                        chloramine: s.chloramine,
+                    }),
+                }
+            } else {
+                Option.None
+            }
+        },
+        M4DecompAct.FungusDigest => {
+            if s.fungus >= 2 && s.wood >= 4 {
+                Option.Some(M4DecompState {
+                    wood: s.wood - 4,
+                    fungus: s.fungus + 2,
+                    spore: s.spore,
+                    termite: s.termite,
+                    soil: s.soil + 2,
+                    ash: s.ash,
+                    co2: s.co2,
+                    chloramine: s.chloramine,
+                })
+            } else {
+                Option.None
+            }
+        },
+        M4DecompAct.EmitSpore => {
+            if s.fungus >= 4 && s.spore == 0 {
+                Option.Some(M4DecompState {
+                    wood: s.wood,
+                    fungus: s.fungus - 2,
+                    spore: s.spore + 2,
+                    termite: s.termite,
+                    soil: s.soil,
+                    ash: s.ash,
+                    co2: s.co2,
+                    chloramine: s.chloramine,
+                })
+            } else {
+                Option.None
+            }
+        },
+        M4DecompAct.SporeRecycle => {
+            if s.spore >= 2 {
+                Option.Some(M4DecompState {
+                    wood: s.wood,
+                    fungus: s.fungus,
+                    spore: s.spore - 2,
+                    termite: s.termite,
+                    soil: s.soil + 2,
+                    ash: s.ash,
+                    co2: s.co2,
+                    chloramine: s.chloramine,
+                })
+            } else {
+                Option.None
+            }
+        },
+        M4DecompAct.ChloramineKill => {
+            if s.chloramine >= 1 && (s.termite > 0 || s.fungus > 0) {
+                if s.termite > 0 {
+                    let total: i32 = s.termite
+                    Option.Some(M4DecompState {
+                        wood: s.wood,
+                        fungus: s.fungus,
+                        spore: s.spore,
+                        termite: 0,
+                        soil: s.soil + total - total / 2,
+                        ash: s.ash + total / 2,
+                        co2: s.co2,
+                        chloramine: s.chloramine - 1,
+                    })
+                } else {
+                    let total: i32 = s.fungus
+                    Option.Some(M4DecompState {
+                        wood: s.wood,
+                        fungus: 0,
+                        spore: s.spore,
+                        termite: s.termite,
+                        soil: s.soil + total - total / 2,
+                        ash: s.ash + total / 2,
+                        co2: s.co2,
+                        chloramine: s.chloramine - 1,
+                    })
+                }
+            } else {
+                Option.None
+            }
+        },
+    }
+}
+
+impl verify.Model<M4DecompState, M4DecompAct> for M4DecompModel {
+    fn init(_m: Self, mut out: Vec<M4DecompState>) { out.push(M4DecompState {}) }
+    fn actions(m: Self, s: M4DecompState, mut out: Vec<M4DecompAct>) { m4_decomp_actions(m, s, mut out) }
+    fn step(m: Self, s: M4DecompState, a: M4DecompAct) -> Option<M4DecompState> { m4_decomp_step(m, s, a) }
+    fn check(_m: Self, s: M4DecompState, mut broken: Vec<verify.FailureId>) {
+        if m4_decomp_mass(s) != M4_DECOMP_MASS0 {
+            broken.push(verify.FailureId.invariant("mass", verify.FailureKind.Custom("biomass_inflation")))
+        }
+        if !m4_decomp_in_bounds(s) {
+            broken.push(verify.FailureId.invariant("bounds", verify.FailureKind.Custom("out_of_bounds")))
+        }
+    }
+}
+
+impl verify.Named<M4DecompAct> for M4DecompModel {
+    fn action_name(_m: Self, a: M4DecompAct) -> str {
+        match (a) {
+            M4DecompAct.TermiteFeed => "termite_feed",
+            M4DecompAct.FungusDigest => "fungus_digest",
+            M4DecompAct.EmitSpore => "emit_spore",
+            M4DecompAct.SporeRecycle => "spore_recycle",
+            M4DecompAct.ChloramineKill => "chloramine_kill",
+            M4DecompAct.Tick => "tick",
+        }
+    }
+}
+
+test "m4 decomp sound exploration proves with bounded reachable space" {
+    let model = M4DecompModel { bug: M4DecompBug.Sound }
+    let sp = verify.spec<M4DecompModel, M4DecompState, M4DecompAct>(model)
+    let found = sp.try_explore(.{ name: "m4_decomp", deadlock: true })
+    assert found.verdict is verify.Proof.Proved { .. }
+    let n: u64 = found.space.states_len()
+    assert n == 150u64
+    assert n < 2000u64
+    assert found.space.is_exhausted()
+    let missing_tick: u64 = 0
+    for i in 0..n {
+        match (found.space.get_cloned(i)) {
+            Option.Some(s) => {
+                let acts: Vec<M4DecompAct> = []
+                verify.Model.actions(model, s, mut acts)
+                if !acts.contains(M4DecompAct.Tick) { missing_tick += 1 }
+                if acts.len() == 0u64 { missing_tick += 1 }
+            },
+            Option.None => { missing_tick += 1 },
+        }
+    }
+    assert missing_tick == 0u64
+}
+
+test "m4 decomp conserves mass 24 across every reachable state" {
+    let model = M4DecompModel { bug: M4DecompBug.Sound }
+    let found = verify.spec<M4DecompModel, M4DecompState, M4DecompAct>(model).try_explore(.{ name: "m4_decomp_mass", deadlock: true })
+    assert found.verdict is verify.Proof.Proved { .. }
+    assert M4_DECOMP_MASS0 == 24
+    let n: u64 = found.space.states_len()
+    assert n == 150u64
+    let checked: u64 = 0
+    let steps: u64 = 0
+    let bad_mass: u64 = 0
+    let bad_bounds: u64 = 0
+    let bad_steps: u64 = 0
+    let broken: Vec<verify.FailureId> = []
+    for i in 0..n {
+        match (found.space.get_cloned(i)) {
+            Option.Some(s) => {
+                checked += 1
+                let m: i32 = m4_decomp_mass(s)
+                if m != 24 || m != M4_DECOMP_MASS0 { bad_mass += 1 }
+                if !m4_decomp_in_bounds(s) { bad_bounds += 1 }
+                verify.Model.check(model, s, mut broken)
+                let acts: Vec<M4DecompAct> = []
+                verify.Model.actions(model, s, mut acts)
+                for j in 0..acts.len() {
+                    match (m4_decomp_step(model, s, acts[j])) {
+                        Option.Some(next) => {
+                            steps += 1
+                            if m4_decomp_mass(next) != M4_DECOMP_MASS0 { bad_mass += 1 }
+                        },
+                        Option.None => { bad_steps += 1 },
+                    }
+                }
+            },
+            Option.None => { bad_mass += 1 },
+        }
+    }
+    assert checked == n
+    assert steps > 0u64
+    assert bad_mass == 0u64
+    assert bad_bounds == 0u64
+    assert bad_steps == 0u64
+    assert broken.len() == 0u64
+}
+
+test "m4 decomp has no spontaneous generation and guards spore actions" {
+    let model = M4DecompModel { bug: M4DecompBug.Sound }
+    let init_state = M4DecompState {}
+    let low_fungus = M4DecompState { wood: 12, fungus: 2, spore: 0, termite: 0, soil: 10, ash: 0, co2: 0, chloramine: 0 }
+    let spore_present = M4DecompState { wood: 10, fungus: 4, spore: 2, termite: 2, soil: 6, ash: 0, co2: 0, chloramine: 0 }
+    let expected_emit = M4DecompState { wood: 12, fungus: 2, spore: 2, termite: 4, soil: 4, ash: 0, co2: 0, chloramine: 2 }
+    let emitted = m4_decomp_step(model, init_state, M4DecompAct.EmitSpore)
+    assert emitted is Option.Some(_)
+    assert emitted == Option.Some(expected_emit)
+    assert m4_decomp_mass(expected_emit) == M4_DECOMP_MASS0
+    assert expected_emit.fungus == init_state.fungus - 2
+    assert expected_emit.spore == init_state.spore + 2
+    assert m4_decomp_step(model, low_fungus, M4DecompAct.EmitSpore) is Option.None
+    assert m4_decomp_step(model, spore_present, M4DecompAct.EmitSpore) is Option.None
+    assert m4_decomp_step(model, init_state, M4DecompAct.SporeRecycle) is Option.None
+    let recycled = m4_decomp_step(model, spore_present, M4DecompAct.SporeRecycle)
+    let expected_recycle = M4DecompState { wood: 10, fungus: 4, spore: 0, termite: 2, soil: 8, ash: 0, co2: 0, chloramine: 0 }
+    assert recycled is Option.Some(_)
+    assert recycled == Option.Some(expected_recycle)
+    assert m4_decomp_mass(expected_recycle) == M4_DECOMP_MASS0
+    let low_actions: Vec<M4DecompAct> = []
+    verify.Model.actions(model, low_fungus, mut low_actions)
+    assert !low_actions.contains(M4DecompAct.EmitSpore)
+    assert !low_actions.contains(M4DecompAct.SporeRecycle)
+    let spore_actions: Vec<M4DecompAct> = []
+    verify.Model.actions(model, spore_present, mut spore_actions)
+    assert !spore_actions.contains(M4DecompAct.EmitSpore)
+    assert spore_actions.contains(M4DecompAct.SporeRecycle)
+    let init_actions: Vec<M4DecompAct> = []
+    verify.Model.actions(model, init_state, mut init_actions)
+    assert init_actions.contains(M4DecompAct.EmitSpore)
+    assert !init_actions.contains(M4DecompAct.SporeRecycle)
+}
+
+test "m4 decomp consumes finite wood and keeps soil ash co2 in bounds" {
+    let model = M4DecompModel { bug: M4DecompBug.Sound }
+    let found = verify.spec<M4DecompModel, M4DecompState, M4DecompAct>(model).try_explore(.{ name: "m4_decomp_resources", deadlock: true })
+    assert found.verdict is verify.Proof.Proved { .. }
+    let n: u64 = found.space.states_len()
+    let feeds: u64 = 0
+    let digests: u64 = 0
+    for i in 0..n {
+        match (found.space.get_cloned(i)) {
+            Option.Some(s) => {
+                assert s.soil >= 0 && s.soil <= 36
+                assert s.ash >= 0 && s.ash <= 24
+                assert s.co2 >= 0 && s.co2 <= 24
+                if s.termite >= 2 && s.wood >= 4 {
+                    feeds += 1
+                    match (m4_decomp_step(model, s, M4DecompAct.TermiteFeed)) {
+                        Option.Some(next) => {
+                            assert next.wood == s.wood - 4
+                            assert next.wood < s.wood
+                        },
+                        Option.None => { assert false },
+                    }
+                }
+                if s.fungus >= 2 && s.wood >= 4 {
+                    digests += 1
+                    match (m4_decomp_step(model, s, M4DecompAct.FungusDigest)) {
+                        Option.Some(next) => {
+                            assert next.wood == s.wood - 4
+                            assert next.wood < s.wood
+                        },
+                        Option.None => { assert false },
+                    }
+                }
+            },
+            Option.None => { assert false },
+        }
+    }
+    assert feeds > 0u64
+    assert digests > 0u64
+    let low_wood = M4DecompState { wood: 2, fungus: 5, spore: 0, termite: 5, soil: 12, ash: 0, co2: 0, chloramine: 0 }
+    assert m4_decomp_mass(low_wood) == M4_DECOMP_MASS0
+    assert m4_decomp_step(model, low_wood, M4DecompAct.TermiteFeed) is Option.None
+    assert m4_decomp_step(model, low_wood, M4DecompAct.FungusDigest) is Option.None
+    let low_actions: Vec<M4DecompAct> = []
+    verify.Model.actions(model, low_wood, mut low_actions)
+    assert !low_actions.contains(M4DecompAct.TermiteFeed)
+    assert !low_actions.contains(M4DecompAct.FungusDigest)
+    let wood_four = M4DecompState { wood: 4, fungus: 2, spore: 0, termite: 2, soil: 16, ash: 0, co2: 0, chloramine: 0 }
+    assert m4_decomp_mass(wood_four) == M4_DECOMP_MASS0
+    let fed_four = M4DecompState { wood: 0, fungus: 2, spore: 0, termite: 4, soil: 17, ash: 0, co2: 1, chloramine: 0 }
+    let digested_four = M4DecompState { wood: 0, fungus: 4, spore: 0, termite: 2, soil: 18, ash: 0, co2: 0, chloramine: 0 }
+    assert m4_decomp_step(model, wood_four, M4DecompAct.TermiteFeed) == Option.Some(fed_four)
+    assert m4_decomp_step(model, wood_four, M4DecompAct.FungusDigest) == Option.Some(digested_four)
+    assert m4_decomp_mass(fed_four) == M4_DECOMP_MASS0
+    assert m4_decomp_mass(digested_four) == M4_DECOMP_MASS0
+}
+
+test "m4 decomp chloramine kill returns living biomass to soil and ash" {
+    let model = M4DecompModel { bug: M4DecompBug.Sound }
+    let init_state = M4DecompState {}
+    let expected_kill = M4DecompState { wood: 12, fungus: 4, spore: 0, termite: 0, soil: 6, ash: 2, co2: 0, chloramine: 1 }
+    assert m4_decomp_step(model, init_state, M4DecompAct.ChloramineKill) == Option.Some(expected_kill)
+    assert expected_kill.chloramine == init_state.chloramine - 1
+    assert expected_kill.termite == 0
+    assert expected_kill.ash == init_state.termite / 2
+    assert expected_kill.soil == init_state.soil + init_state.termite - init_state.termite / 2
+    assert expected_kill.fungus == init_state.fungus
+    assert m4_decomp_mass(expected_kill) == M4_DECOMP_MASS0
+    let fungus_only = M4DecompState { wood: 10, fungus: 5, spore: 2, termite: 0, soil: 7, ash: 0, co2: 0, chloramine: 1 }
+    assert m4_decomp_mass(fungus_only) == M4_DECOMP_MASS0
+    let fungus_killed = M4DecompState { wood: 10, fungus: 0, spore: 2, termite: 0, soil: 10, ash: 2, co2: 0, chloramine: 0 }
+    assert m4_decomp_step(model, fungus_only, M4DecompAct.ChloramineKill) == Option.Some(fungus_killed)
+    assert m4_decomp_mass(fungus_killed) == M4_DECOMP_MASS0
+    assert fungus_killed.ash == 2 && fungus_killed.soil == 10
+    let no_chloramine = M4DecompState { wood: 12, fungus: 4, spore: 0, termite: 4, soil: 4, ash: 0, co2: 0, chloramine: 0 }
+    assert m4_decomp_mass(no_chloramine) == M4_DECOMP_MASS0
+    assert m4_decomp_step(model, no_chloramine, M4DecompAct.ChloramineKill) is Option.None
+    let no_life = M4DecompState { wood: 12, fungus: 0, spore: 0, termite: 0, soil: 11, ash: 1, co2: 0, chloramine: 1 }
+    assert m4_decomp_mass(no_life) == M4_DECOMP_MASS0
+    assert m4_decomp_step(model, no_life, M4DecompAct.ChloramineKill) is Option.None
+    let no_chloramine_actions: Vec<M4DecompAct> = []
+    verify.Model.actions(model, no_chloramine, mut no_chloramine_actions)
+    assert !no_chloramine_actions.contains(M4DecompAct.ChloramineKill)
+    let no_life_actions: Vec<M4DecompAct> = []
+    verify.Model.actions(model, no_life, mut no_life_actions)
+    assert !no_life_actions.contains(M4DecompAct.ChloramineKill)
+    let exhausted = M4DecompState { wood: 8, fungus: 0, spore: 0, termite: 0, soil: 11, ash: 4, co2: 1, chloramine: 0 }
+    assert m4_decomp_mass(exhausted) == M4_DECOMP_MASS0
+    assert m4_decomp_in_bounds(exhausted)
+    let exhausted_actions: Vec<M4DecompAct> = []
+    verify.Model.actions(model, exhausted, mut exhausted_actions)
+    assert exhausted_actions.len() == 1u64
+    assert exhausted_actions[0] == M4DecompAct.Tick
+    assert m4_decomp_step(model, exhausted, M4DecompAct.TermiteFeed) is Option.None
+    assert m4_decomp_step(model, exhausted, M4DecompAct.FungusDigest) is Option.None
+    assert m4_decomp_step(model, exhausted, M4DecompAct.EmitSpore) is Option.None
+    assert m4_decomp_step(model, exhausted, M4DecompAct.SporeRecycle) is Option.None
+    assert m4_decomp_step(model, exhausted, M4DecompAct.ChloramineKill) is Option.None
+    assert m4_decomp_step(model, exhausted, M4DecompAct.Tick) == Option.Some(exhausted)
+    let found = verify.spec<M4DecompModel, M4DecompState, M4DecompAct>(model).try_explore(.{ name: "m4_decomp_death", deadlock: true })
+    assert found.verdict is verify.Proof.Proved { .. }
+    let exhausted_reachable: u64 = 0
+    for i in 0..found.space.states_len() {
+        match (found.space.get_cloned(i)) {
+            Option.Some(s) => {
+                let acts: Vec<M4DecompAct> = []
+                verify.Model.actions(model, s, mut acts)
+                if acts.len() == 1u64 && acts[0] == M4DecompAct.Tick { exhausted_reachable += 1 }
+            },
+            Option.None => {},
+        }
+    }
+    assert exhausted_reachable == 30u64
+}
+
+test "m4 decomp witness path steps termite feed digest spore and kill" {
+    let model = M4DecompModel { bug: M4DecompBug.Sound }
+    let s0 = M4DecompState {}
+    let s1 = M4DecompState { wood: 8, fungus: 4, spore: 0, termite: 6, soil: 5, ash: 0, co2: 1, chloramine: 2 }
+    let s2 = M4DecompState { wood: 4, fungus: 6, spore: 0, termite: 6, soil: 7, ash: 0, co2: 1, chloramine: 2 }
+    let s3 = M4DecompState { wood: 4, fungus: 4, spore: 2, termite: 6, soil: 7, ash: 0, co2: 1, chloramine: 2 }
+    let s4 = M4DecompState { wood: 4, fungus: 4, spore: 0, termite: 6, soil: 9, ash: 0, co2: 1, chloramine: 2 }
+    let s5 = M4DecompState { wood: 4, fungus: 4, spore: 0, termite: 0, soil: 12, ash: 3, co2: 1, chloramine: 1 }
+    let killed_init = M4DecompState { wood: 12, fungus: 4, spore: 0, termite: 0, soil: 6, ash: 2, co2: 0, chloramine: 1 }
+    assert m4_decomp_step(model, s0, M4DecompAct.TermiteFeed) == Option.Some(s1)
+    assert m4_decomp_step(model, s1, M4DecompAct.FungusDigest) == Option.Some(s2)
+    assert m4_decomp_step(model, s2, M4DecompAct.EmitSpore) == Option.Some(s3)
+    assert m4_decomp_step(model, s3, M4DecompAct.SporeRecycle) == Option.Some(s4)
+    assert m4_decomp_step(model, s4, M4DecompAct.ChloramineKill) == Option.Some(s5)
+    assert s0.wood == 12 && s1.wood == 8 && s0.termite == 4 && s1.termite == 6 && s0.soil == 4 && s1.soil == 5 && s0.co2 == 0 && s1.co2 == 1
+    assert m4_decomp_step(model, s0, M4DecompAct.ChloramineKill) == Option.Some(killed_init)
+    assert killed_init.ash == 2 && killed_init.soil == 6
+    assert m4_decomp_step(model, s0, M4DecompAct.Tick) == Option.Some(s0)
+    assert m4_decomp_step(model, s5, M4DecompAct.Tick) == Option.Some(s5)
+    assert m4_decomp_mass(s0) == M4_DECOMP_MASS0
+    assert m4_decomp_mass(s1) == M4_DECOMP_MASS0
+    assert m4_decomp_mass(s2) == M4_DECOMP_MASS0
+    assert m4_decomp_mass(s3) == M4_DECOMP_MASS0
+    assert m4_decomp_mass(s4) == M4_DECOMP_MASS0
+    assert m4_decomp_mass(s5) == M4_DECOMP_MASS0
+    assert m4_decomp_mass(killed_init) == M4_DECOMP_MASS0
+}
+
+test "m4 decomp planted TermiteMassInflation breaks mass invariant" {
+    let model = M4DecompModel { bug: M4DecompBug.TermiteMassInflation }
+    let init_state = M4DecompState {}
+    let expected_inflated = M4DecompState { wood: 8, fungus: 4, spore: 0, termite: 7, soil: 6, ash: 0, co2: 0, chloramine: 2 }
+    let inflated = m4_decomp_step(model, init_state, M4DecompAct.TermiteFeed)
+    assert inflated == Option.Some(expected_inflated)
+    assert m4_decomp_mass(expected_inflated) == M4_DECOMP_MASS0 + 1
+    assert m4_decomp_in_bounds(expected_inflated)
+    let broken: Vec<verify.FailureId> = []
+    verify.Model.check(model, expected_inflated, mut broken)
+    assert broken.len() == 1u64
+    assert broken[0] == verify.FailureId.invariant("mass", verify.FailureKind.Custom("biomass_inflation"))
+    let found = verify.spec<M4DecompModel, M4DecompState, M4DecompAct>(model).try_explore(.{ name: "m4_decomp_bug", deadlock: true })
+    let verdict = found.verdict
+    verdict.clone().assert_violated()
+    let proof = verdict
+    let caught = verify.breaks("termite_mass_inflation", proof.clone(), op: Option.Some("mass"), kind: Option.Some(verify.FailureKind.Custom("biomass_inflation")))
+    assert caught is verify.BreakVerdict.Caught { .. }
+    let caught_again = verify.breaks("termite_mass_inflation", proof, op: Option.Some("mass"), kind: Option.Some(verify.FailureKind.Custom("biomass_inflation")))
+    assert caught_again is verify.BreakVerdict.Caught { .. }
+    verify.assert_all_break([caught, caught_again])
+}
+
+test "m4 plant temporal law is load-bearing and non-vacuous" {
+    let pm: M4PlantModel = M4PlantModel { bug: M4PlantBug.Sound }
+    let sp = verify.spec<M4PlantModel, M4PlantState, M4PlantAct>(pm)
+    let found = sp.try_explore(.{ name: "m4_plant", deadlock: true })
+    assert found.verdict is verify.Proof.Proved { .. }
+    let laws: [M4PlantAct; 7] = [
+        M4PlantAct.Germinate,
+        M4PlantAct.GrowStem,
+        M4PlantAct.GrowLeaf,
+        M4PlantAct.SpreadVineMoss,
+        M4PlantAct.HeatOrChloramineDeath,
+        M4PlantAct.SpontaneousGen,
+        M4PlantAct.Tick,
+    ]
+    for i in 0..7u64 {
+        let a: M4PlantAct = laws[i]
+        let mapped: bool = match verify.Temporal.law(pm, a) {
+            .Some(law) => law == M4PlantLaw.Photo,
+            .None => false,
+        }
+        let should: bool = a == M4PlantAct.GrowStem || a == M4PlantAct.GrowLeaf
+        assert mapped == should
+    }
+    assert verify.Temporal.law_bit(pm, M4PlantLaw.Photo) == 0u8
+    let props: Vec<verify.Property<M4PlantPred>> = []
+    let fair: Vec<verify.Fairness<M4PlantLaw>> = []
+    verify.Temporal.properties(pm, mut props, mut fair)
+    assert props.len() == 1u64
+    assert fair.len() == 1u64
+    let live_wf: verify.Proof<M4PlantAct> = sp.try_liveness(found.space.clone(), .{ name: "m4_plant_wf" })
+    assert live_wf is verify.Proof.Proved { .. }
+    let no_fair: Vec<verify.Fairness<M4PlantLaw>> = []
+    let live_free: verify.Proof<M4PlantAct> = sp.try_liveness_of(found.space.clone(), props.clone(), no_fair, .{ name: "m4_plant_free" })
+    assert live_free is verify.Proof.Violated { .. }
+    if live_free is verify.Proof.Violated { id, .. } {
+        assert id.op == "<>[]"
+        assert id.kind == verify.FailureKind.Liveness
+    } else {
+        assert false
+    }
+    let live_wf2: verify.Proof<M4PlantAct> = sp.try_liveness_of(found.space.clone(), props, fair, .{ name: "m4_plant_wf2" })
+    assert live_wf2 is verify.Proof.Proved { .. }
+}
+
+test "m4 all three planted mutants caught by one break gate" {
+    let plant_a = verify.spec<M4PlantModel, M4PlantState, M4PlantAct>(M4PlantModel { bug: M4PlantBug.SpontaneousGen })
+        .try_explore(.{ name: "m4_plant_mut", deadlock: true })
+        .verdict
+    let plant_c = verify.spec<M4PlantModel, M4PlantState, M4PlantAct>(M4PlantModel { bug: M4PlantBug.DeathLeak })
+        .try_explore(.{ name: "m4_plant_mut", deadlock: true })
+        .verdict
+    let decomp_b = verify.spec<M4DecompModel, M4DecompState, M4DecompAct>(M4DecompModel { bug: M4DecompBug.TermiteMassInflation })
+        .try_explore(.{ name: "m4_decomp_mut", deadlock: true })
+        .verdict
+    plant_a.clone().assert_violated()
+    plant_c.clone().assert_violated()
+    decomp_b.clone().assert_violated()
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "spontaneous_gen",
+            plant_a.clone(),
+            op: Option.Some("spontaneous"),
+            kind: Option.Some(verify.FailureKind.Custom("no_parent_birth")),
+        ),
+        verify.breaks(
+            "termite_mass_inflation",
+            decomp_b.clone(),
+            op: Option.Some("mass"),
+            kind: Option.Some(verify.FailureKind.Custom("biomass_inflation")),
+        ),
+        verify.breaks(
+            "death_leak",
+            plant_c.clone(),
+            op: Option.Some("decay"),
+            kind: Option.Some(verify.FailureKind.Custom("biomass_leaked")),
+        ),
+    ]
+    assert checks.len() == 3u64
+    verify.assert_all_break(checks)
+    assert verify.all_break(checks) == Result.Ok(3u64)
+    let wrong_a = verify.breaks("wrong_pin", plant_a, op: Option.Some("wrong"), kind: Option.Some(verify.FailureKind.Custom("no_parent_birth")))
+    assert wrong_a is verify.BreakVerdict.WrongFailure { .. }
+    assert !(wrong_a is verify.BreakVerdict.Caught { .. })
+    let wrong_b = verify.breaks("wrong_pin", decomp_b, op: Option.Some("mass"), kind: Option.Some(verify.FailureKind.Custom("mass_conservation")))
+    assert wrong_b is verify.BreakVerdict.WrongFailure { .. }
+    let wrong_c = verify.breaks("wrong_pin", plant_c, op: Option.Some("decay"), kind: Option.Some(verify.FailureKind.Custom("out_of_bounds")))
+    assert wrong_c is verify.BreakVerdict.WrongFailure { .. }
+}
+

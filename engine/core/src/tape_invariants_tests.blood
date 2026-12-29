@@ -1,0 +1,1162 @@
+namespace alchemy_core
+
+// ============================================================================
+// Blood-Native std.Tape & verify.property Invariant Suite
+// Properties 1-5: Phase Ladders, Coordinates, Brush/Swap, Replay, @budget(0)
+// ============================================================================
+
+// --- PROPERTIES 1 & 2: Phase Ladders & Refinement Coordinate Bijections ---
+
+// Tape properties 1 and 2 for the alchemy_core arena.
+// Helper names are prefixed t1_/t2_ so nothing collides with foundation_tests.blood.
+
+// ---------------------------------------------------------------------------
+// Property 1: 121-material phase-ladder acyclicity and threshold monotonicity
+// ---------------------------------------------------------------------------
+
+priv fn t1_high_thr(id: u8) -> i32 {
+    let melt: i32 = mat_t_melt(id)
+    if melt > 0i32 {
+        melt
+    } else {
+        mat_t_boil(id)
+    }
+}
+
+priv fn t1_phase_step(id: u8, temp: i32) -> u8 {
+    let freeze: i32 = mat_t_freeze(id)
+    let low: u8 = mat_phase_low(id)
+    if freeze > 0i32 && temp < freeze && low != 0u8 {
+        return low
+    }
+    let high_thr: i32 = t1_high_thr(id)
+    let high: u8 = mat_phase_high(id)
+    if high_thr > 0i32 && temp > high_thr && high != 0u8 {
+        return high
+    }
+    id
+}
+
+// Follows t1_phase_step from `start` at a fixed temperature. Returns true when
+// the ladder reaches a fixed point within `max_steps` edges, else false on bounce-back
+// (a two-cycle) or if it fails to converge within the budget.
+priv fn t1_reaches_fixed_point(start: u8, temp: i32, max_steps: u64) -> bool {
+    let cur: u8 = start
+    let prev: u8 = 0xFFu8
+    let steps: u64 = 0u64
+    while steps <= max_steps {
+        let nxt: u8 = t1_phase_step(cur, temp)
+        if nxt == cur {
+            return true
+        }
+        if nxt == prev {
+            return false
+        }
+        prev = cur
+        cur = nxt
+        steps = steps + 1u64
+    }
+    false
+}
+
+// Strict hysteresis gap on every inverse phase edge:
+// - freeze edge id -> low has high_thr(low) > freeze(id)
+// - direct reverse edge id -> high (where low(high) == id) has 0 < freeze(high) < high_thr(id).
+priv fn t1_hysteresis_ok(id: u8) -> bool {
+    let freeze: i32 = mat_t_freeze(id)
+    let low: u8 = mat_phase_low(id)
+    if low != 0u8 {
+        if t1_high_thr(low) <= freeze {
+            return false
+        }
+    }
+    let high: u8 = mat_phase_high(id)
+    if high != 0u8 && mat_phase_low(high) == id {
+        let high_freeze: i32 = mat_t_freeze(high)
+        if high_freeze <= 0i32 || high_freeze >= t1_high_thr(id) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn t1_acyclic_ok(id: u8, temp: i32) -> bool {
+    t1_reaches_fixed_point(id, temp, 4u64) && t1_hysteresis_ok(id)
+}
+
+// Threshold ordering, range, and latent-heat positivity for one material.
+priv fn t1_thr_ok(id: u8) -> bool {
+    let freeze: i32 = mat_t_freeze(id)
+    let melt: i32 = mat_t_melt(id)
+    let boil: i32 = mat_t_boil(id)
+    let high_thr: i32 = t1_high_thr(id)
+    let low: u8 = mat_phase_low(id)
+    let high: u8 = mat_phase_high(id)
+    let latent: i32 = mat_latent_heat(id)
+    if freeze > 0i32 && high_thr > 0i32 {
+        if freeze > high_thr {
+            return false
+        }
+    }
+    if melt > 0i32 && boil > 0i32 {
+        if melt >= boil {
+            return false
+        }
+    }
+    if freeze > 0i32 {
+        if freeze < MIN_TEMP || freeze > MAX_TEMP {
+            return false
+        }
+    }
+    if melt > 0i32 {
+        if melt < MIN_TEMP || melt > MAX_TEMP {
+            return false
+        }
+    }
+    if boil > 0i32 {
+        if boil < MIN_TEMP || boil > MAX_TEMP {
+            return false
+        }
+    }
+    if latent < 0i32 {
+        return false
+    }
+    if low == 0u8 && high == 0u8 {
+        if latent != 0i32 {
+            return false
+        }
+    } else {
+        if latent <= 0i32 {
+            return false
+        }
+    }
+    true
+}
+
+// Exact strict boundary dispatch for one material.
+priv fn t1_boundary_ok(id: u8) -> bool {
+    let freeze: i32 = mat_t_freeze(id)
+    let high_thr: i32 = t1_high_thr(id)
+    let low: u8 = mat_phase_low(id)
+    let high: u8 = mat_phase_high(id)
+    if freeze > 0i32 {
+        if t1_phase_step(id, freeze - 1i32) != low {
+            return false
+        }
+        if t1_phase_step(id, freeze) != id {
+            return false
+        }
+    } else {
+        if t1_phase_step(id, MIN_TEMP) != id {
+            return false
+        }
+    }
+    if high_thr > 0i32 {
+        if t1_phase_step(id, high_thr) != id {
+            return false
+        }
+        if t1_phase_step(id, high_thr + 1i32) != high {
+            return false
+        }
+    } else {
+        if t1_phase_step(id, MAX_TEMP) != id {
+            return false
+        }
+    }
+    true
+}
+
+// For temp1 <= temp2 the ladder never moves downward as temperature rises:
+// a low phase at temp2 implies low at temp1, and a high phase at temp1 implies high at temp2.
+priv fn t1_monotone_ok(id: u8, temp1: i32, temp2: i32) -> bool {
+    if temp1 > temp2 {
+        return true
+    }
+    let r1: u8 = t1_phase_step(id, temp1)
+    let r2: u8 = t1_phase_step(id, temp2)
+    let low: u8 = mat_phase_low(id)
+    let high: u8 = mat_phase_high(id)
+    if low != 0u8 && r2 == low && r1 != low {
+        return false
+    }
+    if high != 0u8 && r1 == high && r2 != high {
+        return false
+    }
+    true
+}
+
+priv fn t1_alloy_ok(origin: u8) -> bool {
+    let melt: i32 = alloy_melt_temp(origin)
+    let freeze: i32 = alloy_freeze_temp(origin)
+    if melt > 0i32 {
+        freeze > 0i32 && freeze < melt
+    } else {
+        true
+    }
+}
+
+test "tape property 1: 121-material phase-ladder acyclicity and threshold monotonicity" (seed: u64, mut t: std.Tape) {
+    let probe_id: u8 = (seed % 121u64).to_u8()
+    let probe_temp: i32 = MIN_TEMP + (seed % 79951u64).to_i32()
+    assert t1_reaches_fixed_point(probe_id, probe_temp, 4u64)
+    assert t1_hysteresis_ok(probe_id)
+    assert t1_thr_ok(probe_id)
+    assert t1_boundary_ok(probe_id)
+
+    for _i in 0..12u64 {
+        let id: u8 = t.uint_span(0u64, 120u64).to_u8()
+        let temp: i32 = t.uint_span(50u64, 80000u64).to_i32()
+        assert t1_acyclic_ok(id, temp)
+    }
+
+    for _i in 0..8u64 {
+        let id: u8 = t.uint_span(0u64, 120u64).to_u8()
+        let freeze: i32 = mat_t_freeze(id)
+        let melt: i32 = mat_t_melt(id)
+        let boil: i32 = mat_t_boil(id)
+        let thr: i32 = if freeze > 0i32 {
+            freeze
+        } else {
+            if melt > 0i32 {
+                melt
+            } else {
+                boil
+            }
+        }
+        if thr > 0i32 {
+            let pick: u64 = t.uint_span(0u64, 2u64)
+            let delta: i32 = if pick == 0u64 {
+                -1i32
+            } else {
+                if pick == 1u64 {
+                    0i32
+                } else {
+                    1i32
+                }
+            }
+            let probe: i32 = thr + delta
+            assert t1_reaches_fixed_point(id, probe, 4u64)
+            assert t1_hysteresis_ok(id)
+        }
+    }
+
+    for _i in 0..16u64 {
+        let id: u8 = t.uint_span(0u64, 120u64).to_u8()
+        let temp1: i32 = t.uint_span(50u64, 80000u64).to_i32()
+        let temp2: i32 = t.uint_span(50u64, 80000u64).to_i32()
+        if temp1 > temp2 {
+            let tmp: i32 = temp1
+            temp1 = temp2
+            temp2 = tmp
+        }
+        assert t1_thr_ok(id)
+        assert t1_boundary_ok(id)
+        assert t1_monotone_ok(id, temp1, temp2)
+    }
+
+    for _i in 0..16u64 {
+        let origin: u8 = t.uint_span(0u64, 120u64).to_u8()
+        assert t1_alloy_ok(origin)
+    }
+
+    for i in 0..121u64 {
+        let id: u8 = i.to_u8()
+        assert t1_reaches_fixed_point(id, MIN_TEMP, 4u64)
+        assert t1_reaches_fixed_point(id, MAX_TEMP, 4u64)
+        assert t1_hysteresis_ok(id)
+        assert t1_thr_ok(id)
+        assert t1_boundary_ok(id)
+        assert t1_alloy_ok(id)
+
+        let freeze: i32 = mat_t_freeze(id)
+        if freeze > 0i32 {
+            assert t1_reaches_fixed_point(id, freeze - 1i32, 4u64)
+            assert t1_reaches_fixed_point(id, freeze, 4u64)
+            assert t1_reaches_fixed_point(id, freeze + 1i32, 4u64)
+        }
+
+        let melt: i32 = mat_t_melt(id)
+        if melt > 0i32 {
+            assert t1_reaches_fixed_point(id, melt - 1i32, 4u64)
+            assert t1_reaches_fixed_point(id, melt, 4u64)
+            assert t1_reaches_fixed_point(id, melt + 1i32, 4u64)
+        }
+
+        let boil: i32 = mat_t_boil(id)
+        if boil > 0i32 {
+            assert t1_reaches_fixed_point(id, boil - 1i32, 4u64)
+            assert t1_reaches_fixed_point(id, boil, 4u64)
+            assert t1_reaches_fixed_point(id, boil + 1i32, 4u64)
+        }
+    }
+}
+
+test "verify property 1: phase-ladder acyclicity and threshold monotonicity" {
+    verify.property(verify.TrialOptions { seed: 101u64, trials: 300u64, name: "t1_phase_ladder" }) { mut t =>
+        let id: u8 = t.uint_span(0u64, 120u64).to_u8()
+        let origin: u8 = t.uint_span(0u64, 120u64).to_u8()
+        let temp1: i32 = t.uint_span(50u64, 80000u64).to_i32()
+        let temp2: i32 = t.uint_span(50u64, 80000u64).to_i32()
+        if temp1 > temp2 {
+            let tmp: i32 = temp1
+            temp1 = temp2
+            temp2 = tmp
+        }
+        t1_acyclic_ok(id, temp1) && t1_acyclic_ok(id, temp2) && t1_thr_ok(id) && t1_boundary_ok(id) && t1_monotone_ok(id, temp1, temp2) && t1_alloy_ok(origin)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property 2: refinement coordinate bijections
+// ---------------------------------------------------------------------------
+
+priv fn t2_in_bounds_ok(x: i32, y: i32) -> bool {
+    let inside: bool = x >= 0i32 && x < 512i32 && y >= 0i32 && y < 320i32
+    in_bounds(x, y) == inside
+}
+
+priv fn t2_refinement_ok(x0: u64, y0: u64) -> bool {
+    let i0: u64 = cell_idx(x0, y0)
+    let cx: u64 = x0 / CHUNK
+    let cy: u64 = y0 / CHUNK
+    let ci: u64 = chunk_idx(cx, cy)
+    let bx: u64 = x0 / COARSE
+    let by: u64 = y0 / COARSE
+    let bi: u64 = coarse_idx(bx, by)
+    let ratio: u64 = CHUNK / COARSE
+    let a: bool = in_bounds(x0.to_i32(), y0.to_i32())
+    let b: bool = i0 < N && i0 % W == x0 && i0 / W == y0
+    let c: bool = cx < CHW && cy < CHH && ci < CHN && ci % CHW == cx && ci / CHW == cy
+    let d: bool = bx < CW && by < CH && bi < CN && bi % CW == bx && bi / CW == by
+    let e: bool = cx == bx / ratio && cy == by / ratio
+    let f: bool = ci == cy * CHW + cx && bi == by * CW + bx
+    a && b && c && d && e && f
+}
+
+priv fn t2_injective_ok(x0: u64, y0: u64, x1: u64, y1: u64) -> bool {
+    let cx0: u64 = x0 / CHUNK
+    let cy0: u64 = y0 / CHUNK
+    let cx1: u64 = x1 / CHUNK
+    let cy1: u64 = y1 / CHUNK
+    let bx0: u64 = x0 / COARSE
+    let by0: u64 = y0 / COARSE
+    let bx1: u64 = x1 / COARSE
+    let by1: u64 = y1 / COARSE
+    let same_cell: bool = (x0 == x1 && y0 == y1) == (cell_idx(x0, y0) == cell_idx(x1, y1))
+    let same_chunk: bool = (cx0 == cx1 && cy0 == cy1) == (chunk_idx(cx0, cy0) == chunk_idx(cx1, cy1))
+    let same_coarse: bool = (bx0 == bx1 && by0 == by1) == (coarse_idx(bx0, by0) == coarse_idx(bx1, by1))
+    let lex_lt: bool = ((y0 < y1) || (y0 == y1 && x0 < x1)) == (cell_idx(x0, y0) < cell_idx(x1, y1))
+    same_cell && same_chunk && same_coarse && lex_lt
+}
+
+test "tape property 2: refinement coordinate bijections across random (x, y) pairs" (seed: u64, mut t: std.Tape) {
+    let sx: u64 = seed % W
+    let sy: u64 = (seed / W) % H
+    assert t2_refinement_ok(sx, sy)
+
+    for _i in 0..24u64 {
+        let x0: u64 = t.uint_span(0u64, W - 1u64)
+        let y0: u64 = t.uint_span(0u64, H - 1u64)
+        let x1: u64 = t.uint_span(0u64, W - 1u64)
+        let y1: u64 = t.uint_span(0u64, H - 1u64)
+        assert t2_refinement_ok(x0, y0)
+        assert t2_refinement_ok(x1, y1)
+        assert t2_injective_ok(x0, y0, x1, y1)
+    }
+
+    for _i in 0..12u64 {
+        let px: i32 = t.int_span(-64i64, 575i64).to_i32()
+        let py: i32 = t.int_span(-64i64, 383i64).to_i32()
+        assert t2_in_bounds_ok(px, py)
+    }
+
+    assert t2_in_bounds_ok(-1i32, 0i32)
+    assert t2_in_bounds_ok(0i32, -1i32)
+    assert t2_in_bounds_ok(512i32, 0i32)
+    assert t2_in_bounds_ok(0i32, 320i32)
+    assert t2_in_bounds_ok(511i32, 319i32)
+    assert in_bounds(511i32, 319i32)
+    assert !in_bounds(-1i32, 0i32)
+    assert !in_bounds(0i32, -1i32)
+    assert !in_bounds(512i32, 0i32)
+    assert !in_bounds(0i32, 320i32)
+    assert !in_bounds(512i32, 319i32)
+    assert !in_bounds(511i32, 320i32)
+
+    assert t2_refinement_ok(0u64, 0u64)
+    assert t2_refinement_ok(W - 1u64, H - 1u64)
+    assert t2_refinement_ok(CHUNK - 1u64, CHUNK - 1u64)
+    assert t2_refinement_ok(CHUNK, CHUNK)
+}
+
+test "verify property 2: refinement coordinate bijections" {
+    verify.property(verify.TrialOptions { seed: 202u64, trials: 300u64, name: "t2_coord_bijection" }) { mut t =>
+        let x0: u64 = t.uint_span(0u64, W - 1u64)
+        let y0: u64 = t.uint_span(0u64, H - 1u64)
+        let x1: u64 = t.uint_span(0u64, W - 1u64)
+        let y1: u64 = t.uint_span(0u64, H - 1u64)
+        let px: i32 = t.int_span(-64i64, 575i64).to_i32()
+        let py: i32 = t.int_span(-64i64, 383i64).to_i32()
+        t2_refinement_ok(x0, y0) && t2_refinement_ok(x1, y1) && t2_injective_ok(x0, y0, x1, y1) && t2_in_bounds_ok(px, py)
+    }
+}
+
+
+// --- PROPERTIES 3 & 4: Brush/Swap Invariants & Deterministic Replay ---
+
+// Properties 3 & 4: world-level tape invariants and deterministic replay.
+// Concatenate inside `namespace alchemy_core` (no namespace line here).
+// Safe code only; helpers use T3_/t3_ and T4_/t4_ prefixes.
+
+// Property 3a: a random sequence of swap_cells operations is mass-exact.
+// Every swap only permutes the per-cell lanes, so total mass over the whole
+// world is invariant even across air/packet endpoints, while each touched cell
+// keeps sane mat/temp/enthalpy lanes and the inspect slots mirror the raw lanes.
+
+test "tape property 3a: random swap-only sequences conserve exact total mass and cell invariants" (seed: u64, mut t: std.Tape) {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    clear_world(mut c8, mut c32, mut f, mut s, seed)
+
+    let touched: Vec<u64> = Vec.new()
+    let count = t.uint_span(6u64, 12u64)
+    for _k in 0..count {
+        let x = t.uint_span(0u64, W - 1u64)
+        let y = t.uint_span(0u64, H - 1u64)
+        let mat = t.uint_span(0u64, 120u64).to_u8()
+        let variant = t.uint_span(0u64, 255u64).to_u8()
+        let temp = t.uint_span(0u64, 85000u64).to_i32()
+        place_cell(mut c8, mut c32, mut f, x, y, mat, variant, temp)
+        touched.push(cell_idx(x, y))
+    }
+
+    let mass0 = compute_total_mass(c8)
+
+    // Invalid endpoint (x0 == W) must be a complete no-op on the probe cell.
+    let probe_i = cell_idx(0u64, 0u64)
+    let probe_mat = get_mat(c8, probe_i)
+    let probe_temp = get_temp(c32, probe_i)
+    let probe_enth = get_enthalpy(c32, probe_i)
+    swap_cells(mut c8, mut c32, mut f, W, 0u64, 0u64, 0u64)
+    assert get_mat(c8, probe_i) == probe_mat
+    assert get_temp(c32, probe_i) == probe_temp
+    assert get_enthalpy(c32, probe_i) == probe_enth
+
+    let steps = t.uint_span(8u64, 16u64)
+    for _step in 0..steps {
+        let x0 = t.uint_span(0u64, W - 1u64)
+        let y0 = t.uint_span(0u64, H - 1u64)
+        let kind = t.uint_span(0u64, 7u64)
+        let x1: u64 = x0
+        let y1: u64 = y0
+        if kind == 0u64 {
+            x1 = x0
+            y1 = y0
+        } else if kind == 1u64 || kind == 2u64 {
+            let edge = t.uint_span(0u64, 3u64)
+            if edge == 0u64 {
+                x1 = 0u64
+                y1 = 0u64
+            } else if edge == 1u64 {
+                x1 = W - 1u64
+                y1 = 0u64
+            } else if edge == 2u64 {
+                x1 = 0u64
+                y1 = H - 1u64
+            } else {
+                x1 = W - 1u64
+                y1 = H - 1u64
+            }
+        } else {
+            x1 = t.uint_span(0u64, W - 1u64)
+            y1 = t.uint_span(0u64, H - 1u64)
+        }
+
+        let a = cell_idx(x0, y0)
+        let b = cell_idx(x1, y1)
+        let old_mat_a = get_mat(c8, a)
+        let old_mat_b = get_mat(c8, b)
+        let old_mass_a = get_mass(c8, a)
+        let old_mass_b = get_mass(c8, b)
+
+        swap_cells(mut c8, mut c32, mut f, x0, y0, x1, y1)
+
+        // Raw mat/mass pairing: exchanged for distinct cells, unchanged for a self swap.
+        if a == b {
+            assert get_mat(c8, a) == old_mat_a
+            assert get_mass(c8, a) == old_mass_a
+        } else {
+            assert get_mat(c8, a) == old_mat_b
+            assert get_mat(c8, b) == old_mat_a
+            assert get_mass(c8, a) == old_mass_b
+            assert get_mass(c8, b) == old_mass_a
+        }
+
+        touched.push(a)
+        touched.push(b)
+    }
+
+    assert compute_total_mass(c8) == mass0
+
+    let outv = Vec.filled(INSPECT_LEN, 0i32)
+    let out = outv.view_of_mut()
+    for k in 0..touched.len() {
+        let i = touched[k]
+        let x = (i % W).to_i32()
+        let y = (i / W).to_i32()
+        assert get_mat(c8, i) <= MAT_DRAIN
+        assert get_temp(c32, i) >= MIN_TEMP
+        assert get_temp(c32, i) <= MAX_TEMP
+        assert get_enthalpy(c32, i) >= 0i32
+        assert alchemy_inspect(c8, c32, f, x, y, mut out) == 1u32
+        assert out[0] == get_mat(c8, i).to_i32()
+        assert out[1] == get_variant(c8, i).to_i32()
+        assert out[2] == get_life(c8, i).to_i32()
+        assert out[3] == get_flags(c8, i).to_i32()
+        assert out[4] == get_mass(c8, i).to_i32()
+        assert out[8] == get_temp(c32, i)
+        assert out[9] == get_enthalpy(c32, i)
+        assert out[10] == get_store(c32, i)
+    }
+}
+
+// 6B: tape property tests 3B (mixed brush modes + swaps) and 3C (verify.property).
+
+priv fn t3_mixed_scan_ok(cells_u8: [u8], cells_i32: [i32]) -> bool {
+    let ok: bool = true
+    for i in 0..N {
+        let m: u8 = get_mat(cells_u8, i)
+        let temp: i32 = get_temp(cells_i32, i)
+        let h: i32 = get_enthalpy(cells_i32, i)
+        if m > MAT_DRAIN || temp < MIN_TEMP || temp > MAX_TEMP || h < 0i32 {
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn t3_brush_probe_ok(cells_u8: [u8], cells_i32: [i32], fields_i32: [i32], probes: [u64]) -> bool {
+    let outv = Vec.filled<i32>(INSPECT_LEN, 0i32)
+    let out = outv.view_of_mut()
+    let ok: bool = true
+    for pi in 0..probes.len() {
+        let k: u64 = probes[pi]
+        let x: i32 = (k % W).to_i32()
+        let y: i32 = (k / W).to_i32()
+        let r = alchemy_inspect(cells_u8, cells_i32, fields_i32, x, y, mut out)
+        let m: u8 = get_mat(cells_u8, k)
+        let temp: i32 = get_temp(cells_i32, k)
+        let h: i32 = get_enthalpy(cells_i32, k)
+        ok = ok && r == 1u32
+        ok = ok && out[0] == m.to_i32() && out[1] == get_variant(cells_u8, k).to_i32() && out[3] == get_flags(cells_u8, k).to_i32() && out[4] == get_mass(cells_u8, k).to_i32()
+        ok = ok && out[8] == temp && out[9] == h && out[10] == get_store(cells_i32, k)
+        ok = ok && m <= MAT_DRAIN && temp >= MIN_TEMP && temp <= MAX_TEMP && h >= 0i32
+    }
+    ok
+}
+
+test "tape property 3b: mixed brush modes and swap sequences preserve all cell invariants" (seed: u64, mut t: std.Tape) {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    clear_world(mut c8, mut c32, mut f, mut s, seed)
+    let probes = Vec.new<u64>()
+    let steps = t.uint_span(5u64, 9u64)
+    for _step in 0..steps {
+        let kind = t.uint_span(0u64, 2u64)
+        if kind == 1u64 {
+            let sx0 = t.uint_span(0u64, W - 1u64)
+            let sy0 = t.uint_span(0u64, H - 1u64)
+            let edge = t.uint_span(0u64, 1u64) == 0u64
+            let sx1 = if edge { t.uint_span(0u64, 1u64) * (W - 1u64) } else { t.uint_span(0u64, W - 1u64) }
+            let sy1 = if edge { t.uint_span(0u64, 1u64) * (H - 1u64) } else { t.uint_span(0u64, H - 1u64) }
+            swap_cells(mut c8, mut c32, mut f, sx0, sy0, sx1, sy1)
+            probes.push(cell_idx(sx0, sy0))
+            probes.push(cell_idx(sx1, sy1))
+        } else if kind == 2u64 {
+            let emode = t.uint_span(0u64, 7u64).to_u32()
+            let eradius = t.uint_span(1u64, 4u64).to_i32()
+            let emat = t.uint_span(0u64, 120u64).to_u32()
+            let ex0 = t.uint_span(0u64, 4u64).to_i32()
+            let ey0 = t.uint_span(0u64, 4u64).to_i32()
+            let ex1 = ex0 + t.int_span(-3i64, 3i64).to_i32()
+            let ey1 = ey0 + t.int_span(-3i64, 3i64).to_i32()
+            alchemy_brush(mut c8, mut c32, mut f, ex0, ey0, ex1, ey1, eradius, emat, emode)
+            let ec0x = std.num.clamp(ex0, 0, 511).to_u64()
+            let ec0y = std.num.clamp(ey0, 0, 319).to_u64()
+            let ec1x = std.num.clamp(ex1, 0, 511).to_u64()
+            let ec1y = std.num.clamp(ey1, 0, 319).to_u64()
+            let emx = std.num.clamp((ex0 + ex1) / 2, 0, 511).to_u64()
+            let emy = std.num.clamp((ey0 + ey1) / 2, 0, 319).to_u64()
+            probes.push(cell_idx(ec0x, ec0y))
+            probes.push(cell_idx(ec1x, ec1y))
+            probes.push(cell_idx(emx, emy))
+        } else {
+            let mode = t.uint_span(0u64, 7u64).to_u32()
+            let radius = t.uint_span(1u64, 4u64).to_i32()
+            let mat = t.uint_span(0u64, 120u64).to_u32()
+            let x0 = t.uint_span(8u64, 70u64).to_i32()
+            let y0 = t.uint_span(8u64, 70u64).to_i32()
+            let x1 = x0 + t.int_span(-6i64, 6i64).to_i32()
+            let y1 = y0 + t.int_span(-6i64, 6i64).to_i32()
+            alchemy_brush(mut c8, mut c32, mut f, x0, y0, x1, y1, radius, mat, mode)
+            let mx = ((x0 + x1) / 2).to_u64()
+            let my = ((y0 + y1) / 2).to_u64()
+            probes.push(cell_idx(x0.to_u64(), y0.to_u64()))
+            probes.push(cell_idx(x1.to_u64(), y1.to_u64()))
+            probes.push(cell_idx(mx, my))
+        }
+    }
+    for i in 0..N {
+        assert get_mat(c8, i) <= MAT_DRAIN
+        assert get_temp(c32, i) >= MIN_TEMP && get_temp(c32, i) <= MAX_TEMP
+        assert get_enthalpy(c32, i) >= 0i32
+    }
+    assert compute_total_mass(c8) >= 0i64
+    let out = Vec.filled<i32>(INSPECT_LEN, 0i32)
+    for pi in 0..probes.len() {
+        let k: u64 = probes[pi]
+        let px = (k % W).to_i32()
+        let py = (k / W).to_i32()
+        assert alchemy_inspect(c8, c32, f, px, py, mut out.view_of_mut()) == 1u32
+        assert out[0] == get_mat(c8, k).to_i32()
+        assert out[1] == get_variant(c8, k).to_i32()
+        assert out[3] == get_flags(c8, k).to_i32()
+        assert out[4] == get_mass(c8, k).to_i32()
+        assert out[8] == get_temp(c32, k)
+        assert out[9] == get_enthalpy(c32, k)
+        assert out[10] == get_store(c32, k)
+        assert get_mat(c8, k) <= MAT_DRAIN
+        assert get_temp(c32, k) >= MIN_TEMP && get_temp(c32, k) <= MAX_TEMP
+        assert get_enthalpy(c32, k) >= 0i32
+    }
+}
+
+test "tape property 3c: random brush and swap sequences satisfy cell invariants" {
+    verify.property(verify.TrialOptions { seed: 303u64, trials: 6u64, name: "t3_brush_swap_invariants" }) {
+        mut t => {
+            let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+            let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+            let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+            let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+            let c8 = c8v.view_of_mut()
+            let c32 = c32v.view_of_mut()
+            let f = fv.view_of_mut()
+            let s = sv.view_of_mut()
+            let wseed = t.uint_span(1u64, 0xFFFFu64)
+            clear_world(mut c8, mut c32, mut f, mut s, wseed)
+
+            let nplace = t.uint_span(6u64, 8u64)
+            for _p in 0..nplace {
+                let px = t.uint_span(0u64, W - 1u64)
+                let py = t.uint_span(0u64, H - 1u64)
+                let pmat = t.uint_span(0u64, 120u64).to_u8()
+                let pvar = t.uint_span(0u64, 255u64).to_u8()
+                let ptemp = t.uint_span(0u64, 85000u64).to_i32()
+                place_cell(mut c8, mut c32, mut f, px, py, pmat, pvar, ptemp)
+            }
+            let mass0 = compute_total_mass(c8)
+            let nswaps = t.uint_span(6u64, 10u64)
+            let ok: bool = true
+            for _si in 0..nswaps {
+                let sx0 = t.uint_span(0u64, W - 1u64)
+                let sy0 = t.uint_span(0u64, H - 1u64)
+                let pick = t.uint_span(0u64, 3u64)
+                let sx1 = if pick == 0u64 { sx0 } else if pick == 1u64 { t.uint_span(0u64, 1u64) * (W - 1u64) } else if pick == 2u64 { W - 1u64 } else { t.uint_span(0u64, W - 1u64) }
+                let sy1 = if pick == 0u64 { sy0 } else if pick == 1u64 { t.uint_span(0u64, 1u64) * (H - 1u64) } else if pick == 2u64 { H - 1u64 } else { t.uint_span(0u64, H - 1u64) }
+                swap_cells(mut c8, mut c32, mut f, sx0, sy0, sx1, sy1)
+            }
+            let mass1 = compute_total_mass(c8)
+            ok = ok && mass1 == mass0
+
+            let probes = Vec.new<u64>()
+            let nsteps = t.uint_span(4u64, 6u64)
+            for _st in 0..nsteps {
+                let kind = t.uint_span(0u64, 1u64)
+                if kind == 0u64 {
+                    let mode = t.uint_span(0u64, 7u64).to_u32()
+                    let radius = t.uint_span(1u64, 4u64).to_i32()
+                    let mat = t.uint_span(0u64, 120u64).to_u32()
+                    let bx0 = t.uint_span(8u64, 64u64).to_i32()
+                    let by0 = t.uint_span(8u64, 64u64).to_i32()
+                    let bx1 = bx0 + t.int_span(-6i64, 6i64).to_i32()
+                    let by1 = by0 + t.int_span(-6i64, 6i64).to_i32()
+                    alchemy_brush(mut c8, mut c32, mut f, bx0, by0, bx1, by1, radius, mat, mode)
+                    probes.push(cell_idx(bx0.to_u64(), by0.to_u64()))
+                    probes.push(cell_idx(bx1.to_u64(), by1.to_u64()))
+                    probes.push(cell_idx(((bx0 + bx1) / 2).to_u64(), ((by0 + by1) / 2).to_u64()))
+                } else {
+                    let sx0 = t.uint_span(0u64, W - 1u64)
+                    let sy0 = t.uint_span(0u64, H - 1u64)
+                    let sx1 = t.uint_span(0u64, W - 1u64)
+                    let sy1 = t.uint_span(0u64, H - 1u64)
+                    swap_cells(mut c8, mut c32, mut f, sx0, sy0, sx1, sy1)
+                    probes.push(cell_idx(sx0, sy0))
+                    probes.push(cell_idx(sx1, sy1))
+                }
+            }
+            let mass2 = compute_total_mass(c8)
+            ok = ok && mass2 >= 0i64 && t3_mixed_scan_ok(c8, c32) && t3_brush_probe_ok(c8, c32, f, probes.view_of())
+            ok
+        }
+    }
+}
+
+// Tape replay determinism properties for the alchemy_core world state.
+// Leaf 6C: seeded 4a (VM-safe), native dual-world 4a, and verify.property 4b.
+
+priv const T4_XLO: u64 = 8u64
+priv const T4_BX0: i32 = 2i32
+priv const T4_BY0: i32 = 2i32
+priv const T4_BW: u64 = 45u64
+priv const T4_BH: u64 = 45u64
+priv const T4_CELLS: u64 = 2025u64
+priv const T4_FSTART: u64 = OFF_CHUNK_ACTIVE
+priv const T4_FLEN: u64 = FIELDS_I32_LEN - OFF_CHUNK_ACTIVE
+
+priv fn t4_mix(acc: u64, v: u64) -> u64 {
+    (acc ^ v).wrapping_mul(1099511628211u64)
+}
+
+priv fn t4_apply_cmds(mut t: std.Tape, mut c8: [u8], mut c32: [i32], mut f: [i32]) -> u64 {
+    let acc: u64 = 0u64
+    let steps: u64 = t.uint_span(4u64, 7u64)
+    acc = t4_mix(acc, steps)
+    for _step in 0..steps {
+        let kind: u64 = t.uint_span(0u64, 2u64)
+        acc = t4_mix(acc, kind)
+        if kind == 0u64 {
+            let x0: i32 = (T4_XLO + t.uint_span(0u64, 32u64)).to_i32()
+            let y0: i32 = (T4_XLO + t.uint_span(0u64, 32u64)).to_i32()
+            let dx: i32 = t.int_span(-3i64, 3i64).to_i32()
+            let dy: i32 = t.int_span(-3i64, 3i64).to_i32()
+            let r: i32 = t.uint_span(1u64, 3u64).to_i32()
+            let mat: u32 = t.uint_span(0u64, 120u64).to_u32()
+            let mode: u32 = t.uint_span(0u64, 7u64).to_u32()
+            let affected: u32 = alchemy_brush(mut c8, mut c32, mut f, x0, y0, x0 + dx, y0 + dy, r, mat, mode)
+            acc = t4_mix(acc, x0.to_u64())
+            acc = t4_mix(acc, y0.to_u64())
+            acc = t4_mix(acc, dx.to_u64())
+            acc = t4_mix(acc, dy.to_u64())
+            acc = t4_mix(acc, r.to_u64())
+            acc = t4_mix(acc, mat.to_u64())
+            acc = t4_mix(acc, mode.to_u64())
+            acc = t4_mix(acc, affected.to_u64())
+        } else if kind == 1u64 {
+            let x: u64 = T4_XLO + t.uint_span(0u64, 32u64)
+            let y: u64 = T4_XLO + t.uint_span(0u64, 32u64)
+            let mat: u8 = t.uint_span(0u64, 120u64).to_u8()
+            let variant: u8 = t.uint_span(0u64, 255u64).to_u8()
+            let temp: i32 = t.uint_span(0u64, 85000u64).to_i32()
+            place_cell(mut c8, mut c32, mut f, x, y, mat, variant, temp)
+            acc = t4_mix(acc, x)
+            acc = t4_mix(acc, y)
+            acc = t4_mix(acc, mat.to_u64())
+            acc = t4_mix(acc, variant.to_u64())
+            acc = t4_mix(acc, temp.to_u64())
+        } else {
+            let x0: u64 = T4_XLO + t.uint_span(0u64, 32u64)
+            let y0: u64 = T4_XLO + t.uint_span(0u64, 32u64)
+            let x1: u64 = T4_XLO + t.uint_span(0u64, 32u64)
+            let y1: u64 = T4_XLO + t.uint_span(0u64, 32u64)
+            swap_cells(mut c8, mut c32, mut f, x0, y0, x1, y1)
+            acc = t4_mix(acc, x0)
+            acc = t4_mix(acc, y0)
+            acc = t4_mix(acc, x1)
+            acc = t4_mix(acc, y1)
+        }
+    }
+    acc
+}
+
+priv fn t4_snapshot_cells(c8: [u8], c32: [i32], mut snap8: [u8], mut snap32: [i32]) -> u32 {
+    let bx: u64 = T4_BX0.to_u64()
+    let by: u64 = T4_BY0.to_u64()
+    for yy in 0..T4_BH {
+        for xx in 0..T4_BW {
+            let i: u64 = cell_idx(bx + xx, by + yy)
+            let k: u64 = yy * T4_BW + xx
+            for p in 0..8u64 {
+                snap8[p * T4_CELLS + k] = c8[p * N + i]
+            }
+            for p in 0..3u64 {
+                snap32[p * T4_CELLS + k] = c32[p * N + i]
+            }
+        }
+    }
+    1u32
+}
+
+priv fn t4_compare_cells(c8: [u8], c32: [i32], snap8: [u8], snap32: [i32]) -> u32 {
+    let bx: u64 = T4_BX0.to_u64()
+    let by: u64 = T4_BY0.to_u64()
+    let bad: u32 = 0u32
+    for yy in 0..T4_BH {
+        for xx in 0..T4_BW {
+            let i: u64 = cell_idx(bx + xx, by + yy)
+            let k: u64 = yy * T4_BW + xx
+            for p in 0..8u64 {
+                if c8[p * N + i] != snap8[p * T4_CELLS + k] {
+                    bad = bad + 1u32
+                }
+            }
+            for p in 0..3u64 {
+                if c32[p * N + i] != snap32[p * T4_CELLS + k] {
+                    bad = bad + 1u32
+                }
+            }
+        }
+    }
+    bad
+}
+
+priv fn t4_snapshot_fields(f: [i32], mut snapf: [i32]) -> u32 {
+    for k in 0..T4_FLEN {
+        snapf[T4_FSTART + k] = f[T4_FSTART + k]
+    }
+    1u32
+}
+
+priv fn t4_compare_fields(f: [i32], snapf: [i32]) -> u32 {
+    let bad: u32 = 0u32
+    for k in 0..T4_FLEN {
+        if f[T4_FSTART + k] != snapf[T4_FSTART + k] {
+            bad = bad + 1u32
+        }
+    }
+    bad
+}
+
+test "tape property 4a: identical seed and tape replay reproduce bit-exact world state" (seed: u64, mut t: std.Tape) {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    clear_world(mut c8, mut c32, mut f, mut s, seed)
+    let params_a: u64 = t4_apply_cmds(mut t, mut c8, mut c32, mut f)
+    let draws: Vec<u64> = t.used_draws()
+
+    let snap8v = Vec.zeroed_u8(8u64 * T4_CELLS)
+    let snap32v = Vec.filled(3u64 * T4_CELLS, 0i32)
+    let snapfv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let snap8 = snap8v.view_of_mut()
+    let snap32 = snap32v.view_of_mut()
+    let snapf = snapfv.view_of_mut()
+    let snap_ok: u32 = t4_snapshot_cells(c8, c32, mut snap8, mut snap32)
+    let field_ok: u32 = t4_snapshot_fields(f, mut snapf)
+    assert snap_ok == 1u32 && field_ok == 1u32
+
+    let hash_a: u64 = alchemy_checksum(c8, c32, f)
+    assert hash_a != 0u64
+
+    let tok: str = std.tape.replay_token("t4_replay", seed, draws)
+    let rp: std.tape.Replay = std.tape.decode_token(tok)?
+    assert rp.suite == "t4_replay" && rp.seed == seed && rp.draws.len() == draws.len()
+    for k in 0..draws.len() {
+        assert rp.draws[k] == draws[k]
+    }
+
+    clear_world(mut c8, mut c32, mut f, mut s, seed)
+    let tr: std.Tape = std.Tape.replaying_strict(draws)
+    let params_b: u64 = t4_apply_cmds(mut tr, mut c8, mut c32, mut f)
+    assert std.tape.check_exact(tr) is .None
+    assert params_b == params_a
+
+    let bad_cells: u32 = t4_compare_cells(c8, c32, snap8, snap32)
+    let bad_fields: u32 = t4_compare_fields(f, snapf)
+    assert bad_cells == 0u32 && bad_fields == 0u32
+}
+
+test "tape property 4a: identical seed and tape-generated brush strokes yield identical checksum" {
+    let t0: std.Tape = std.tape.fresh(0x4A4A4A4Au64)
+    let wseed: u64 = 0x0123456789abcdefu64
+
+    let a8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let a32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let afv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let asv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let a8 = a8v.view_of_mut()
+    let a32 = a32v.view_of_mut()
+    let af = afv.view_of_mut()
+    let as = asv.view_of_mut()
+
+    let b8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let b32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let bfv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let bsv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let b8 = b8v.view_of_mut()
+    let b32 = b32v.view_of_mut()
+    let bf = bfv.view_of_mut()
+    let bs = bsv.view_of_mut()
+
+    clear_world(mut a8, mut a32, mut af, mut as, wseed)
+    clear_world(mut b8, mut b32, mut bf, mut bs, wseed)
+
+    let params_a: u64 = t4_apply_cmds(mut t0, mut a8, mut a32, mut af)
+    let draws: Vec<u64> = t0.used_draws()
+    let hash_a: u64 = alchemy_checksum(a8, a32, af)
+    let mass_a: i64 = compute_total_mass(a8)
+
+    let tok: str = std.tape.replay_token("t4_replay", wseed, draws)
+    let rp: std.tape.Replay = std.tape.decode_token(tok)?
+    assert rp.suite == "t4_replay" && rp.seed == wseed && rp.draws.len() == draws.len()
+    for k in 0..draws.len() {
+        assert rp.draws[k] == draws[k]
+    }
+
+    let tr: std.Tape = std.Tape.replaying_strict(draws)
+    let params_b: u64 = t4_apply_cmds(mut tr, mut b8, mut b32, mut bf)
+    assert std.tape.check_exact(tr) is .None
+    assert params_b == params_a
+
+    let hash_b: u64 = alchemy_checksum(b8, b32, bf)
+    let mass_b: i64 = compute_total_mass(b8)
+    assert hash_a == hash_b && hash_a != 0u64 && mass_a == mass_b
+}
+
+test "tape property 4b: deterministic replay yields identical world checksum" {
+    verify.property(verify.TrialOptions { seed: 404u64, trials: 6u64, name: "t4_deterministic_replay" }) {
+        mut t => {
+            let wseed: u64 = t.uint_span(1u64, 0xFFFFFFFFu64) | (t.uint_span(0u64, 0xFFFFFFFFu64) << 32u64)
+
+            let a8v = Vec.zeroed_u8(CELLS_U8_LEN)
+            let a32v = Vec.filled(CELLS_I32_LEN, 0i32)
+            let afv = Vec.filled(FIELDS_I32_LEN, 0i32)
+            let asv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+            let a8 = a8v.view_of_mut()
+            let a32 = a32v.view_of_mut()
+            let af = afv.view_of_mut()
+            let as = asv.view_of_mut()
+
+            let b8v = Vec.zeroed_u8(CELLS_U8_LEN)
+            let b32v = Vec.filled(CELLS_I32_LEN, 0i32)
+            let bfv = Vec.filled(FIELDS_I32_LEN, 0i32)
+            let bsv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+            let b8 = b8v.view_of_mut()
+            let b32 = b32v.view_of_mut()
+            let bf = bfv.view_of_mut()
+            let bs = bsv.view_of_mut()
+
+            clear_world(mut a8, mut a32, mut af, mut as, wseed)
+            clear_world(mut b8, mut b32, mut bf, mut bs, wseed)
+
+            let params_a: u64 = t4_apply_cmds(mut t, mut a8, mut a32, mut af)
+            let all: Vec<u64> = t.used_draws()
+            let draws: Vec<u64> = []
+            for k in 2..all.len() {
+                draws.push(all[k])
+            }
+            let ha: u64 = alchemy_checksum(a8, a32, af)
+            let ma: i64 = compute_total_mass(a8)
+
+            let tr: std.Tape = std.Tape.replaying_strict(draws)
+            let params_b: u64 = t4_apply_cmds(mut tr, mut b8, mut b32, mut bf)
+            let hb: u64 = alchemy_checksum(b8, b32, bf)
+            let mb: i64 = compute_total_mass(b8)
+
+            std.tape.check_exact(tr) is .None && params_b == params_a && ha == hb && ha != 0u64 && ma == mb
+        }
+    }
+}
+
+
+// --- PROPERTY 5: Zero-Allocation @budget(max_heap_allocs: 0) Wrappers ---
+
+// Property 5: @budget(max_heap_allocs: 0) hot-path verification wrappers and
+// allocation-budget tests. Prefix t5_/T5_; safe code only.
+
+// Place one cell, swap it with its wrapped diagonal neighbor, wake its chunk,
+// inspect the original coordinate, and return the total packet mass.
+@budget(max_heap_allocs: 0)
+priv fn t5_budget_place_and_swap(mut c8: [u8], mut c32: [i32], mut c40: [i32], x: u64, y: u64, mat: u8, variant: u8, temp: i32) -> i64 {
+    place_cell(mut c8, mut c32, mut c40, x, y, mat, variant, temp)
+    let x1: u64 = if x < W - 1u64 { x + 1u64 } else { x }
+    let y1: u64 = if y < H - 1u64 { y + 1u64 } else { y }
+    swap_cells(mut c8, mut c32, mut c40, x, y, x1, y1)
+    wake_chunk_xy(mut c40, x, y)
+    let out: [i32; 16] = [0i32; 16]
+    let seen: u32 = alchemy_inspect(c8, c32, c40, x.to_i32(), y.to_i32(), mut out)
+    if seen == 0u32 {
+        return compute_total_mass(c8)
+    }
+    return compute_total_mass(c8)
+}
+
+// Run brush modes 0..7 in place; material only applies to paint/fill/spray.
+@budget(max_heap_allocs: 0)
+priv fn t5_budget_brush_all_modes(mut c8: [u8], mut c32: [i32], mut c40: [i32], cx: i32, cy: i32, radius: i32, mat: u8) -> u64 {
+    let acc: u64 = 0u64
+    for mode in 0..8u64 {
+        let m: u32 = if mode <= 2u64 { mat.to_u32() } else { 0u32 }
+        let affected: u32 = alchemy_brush(mut c8, mut c32, mut c40, cx, cy, cx, cy, radius, m, mode.to_u32())
+        acc = acc + affected.to_u64()
+    }
+    return acc
+}
+
+// Mix total mass with the full alchemy checksum so both digests are observed.
+@budget(max_heap_allocs: 0)
+priv fn t5_budget_digest_and_mass(c8: [u8], c32: [i32], c40: [i32]) -> u64 {
+    let mass: i64 = compute_total_mass(c8)
+    let cks: u64 = alchemy_checksum(c8, c32, c40)
+    return mass.to_u64() ^ cks
+}
+
+// Clear step flags, wake the origin chunk, advance masks, bump two sound slots,
+// step the header RNG, and derive one hash plus one range reduction.
+@budget(max_heap_allocs: 0)
+priv fn t5_budget_step_maintenance(mut c8: [u8], mut c40: [i32], tick_hint: u64, sound_delta: i32) -> u64 {
+    clear_step_flags(mut c8)
+    wake_chunk_xy(mut c40, 0u64, 0u64)
+    let woke: u32 = advance_chunk_masks(mut c40)
+    add_sound_telemetry(mut c40, HDR_SND_FIRE, sound_delta)
+    add_sound_telemetry(mut c40, HDR_SND_WATER, sound_delta)
+    let rng: u64 = next_seed_rng(mut c40)
+    let h: u32 = hash_cell(rng, tick_hint, 12u64, 34u64, 7u64)
+    let r: u32 = rand_range(h, 121u32)
+    woke.to_u64() ^ rng ^ h.to_u64() ^ r.to_u64()
+}
+
+// Phase-ladder lookup across all material thresholds at one temperature.
+@budget(max_heap_allocs: 0)
+priv fn t5_budget_phase_dispatch(mat_id: u8, temp_k: i32) -> i32 {
+    let id: u8 = if mat_id > 120u8 { 0u8 } else { mat_id }
+    let freeze: i32 = mat_t_freeze(id)
+    let melt: i32 = mat_t_melt(id)
+    let boil: i32 = mat_t_boil(id)
+    let low: u8 = mat_phase_low(id)
+    let high: u8 = mat_phase_high(id)
+    let latent: i32 = mat_latent_heat(id)
+    let amelt: i32 = alloy_melt_temp(id)
+    let afreeze: i32 = alloy_freeze_temp(id)
+    let score: i32 = 0i32
+    if freeze > 0i32 && temp_k >= freeze {
+        score = score + 1i32
+    }
+    if melt > 0i32 && temp_k >= melt {
+        score = score + 1i32
+    }
+    if boil > 0i32 && temp_k >= boil {
+        score = score + 1i32
+    }
+    if amelt > 0i32 && temp_k >= amelt {
+        score = score + 1i32
+    }
+    let metal: i32 = (score << 8) | (low.to_i32() << 4) | (high.to_i32() & 15i32)
+    let heat: i32 = latent & 255i32
+    let alloy: i32 = (amelt % 1024i32) - (afreeze % 1024i32)
+    metal + heat + alloy
+}
+
+// Tape Property 5a: seeded VM coverage of every @budget hot path with
+// Tape-drawn inputs. Arena allocation and Tape draws precede the calls; each
+// wrapper is annotated @budget(max_heap_allocs: 0), and the runtime
+// std.perf.heap_allocs bracket (native-only host effect) lives in test 5b.
+test "tape property 5a: core hot paths execute with zero heap allocations under @budget" (seed: u64, mut t: std.Tape) {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled<i32>(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    // World reset consumes RNG from the seed; keep it out of any budget scope.
+    clear_world(mut c8, mut c32, mut f, mut s, seed)
+
+    // Draw every randomized input from the Tape before invoking the wrappers.
+    let px = t.uint_span(0u64, W - 1u64)
+    let py = t.uint_span(0u64, H - 1u64)
+    let pmat = t.uint_span(1u64, 120u64).to_u8()
+    let pvar = t.uint_span(0u64, 255u64).to_u8()
+    let ptemp = t.uint_span(50u64, 8000u64).to_i32()
+    let bx = t.uint_span(8u64, W - 9u64).to_i32()
+    let by = t.uint_span(8u64, H - 9u64).to_i32()
+    let brad = t.uint_span(1u64, 3u64).to_i32()
+    let bmat = t.uint_span(1u64, 120u64).to_u8()
+    let tick_hint = t.uint_span(0u64, 100000u64)
+    let sdelta = t.uint_span(0u64, 500u64).to_i32()
+    let phase_mat = t.uint_span(0u64, 120u64).to_u8()
+    let phase_temp = t.uint_span(50u64, 80000u64).to_i32()
+
+    let mass = t5_budget_place_and_swap(mut c8, mut c32, mut f, px, py, pmat, pvar, ptemp)
+    let brush_acc = t5_budget_brush_all_modes(mut c8, mut c32, mut f, bx, by, brad, bmat)
+    let step_acc = t5_budget_step_maintenance(mut c8, mut f, tick_hint, sdelta)
+    let phase_acc = t5_budget_phase_dispatch(phase_mat, phase_temp)
+
+    assert px < W && py < H
+    assert mass >= 0i64 && mass <= 1000000i64
+    assert brush_acc > 0u64 && brush_acc <= 1000000u64
+    assert step_acc != 0u64
+    assert phase_acc >= -1023i32 && phase_acc <= 3861i32
+}
+
+// Property 5b: runtime heap_allocs invariance for every @budget wrapper,
+// measured once on a native lane; verify.property then checks per-trial
+// allocation invariance for phase dispatch and RNG hot paths across trials.
+test "property 5b: digest, mass, and verify.property zero-alloc budget verification" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled<i32>(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    clear_world(mut c8, mut c32, mut f, mut s, 0x5a5a5a5au64)
+
+    // Populate a small deterministic set of cells before any baseline read.
+    for k in 0..64u64 {
+        place_cell(mut c8, mut c32, mut f, k * 7u64 % W, k * 5u64 % H, MAT_SAND, k.to_u8(), 3000i32)
+    }
+
+    // Every @budget wrapper runs inside one tight allocation bracket.
+    let b0 = std.perf.heap_allocs()
+    let mass = t5_budget_place_and_swap(mut c8, mut c32, mut f, 10u64, 20u64, MAT_SAND, 3u8, 3000i32)
+    let brush_acc = t5_budget_brush_all_modes(mut c8, mut c32, mut f, 100i32, 100i32, 2i32, MAT_SAND)
+    let step_acc = t5_budget_step_maintenance(mut c8, mut f, 77u64, 9i32)
+    let phase_acc = t5_budget_phase_dispatch(MAT_SAND, 4000i32)
+    let digest = t5_budget_digest_and_mass(c8, c32, f)
+    let b1 = std.perf.heap_allocs()
+    assert b1 == b0
+    assert mass >= 0i64 && digest != 0u64
+    assert brush_acc > 0u64 && step_acc != 0u64
+    assert phase_acc >= -1023i32 && phase_acc <= 3861i32
+
+    // Per-trial alloc-free check over phase dispatch and RNG hot paths.
+    verify.property(verify.TrialOptions { seed: 505u64, trials: 100u64, name: "t5_zero_alloc_hotpaths" }) { mut t =>
+        let pm = t.uint_span(0u64, 120u64).to_u8()
+        let pt = t.uint_span(50u64, 80000u64).to_i32()
+        let tick = t.uint_span(0u64, 1000000u64)
+        let px = t.uint_span(0u64, W - 1u64)
+        let py = t.uint_span(0u64, H - 1u64)
+        let salt = t.uint_span(0u64, 0xffffffffu64)
+        let seed0 = t.uint_span(1u64, 0xffffffffffffffffu64)
+        let before = std.perf.heap_allocs()
+        let phase_acc = t5_budget_phase_dispatch(pm, pt)
+        let h = hash_cell(seed0, tick, px, py, salt)
+        let r = rand_range(h, 121u32)
+        let after = std.perf.heap_allocs()
+        after == before && r <= 120u32 && phase_acc >= -1023i32 && phase_acc <= 3861i32
+    }
+}
+
