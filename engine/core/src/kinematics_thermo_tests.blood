@@ -1,0 +1,239 @@
+namespace alchemy_core
+
+@budget(max_heap_allocs: 0)
+priv fn kt_budget_step_pressure_field(cells_u8: [u8], cells_i32: [i32], mut fields_i32: [i32]) -> i64 {
+    step_pressure_field(cells_u8, cells_i32, mut fields_i32)
+    fields_i32[HDR_ACTIVE_CHUNKS].to_i64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kt_budget_step_kinematics(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32]) -> i64 {
+    step_kinematics(mut cells_u8, mut cells_i32, mut fields_i32, 1u64, 0x5a5au64)
+    compute_total_mass(cells_u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kt_budget_step_thermo_simd(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], mut scratch_i32: [i32]) -> i64 {
+    step_thermo_simd(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, 1u64, 0x5a5au64)
+    get_temp(cells_i32, 0u64).to_i64()
+}
+
+priv fn physics_case(run: (mut [u8], mut [i32], mut [i32], mut [i32]) -> bool) -> bool {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let words = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let scratch = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let a = bytes.view_of_mut()
+    let t = words.view_of_mut()
+    let f = fields.view_of_mut()
+    let s = scratch.view_of_mut()
+    clear_world(mut a, mut t, mut f, mut s, 7)
+    run(mut a, mut t, mut f, mut s)
+}
+
+test "pressure kinematics and SIMD heat allocate nothing" {
+    let passed = physics_case() { mut a, mut t, mut f, mut s =>
+        place_cell(mut a, mut t, mut f, 17, 15, MAT_SAND, 0, 6000)
+        let before = std.perf.heap_allocs()
+        let count = kt_budget_step_pressure_field(a, t, mut f)
+        let mass = kt_budget_step_kinematics(mut a, mut t, mut f)
+        let temp = kt_budget_step_thermo_simd(mut a, mut t, mut f, mut s)
+        assert std.perf.heap_allocs() == before
+        assert mass == 24 && temp == AMBIENT_TEMP.to_i64() && count == CHN.to_i64()
+        a[16 * W + 17] == MAT_SAND
+    }
+    assert passed
+}
+
+test "mirrored avalanches, repose and swept collision stop" {
+    let passed = physics_case() { mut a, mut t, mut f, mut _s =>
+        for x in 60u64..=68 { place_cell(mut a, mut t, mut f, x, 66, MAT_WALL, 0, 0) }
+        for x in 63u64..=65 { place_cell(mut a, mut t, mut f, x, 65, MAT_SAND, 0, 0) }
+        for x in 63u64..=65 { place_cell(mut a, mut t, mut f, x, 64, MAT_SAND, 0, 0) }
+        place_cell(mut a, mut t, mut f, 40, 30, MAT_SAND, 0, 0)
+        place_cell(mut a, mut t, mut f, 40, 33, MAT_WALL, 0, 0)
+        set_vel(mut a, 30 * W + 40, 0, 64)
+        step_kinematics(mut a, mut t, mut f, 0, 7)
+        assert a[32 * W + 40] == MAT_SAND && a[34 * W + 40] == MAT_AIR
+        assert a[65 * W + 62] == MAT_SAND && a[65 * W + 66] == MAT_SAND
+        assert a[64 * W + 64] == MAT_SAND
+        clear_step_flags(mut a)
+        step_kinematics(mut a, mut t, mut f, 1, 7)
+        a[64 * W + 64] == MAT_SAND && f[HDR_SND_SAND] > 0
+    }
+    assert passed
+}
+
+test "immiscible column settles by density and sand displaces water" {
+    let passed = physics_case() { mut a, mut t, mut f, mut _s =>
+        for y in 30u64..=33 {
+            for x in 29u64..=33 { place_cell(mut a, mut t, mut f, x, y, MAT_WALL, 0, 0) }
+        }
+        place_cell(mut a, mut t, mut f, 30, 30, MAT_MERCURY, 0, 0)
+        place_cell(mut a, mut t, mut f, 30, 31, MAT_WATER, 0, 0)
+        place_cell(mut a, mut t, mut f, 30, 32, MAT_OIL, 0, 0)
+        place_cell(mut a, mut t, mut f, 32, 31, MAT_SAND, 0, 0)
+        place_cell(mut a, mut t, mut f, 32, 32, MAT_WATER, 0, 0)
+        let mass = compute_total_mass(a)
+        for tick in 0u64..5 {
+            clear_step_flags(mut a)
+            step_kinematics(mut a, mut t, mut f, tick, 9)
+        }
+        assert a[30 * W + 30] == MAT_OIL && a[31 * W + 30] == MAT_WATER && a[32 * W + 30] == MAT_MERCURY
+        assert a[32 * W + 32] == MAT_SAND && a[31 * W + 32] == MAT_WATER
+        compute_total_mass(a) == mass
+    }
+    assert passed
+}
+
+test "buoyancy and wind respect sleeping chunks" {
+    let passed = physics_case() { mut a, mut t, mut f, mut _s =>
+        place_cell(mut a, mut t, mut f, 8, 8, MAT_HYDROGEN, 0, 0)
+        place_cell(mut a, mut t, mut f, 16, 8, MAT_CARBON_DIOXIDE, 0, 0)
+        place_cell(mut a, mut t, mut f, 24, 8, MAT_HELIUM, 0, 0)
+        place_cell(mut a, mut t, mut f, 511, 0, MAT_SAND, 0, 0)
+        f[OFF_CHUNK_ACTIVE + CHW - 1] = 0
+        f[OFF_VEL_FX + 2 * CW + 6] = 80
+        step_kinematics(mut a, mut t, mut f, 0, 7)
+        assert a[7 * W + 8] == MAT_HYDROGEN && a[9 * W + 16] == MAT_CARBON_DIOXIDE
+        a[7 * W + 25] == MAT_HELIUM && a[511] == MAT_SAND
+    }
+    assert passed
+}
+
+test "sealed pulse dissipates without crossing walls" {
+    let passed = physics_case() { mut a, mut t, mut f, mut _s =>
+        for y in 100u64..120 {
+            for x in 100u64..120 {
+                if x < 104 || x >= 116 || y < 104 || y >= 116 { a[y * W + x] = MAT_WALL }
+            }
+        }
+        let b = 27 * CW + 27
+        f[OFF_PRESSURE + b] = 2048
+        step_pressure_field(a, t, mut f)
+        assert f[OFF_VEL_FX + b] < 0 && f[OFF_VEL_FX + b + 1] > 0
+        for tick in 0u64..200 { step_pressure_field(a, t, mut f) }
+        for j in 0..CN {
+            let p = f[OFF_PRESSURE + j]
+            assert p < 256 && p > -256
+            if j % CW < 26 || j % CW > 28 || j / CW < 26 || j / CW > 28 { assert p == 0 }
+        }
+        place_cell(mut a, mut t, mut f, 4, 4, MAT_FIRE, 0, 0)
+        step_pressure_field(a, t, mut f)
+        f[OFF_PRESSURE + CW + 1] > 0
+    }
+    assert passed
+}
+
+test "mechanisms emit drain attract drive gate and exchange heat" {
+    let passed = physics_case() { mut a, mut t, mut f, mut _s =>
+        place_cell(mut a, mut t, mut f, 10, 10, MAT_SPAWNER, MAT_OIL, 0)
+        place_cell(mut a, mut t, mut f, 20, 10, MAT_DRAIN, 0, 0)
+        place_cell(mut a, mut t, mut f, 20, 11, MAT_SAND, 0, 0)
+        place_cell(mut a, mut t, mut f, 30, 10, MAT_MAGNET, 0, 0)
+        place_cell(mut a, mut t, mut f, 39, 10, MAT_IRON_FILINGS, 0, 0)
+        place_cell(mut a, mut t, mut f, 50, 10, MAT_HEATER, 0, 0)
+        place_cell(mut a, mut t, mut f, 60, 10, MAT_COOLER, 0, 0)
+        place_cell(mut a, mut t, mut f, 70, 10, MAT_PUMP, 0, 0)
+        place_cell(mut a, mut t, mut f, 70, 11, MAT_WATER, 0, 0)
+        place_cell(mut a, mut t, mut f, 80, 10, MAT_VALVE, 0, 0)
+        place_cell(mut a, mut t, mut f, 80, 9, MAT_GRAVEL, 0, 0)
+        set_charge(mut a, 10 * W + 80, 9)
+        step_kinematics(mut a, mut t, mut f, 0, 7)
+        assert a[11 * W + 10] == MAT_OIL && a[11 * W + 20] == MAT_AIR
+        assert get_mass(a, 11 * W + 20) == 0 && a[10 * W + 38] == MAT_IRON_FILINGS
+        assert t[9 * W + 50] > AMBIENT_TEMP && t[9 * W + 60] < AMBIENT_TEMP
+        assert a[9 * W + 70] == MAT_WATER && f[OFF_VEL_FY + 2 * CW + 17] < 0
+        a[11 * W + 80] == MAT_GRAVEL && a[10 * W + 80] == MAT_VALVE
+    }
+    assert passed
+}
+
+priv fn thermal_sum(t: [i32]) -> i64 {
+    let total = 0i64
+    for i in 0..N { total += get_enthalpy(t, i).to_i64() }
+    total
+}
+
+test "SIMD face flux is symmetric across chunks and conserves sensible heat" {
+    let passed = physics_case() { mut a, mut t, mut f, mut s =>
+        for y in 60u64..69 {
+            for x in 60u64..69 { place_cell(mut a, mut t, mut f, x, y, MAT_COPPER, 0, 3000) }
+        }
+        place_cell(mut a, mut t, mut f, 64, 64, MAT_COPPER, 0, 9000)
+        place_cell(mut a, mut t, mut f, 40, 40, MAT_INSULATOR, 0, 79999)
+        let before = thermal_sum(t)
+        for tick in 0u64..3 { step_thermo_simd(mut a, mut t, mut f, mut s, tick, 7) }
+        let center = 64 * W + 64
+        assert t[center] < 9000 && t[center + 1] > 3000
+        assert t[center - 1] == t[center + 1] && t[center - W] == t[center + W] && t[center - W] == t[center - 1]
+        for i in 0..N { assert t[i] >= MIN_TEMP && t[i] <= MAX_TEMP }
+        t[40 * W + 40] == 79999 && thermal_sum(t) == before
+    }
+    assert passed
+}
+
+// Insulated calorimeter. Supply known sensible energy each tick just like
+// the brush; leave the phase reserve in place through the entire plateau.
+priv fn force_phase(mut a: [u8], mut t: [i32], mut f: [i32], mut s: [i32], target: u8, threshold: i32, delta: i32) {
+    let i = 8 * W + 8
+    let m = a[i]
+    let c = mat_c_heat(m).to_i32()
+    for tick in 0u64..100 {
+        let next = threshold + delta
+        t[OFF_ENTHALPY + i] += c * (next - t[i])
+        t[i] = next
+        step_thermo_simd(mut a, mut t, mut f, mut s, tick, 7)
+        if a[i] == target { break }
+        assert a[i] == m && t[i] == threshold
+    }
+    assert a[i] == target && get_mass(a, i) == STD_MASS
+    step_thermo_simd(mut a, mut t, mut f, mut s, 101, 7)
+    assert a[i] == target
+}
+
+test "latent plateaus cycle ice water steam water ice and retain alloy origin" {
+    let passed = physics_case() { mut a, mut t, mut f, mut s =>
+        std.slice.fill(mut f[OFF_CHUNK_ACTIVE..OFF_CHUNK_NEXT], 0)
+        for y in 7u64..10 {
+            for x in 7u64..10 { place_cell(mut a, mut t, mut f, x, y, MAT_INSULATOR, 0, 0) }
+        }
+        let i = 8 * W + 8
+        place_cell(mut a, mut t, mut f, 8, 8, MAT_ICE, 0, 0)
+        force_phase(mut a, mut t, mut f, mut s, MAT_WATER, mat_t_melt(MAT_ICE), 500)
+        force_phase(mut a, mut t, mut f, mut s, MAT_STEAM, mat_t_boil(MAT_WATER), 500)
+        force_phase(mut a, mut t, mut f, mut s, MAT_WATER, mat_t_freeze(MAT_STEAM), -500)
+        force_phase(mut a, mut t, mut f, mut s, MAT_ICE, mat_t_freeze(MAT_WATER), -500)
+        assert f[HDR_SND_STEAM] > 0
+        place_cell(mut a, mut t, mut f, 8, 8, MAT_SAND, 0, 0)
+        force_phase(mut a, mut t, mut f, mut s, MAT_MOLTEN_GLASS, mat_t_melt(MAT_SAND), 500)
+        force_phase(mut a, mut t, mut f, mut s, MAT_GLASS, mat_t_freeze(MAT_MOLTEN_GLASS), -500)
+        place_cell(mut a, mut t, mut f, 8, 8, MAT_COPPER, 0, 0)
+        force_phase(mut a, mut t, mut f, mut s, MAT_MOLTEN_METAL, alloy_melt_temp(MAT_COPPER), 500)
+        assert get_variant(a, i) == MAT_COPPER
+        force_phase(mut a, mut t, mut f, mut s, MAT_COPPER, alloy_freeze_temp(MAT_COPPER), -500)
+        a[i] == MAT_COPPER && get_variant(a, i) == 0
+    }
+    assert passed
+}
+
+test "fresh hot packets keep their phase and combustion spends local oxygen" {
+    let passed = physics_case() { mut a, mut t, mut f, mut s =>
+        place_cell(mut a, mut t, mut f, 4, 4, MAT_STEAM, 0, 0)
+        place_cell(mut a, mut t, mut f, 8, 4, MAT_LAVA, 0, 0)
+        place_cell(mut a, mut t, mut f, 12, 4, MAT_MOLTEN_GLASS, 0, 0)
+        place_cell(mut a, mut t, mut f, 16, 4, MAT_MOLTEN_METAL, 0, 0)
+        place_cell(mut a, mut t, mut f, 20, 4, MAT_WOOD, 0, 8000)
+        place_cell(mut a, mut t, mut f, 24, 4, MAT_WOOD, 0, 8000)
+        place_cell(mut a, mut t, mut f, 28, 4, MAT_EMBER, 0, 0)
+        set_life(mut a, 4 * W + 28, 1)
+        f[OFF_O2 + CW + 6] = 0
+        step_thermo_simd(mut a, mut t, mut f, mut s, 0, 7)
+        assert a[4 * W + 4] == MAT_STEAM && a[4 * W + 8] == MAT_LAVA
+        assert a[4 * W + 12] == MAT_MOLTEN_GLASS && a[4 * W + 16] == MAT_MOLTEN_METAL
+        assert get_flags(a, 4 * W + 20) & FLAG_BURNING != 0 && f[OFF_O2 + CW + 5] == 79
+        assert get_flags(a, 4 * W + 24) & FLAG_BURNING == 0 && f[HDR_SND_FIRE] > 0
+        a[4 * W + 28] == MAT_ASH
+    }
+    assert passed
+}

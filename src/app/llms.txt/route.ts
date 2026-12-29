@@ -22,6 +22,7 @@ Every page on this site has a machine-readable markdown version. Append \`.md\` 
 - ${SITE_URL}/travel.md — Travel log with locations and notes
 - ${SITE_URL}/blog.md — Blog posts index (thoughts, notes, ramblings)
 - ${SITE_URL}/blog/{slug}.md — Individual blog post content
+- ${SITE_URL}/alchemy.md - interactive blood-compiled webassembly multi-physics laboratory (120 materials, 6 lenses, 12 scenes)
 
 ## About this site
 

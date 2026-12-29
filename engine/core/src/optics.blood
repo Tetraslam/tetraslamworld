@@ -1,0 +1,373 @@
+namespace alchemy_core
+
+// The overlay is shared with the later arc pass. Saturate before packing so
+// a bright red caustic cannot carry into the adjacent green byte.
+priv fn photon_add(mut s: [i32], i: u64, r: i32, g: i32, b: i32) {
+    let old = s[OFF_OPT_OVERLAY + i]
+    let red = std.num.min(255, (old & 255) + r)
+    let green = std.num.min(255, ((old >> 8) & 255) + g)
+    let blue = std.num.min(255, ((old >> 16) & 255) + b)
+    s[OFF_OPT_OVERLAY + i] = red | (green << 8) | (blue << 16)
+}
+
+priv fn photon_light(mut f: [i32], i: u64, r: i32, g: i32, b: i32) {
+    let k = (i / W / COARSE) * CW + i % W / COARSE
+    f[OFF_LIGHT_R + k] = std.num.min(4095, f[OFF_LIGHT_R + k] + r)
+    f[OFF_LIGHT_G + k] = std.num.min(4095, f[OFF_LIGHT_G + k] + g)
+    f[OFF_LIGHT_B + k] = std.num.min(4095, f[OFF_LIGHT_B + k] + b)
+}
+
+priv fn photon_abs(v: i32) -> i32 { if v < 0 { -v } else { v } }
+
+// Integer square root, only needed at an optical interface.
+priv fn photon_root(v: i32) -> i32 {
+    let a = v
+    if a <= 1 { return a }
+    let b = (a + 1) / 2
+    while b < a {
+        a = b
+        b = (a + v / a) / 2
+    }
+    a
+}
+
+priv fn photon_unit(x: i32, y: i32) -> (i32, i32) {
+    let length = std.num.max(1, photon_root(x * x + y * y))
+    (x * 1024 / length, y * 1024 / length)
+}
+
+// Occupancy gradient; a single-pixel mirror has symmetric samples, so
+// recover its tangent from the second moments when the gradient vanishes.
+priv fn photon_normal(c: [u8], i: u64, m: u8, dx: i32, dy: i32) -> (i32, i32) {
+    let x = (i % W).to_i32()
+    let y = (i / W).to_i32()
+    let nx = 0i32
+    let ny = 0i32
+    let diagonal = 0i32
+    let axis = 0i32
+    for v in -1i32..=1 {
+        for u in -1i32..=1 {
+            if in_bounds(x + u, y + v) && c[(y + v).to_u64() * W + (x + u).to_u64()] == m {
+                nx += u
+                ny += v
+                diagonal += u * v
+                axis += u * u - v * v
+            }
+        }
+    }
+    if nx == 0 && ny == 0 {
+        if diagonal != 0 {
+            nx = 1
+            ny = if diagonal > 0 { -1 } else { 1 }
+        } else if axis > 0 || (axis == 0 && photon_abs(dy) > photon_abs(dx)) { ny = 1 }
+        else { nx = 1 }
+    }
+    if nx * dx + ny * dy < 0 {
+        nx = -nx
+        ny = -ny
+    }
+    photon_unit(nx * 1024, ny * 1024)
+}
+
+priv fn photon_index(m: u8, band: i32) -> i32 {
+    if band == 1 { return mat_ior_r(m).to_i32() }
+    if band == 3 { return mat_ior_b(m).to_i32() }
+    mat_ior_g(m).to_i32()
+}
+
+// Q10 vectors. Scale only the tangential component by n1/n2; the
+// transmitted normal component follows from unit length. TIR stays inside.
+priv fn photon_bend(dx: i32, dy: i32, nx: i32, ny: i32, n1: i32, n2: i32, mirror: bool) -> (i32, i32, bool) {
+    if !mirror && n1 == n2 { return (dx, dy, false) }
+    let cross = (dy * nx - dx * ny).to_i64()
+    let dot = (dx * nx + dy * ny).to_i64()
+    let scaled = cross * n1.to_i64()
+    let norm = dot * dot + cross * cross
+    // Compare squares before quantization, especially near the critical angle.
+    if mirror || scaled * scaled >= norm * n2.to_i64() * n2.to_i64() {
+        let nn = (nx * nx + ny * ny).to_i64()
+        let rx = dx - (2 * dot * nx.to_i64() / nn).to_i32()
+        let ry = dy - (2 * dot * ny.to_i64() / nn).to_i32()
+        let (ux, uy) = photon_unit(rx, ry)
+        return (ux, uy, true)
+    }
+    let tangent = std.num.clamp((scaled / (1024 * n2.to_i64())).to_i32(), -1024, 1024)
+    let cosine = photon_root(1048576 - tangent * tangent)
+    let (tx, ty) = photon_unit((cosine * nx - tangent * ny) / 1024, (cosine * ny + tangent * nx) / 1024)
+    (tx, ty, false)
+}
+
+priv fn photon_absorb(mut c: [u8], mut t: [i32], mut f: [i32], i: u64, power: i32) {
+    let m = c[i]
+    if m == MAT_PHOSPHOR || m == MAT_SOLAR_CELL {
+        t[OFF_STORE + i] = std.num.min(4095, t[OFF_STORE + i].saturating_add(power))
+        if m == MAT_SOLAR_CELL { set_charge(mut c, i, std.num.min(112, power / 2)) }
+    } else {
+        // One intensity unit delivers 160 sensible heat units. Phase changes
+        // and latent heat remain the thermal solver’s responsibility.
+        let capacity = std.num.max(1, mat_c_heat(m).to_i32())
+        let delta = std.num.min(MAX_TEMP - t[i], power * 160 / capacity)
+        t[i] += delta
+        t[OFF_ENTHALPY + i] = t[OFF_ENTHALPY + i].saturating_add(delta * capacity)
+        if mat_flammable(m) > 0 && t[i] >= mat_t_ignite(m) {
+            c[OFF_FLAGS + i] = c[OFF_FLAGS + i] | FLAG_BURNING
+        }
+    }
+    wake_chunk_xy(mut f, i % W, i / W)
+}
+
+@derive(Copy)
+priv struct Photon {
+    x: i32, y: i32, dx: i32, dy: i32,
+    r: i32, g: i32, b: i32, band: i32,
+    bends: i32, steps: i32, polarized: bool,
+}
+
+// Q10 cell traversal. Cross the closest face, advancing both axes at
+// corners. Negative-going crossings land one subpixel inside the next cell.
+priv fn photon_next(p: Photon) -> (i32, i32) {
+    let ax = photon_abs(p.dx)
+    let ay = photon_abs(p.dy)
+    let sx = if p.dx < 0 { -1 } else { 1 }
+    let sy = if p.dy < 0 { -1 } else { 1 }
+    let fx = if p.dx < 0 { p.x % 1024 + 1 } else { 1024 - p.x % 1024 }
+    let fy = if p.dy < 0 { p.y % 1024 + 1 } else { 1024 - p.y % 1024 }
+    if fx * ay <= fy * ax { return (p.x + sx * fx, p.y + fx * p.dy / std.num.max(1, ax)) }
+    (p.x + fy * p.dx / std.num.max(1, ay), p.y + sy * fy)
+}
+
+priv fn photon_medium(m: u8) -> bool {
+    m == MAT_GLASS || m == MAT_PRISM || m == MAT_DIAMOND || m == MAT_LENS || m == MAT_CRYSTAL || m == MAT_WATER || m == MAT_BRINE || m == MAT_LIGHT_PIPE || m == MAT_ICE || m == MAT_QUARTZ
+}
+
+// A lens's optical axis bisects its local aperture. Limit the search so
+// even a solid screen of lens material has bounded per-interface cost.
+priv fn photon_focus(c: [u8], i: u64, dx: i32, dy: i32) -> (i32, i32) {
+    let horizontal = photon_abs(dx) >= photon_abs(dy)
+    let stride = if horizontal { W } else { 1u64 }
+    let pos = if horizontal { i / W } else { i % W }
+    let limit = if horizontal { H } else { W }
+    let low = 0u64
+    let high = 0u64
+    while low < 48 && low < pos && c[i - (low + 1) * stride] == MAT_LENS { low += 1 }
+    while high < 48 && pos + high + 1 < limit && c[i + (high + 1) * stride] == MAT_LENS { high += 1 }
+    let offset = (high.to_i32() - low.to_i32()) * 12
+    if horizontal { return photon_unit(dx, dy + offset) }
+    photon_unit(dx + offset, dy)
+}
+
+// At most two levels of splitting: an RGB separation and one polarization
+// split. Children inherit the path length and debit the same tick budget.
+priv fn photon_trace(mut c: [u8], mut t: [i32], mut f: [i32], mut s: [i32], start: Photon, remaining: i32, tick: u64, seed: u64) -> i32 {
+    if remaining <= 0 { return 0 }
+    f[HDR_RAYS_TRACED] += 1
+    let left = remaining
+    let p = start
+    while p.steps < 480 && left > 0 && p.r + p.g + p.b > 0 {
+        let (x, y) = photon_next(p)
+        left -= 1
+        if x < 0 || y < 0 || x >= W.to_i32() * 1024 || y >= H.to_i32() * 1024 { break }
+        let i = (y / 1024).to_u64() * W + (x / 1024).to_u64()
+        let j = (p.y / 1024).to_u64() * W + (p.x / 1024).to_u64()
+        let m = c[i]
+        let old = c[j]
+        if p.band == 0 && (m == MAT_PRISM || m == MAT_DIAMOND) && old != m {
+            for band in 1i32..=3 {
+                let child = p
+                child.band = band
+                if band != 1 { child.r = 0 }
+                if band != 2 { child.g = 0 }
+                if band != 3 { child.b = 0 }
+                if child.r + child.g + child.b > 0 {
+                    left = photon_trace(mut c, mut t, mut f, mut s, child, left, tick, seed)
+                }
+            }
+            return left
+        }
+        p.steps += 1
+        let mirror = m == MAT_MIRROR || (is_metal(m) && mat_reflectivity(m) >= 170)
+        if !mirror && !photon_medium(m) && !is_transparent(m) && m != MAT_DIFFUSER {
+            photon_add(mut s, i, p.r, p.g, p.b)
+            photon_light(mut f, i, p.r, p.g, p.b)
+            photon_absorb(mut c, mut t, mut f, i, p.r + p.g + p.b)
+            break
+        }
+        if old != m && (mirror || photon_medium(old) || photon_medium(m) || m == MAT_DIFFUSER || m == MAT_FILTER) {
+            if p.bends >= 8 { break }
+            p.bends += 1
+            let entering = mirror || photon_medium(m)
+            let surface = if entering { i } else { j }
+            let (nx, ny) = photon_normal(c, surface, c[surface], p.dx, p.dy)
+            let n1 = if photon_medium(old) { photon_index(old, p.band) } else { 100 }
+            let n2 = if photon_medium(m) { photon_index(m, p.band) } else { 100 }
+            let (dx, dy, reflected) = photon_bend(p.dx, p.dy, nx, ny, n1, n2, mirror)
+            if reflected {
+                p.dx = dx
+                p.dy = dy
+                if mirror {
+                    photon_add(mut s, i, p.r, p.g, p.b)
+                    photon_light(mut f, i, p.r, p.g, p.b)
+                    let incident = p.r + p.g + p.b
+                    let gain = mat_reflectivity(m).to_i32()
+                    p.r = p.r * gain / 255
+                    p.g = p.g * gain / 255
+                    p.b = p.b * gain / 255
+                    photon_absorb(mut c, mut t, mut f, i, incident - p.r - p.g - p.b)
+                }
+                // Mirror pixels mark the bounce point; total internal
+                // reflection stays in the incident dielectric.
+                if mirror {
+                    p.x = x
+                    p.y = y
+                }
+                p.x = p.x / 1024 * 1024 + 512
+                p.y = p.y / 1024 * 1024 + 512
+                continue
+            }
+            if n1 != n2 {
+                p.dx = dx
+                p.dy = dy
+            }
+            if m == MAT_LENS {
+                let (fx, fy) = photon_focus(c, i, p.dx, p.dy)
+                p.dx = fx
+                p.dy = fy
+            } else if m == MAT_FILTER {
+                // Filter variants pass red, green, blue, or cyan.
+                let incident = p.r + p.g + p.b
+                let filter = get_variant(c, i) & 3
+                if filter != 0 { p.r /= 8 }
+                if filter == 0 || filter == 2 { p.g /= 8 }
+                if filter < 2 { p.b /= 8 }
+                photon_absorb(mut c, mut t, mut f, i, incident - p.r - p.g - p.b)
+            } else if m == MAT_DIFFUSER {
+                let turn = (hash_cell(seed, tick, i % W, i / W, 107) % 129).to_i32() - 64
+                let (ux, uy) = photon_unit(p.dx - p.dy * turn / 64, p.dy + p.dx * turn / 64)
+                p.dx = ux
+                p.dy = uy
+            }
+        }
+        photon_add(mut s, i, p.r, p.g, p.b)
+        photon_light(mut f, i, p.r, p.g, p.b)
+        p.x = x
+        p.y = y
+        if m == MAT_CRYSTAL && !p.polarized {
+            p.polarized = true
+            let extra = p
+            extra.r /= 2
+            extra.g /= 2
+            extra.b /= 2
+            p.r -= extra.r
+            p.g -= extra.g
+            p.b -= extra.b
+            let (ex, ey) = photon_unit(p.dx - p.dy / 6, p.dy + p.dx / 6)
+            extra.dx = ex
+            extra.dy = ey
+            left = photon_trace(mut c, mut t, mut f, mut s, extra, left, tick, seed)
+        }
+    }
+    left
+}
+
+priv fn photon_launch(i: u64, variant: u8) -> Photon {
+    let d = variant & 7
+    let color = (variant >> 3) & 3
+    let speed = if (d & 1) == 0 { 1024i32 } else { 724i32 }
+    let dx = match d { 0 | 1 | 7 => speed, 3 | 4 | 5 => -speed, _ => 0 }
+    let dy = match d { 1 | 2 | 3 => speed, 5 | 6 | 7 => -speed, _ => 0 }
+    Photon {
+        x: (i % W).to_i32() * 1024 + 512, y: (i / W).to_i32() * 1024 + 512,
+        dx: dx, dy: dy, band: color.to_i32(),
+        r: if color == 0 || color == 1 { 255 } else { 24 },
+        g: if color == 1 { 18 } else if color == 3 { 156 } else { 255 },
+        b: if color == 0 || color == 3 { 255 } else { 36 },
+        bends: 0, steps: 0, polarized: false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn step_optics(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], mut scratch_i32: [i32], tick: u64, seed: u64) {
+    if !buffers_valid(cells_u8, cells_i32, fields_i32, scratch_i32) { return }
+    std.slice.fill(mut scratch_i32[..N], 0)
+    fields_i32[HDR_RAYS_TRACED] = 0
+    photon_sky(cells_u8, mut fields_i32)
+    // Release stored light before tracing so every phosphor starts fading
+    // on the next tick, independent of the emitter's scan position.
+    for i in 0..N {
+        if cells_u8[i] != MAT_AIR { photon_glow(cells_u8, mut cells_i32, mut fields_i32, i) }
+    }
+    let budget = 24000i32
+    for i in 0..N {
+        if budget <= 0 { break }
+        if cells_u8[i] == MAT_LASER {
+            let variant = get_variant(cells_u8, i)
+            if (variant & 64) != 0 || get_charge(cells_u8, i) > 0 {
+                let ray = photon_launch(i, variant)
+                // Device rectangles emit only from their exposed aperture.
+                let (x, y) = photon_next(ray)
+                if x >= 0 && y >= 0 && x < W.to_i32() * 1024 && y < H.to_i32() * 1024 && cells_u8[(y / 1024).to_u64() * W + (x / 1024).to_u64()] == MAT_LASER { continue }
+                budget = photon_trace(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, ray, budget, tick, seed)
+                add_sound_telemetry(mut fields_i32, HDR_SND_LASER, 1)
+            }
+        }
+    }
+}
+
+// Apply the peak opacity of each coarse block after illuminating its top.
+priv fn photon_sky(c: [u8], mut f: [i32]) {
+    for k in OFF_LIGHT_R..OFF_O2 { f[k] = std.num.clamp(f[k], 0, 4095) * 3 / 4 }
+    let sun = std.num.clamp(f[HDR_SUN_INTENSITY], 0, 100)
+    if sun == 0 { return }
+    for bx in 0..CW {
+        let lit = sun * 10
+        for by in 0..CH {
+            let i = by * COARSE * W + bx * COARSE
+            photon_light(mut f, i, lit, lit * 96 / 100, lit * 88 / 100)
+            let opacity = 0i32
+            for dy in 0..COARSE {
+                let row = i + dy * W
+                for dx in 0..COARSE {
+                    let m = c[row + dx]
+                    if m != MAT_AIR { opacity = std.num.max(opacity, mat_opacity(m).to_i32()) }
+                }
+            }
+            lit = lit * (255 - opacity) / 255
+            if lit == 0 { break }
+        }
+    }
+}
+
+priv fn photon_glow(c: [u8], mut t: [i32], mut f: [i32], i: u64) {
+    let m = c[i]
+    let temp = t[OFF_TEMP + i]
+    let e = mat_emissive(m).to_i32()
+    if e == 0 && temp <= 9000 { return }
+    if m == MAT_LASER {
+        let variant = get_variant(c, i)
+        if (variant & 64) != 0 || get_charge(c, i) > 0 {
+            let ray = photon_launch(i, variant)
+            photon_light(mut f, i, ray.r * 4, ray.g * 4, ray.b * 4)
+        }
+    } else if e > 0 {
+        let gain = match m { 61 | 63 | 71 => 3i32, 64 => 4, 24 => 1, _ => 2 }
+        let k = e * gain
+        if m == MAT_PHOSPHOR {
+            let stored = std.num.clamp(t[OFF_STORE + i], 0, 4095)
+            let release = std.num.min(stored, std.num.max(1, stored / 16))
+            t[OFF_STORE + i] = stored - release
+            k = release * 4
+        }
+        let rgb = mat_rgb_abgr(m)
+        let r = (rgb & 255).to_i32() * k / 255
+        let g = ((rgb >> 8) & 255).to_i32() * k / 255
+        let b = ((rgb >> 16) & 255).to_i32() * k / 255
+        photon_light(mut f, i, r, g, b)
+    }
+    if temp > 9000 {
+        let u = std.num.min(temp, MAX_TEMP) - 9000
+        let r = std.num.min(255, u / 32 + 1) - std.num.max(0, (u - 44000) / 280)
+        let g = std.num.min(235, u / 120 + 1)
+        let b = std.num.clamp((u - 26000) / 160, 0, 255)
+        photon_light(mut f, i, r, g, b)
+    }
+}

@@ -1,0 +1,2055 @@
+/* biome-ignore-all lint/complexity/noImportantStyles: the reduced-motion block mirrors the site-wide kill in motion.css */
+/* /alchemy — a specimen instrument laid on tetraslam.world's paper.
+   Tokens come only from paper.css / themes.css (plus --skeleton and --destructive,
+   both already defined there). The single literal colour pair is the archival
+   darkroom slate inside the vessel frame. */
+
+/* ----------------------------------------------------------------------------
+   shell
+   ---------------------------------------------------------------------------- */
+
+/* Attribute selectors stand in for :global(...) because the repo's biome CSS
+   parser runs without cssModules enabled. page.tsx and loading.tsx also place
+   the literal class `alchemyPage` on the wrapper so [class~="alchemyPage"]
+   always matches regardless of the hashed CSS-module token. */
+div[class~="site-content"]
+> div:not([class~="home-page"])[class~="alchemyPage"] {
+  width: min(100%, 1152px);
+  margin-inline: auto;
+  padding: 16px 24px 32px;
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.alchemyPage {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  color: var(--foreground);
+  font-family: Georgia, "Times New Roman", serif;
+}
+
+/* Keep the site's page title scale; let the flex gap own the space below it
+   so the vessel sits as high as the fold allows. */
+.alchemyPage [class~="page-heading"] {
+  margin-bottom: 0;
+}
+
+.alchemyPage :focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+}
+
+.alchemyPage button:disabled {
+  opacity: 1;
+  cursor: not-allowed;
+  color: var(--muted-foreground);
+  border-color: var(--input);
+  background: var(--surface);
+}
+
+.studio {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* Skip link: out of the way until the keyboard asks for it. */
+.skipVessel {
+  position: absolute;
+  left: -9999px;
+  top: auto;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.skipVessel:focus-visible {
+  position: fixed;
+  left: 12px;
+  top: 12px;
+  z-index: 100;
+  width: auto;
+  height: auto;
+  padding: 8px 12px;
+  background: var(--background);
+  color: var(--foreground);
+  border: 1px solid var(--rose-deep);
+  border-radius: var(--radius);
+  font:
+    500 12px / 1.2 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.02em;
+  text-decoration: none;
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--foreground) 18%, transparent);
+}
+
+/* ----------------------------------------------------------------------------
+   top strip — scene, transport, lenses, audio
+   ---------------------------------------------------------------------------- */
+
+.topStrip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--hairline);
+  font-family: var(--font-iosevka), monospace;
+  font-size: 11px;
+  color: var(--foreground);
+}
+
+.topGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.sceneControl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  font:
+    500 10px / 1.2 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--foreground);
+}
+
+.topGroup > .sceneControl {
+  flex: 1 1 auto;
+}
+
+.topStrip > .topGroup,
+.topStrip > .sceneControl {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.alchemyPage .sceneSelect {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  height: 44px;
+  margin: 0;
+  padding: 0 30px 0 10px;
+  background-color: var(--background);
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--foreground) 50%),
+    linear-gradient(135deg, var(--foreground) 50%, transparent 50%);
+  background-position:
+    calc(100% - 15px) calc(50% - 2px),
+    calc(100% - 10px) calc(50% - 2px);
+  background-size:
+    5px 5px,
+    5px 5px;
+  background-repeat: no-repeat;
+  border: 1px solid var(--muted-foreground);
+  border-radius: var(--radius);
+  color: var(--foreground);
+  font:
+    400 12px / 1.2 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0;
+  text-transform: none;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  transition:
+    background-color 160ms var(--settle),
+    border-color 160ms var(--settle);
+}
+
+.alchemyPage .sceneSelect:hover {
+  background-color: var(--surface);
+  border-color: var(--foreground);
+}
+
+.iconBtn,
+.lensBtn,
+.toggleBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 10px;
+  background: var(--background);
+  color: var(--foreground);
+  border: 1px solid var(--muted-foreground);
+  border-radius: var(--radius);
+  font:
+    500 11px / 1.2 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--settle),
+    border-color 160ms var(--settle),
+    color 160ms var(--settle);
+}
+
+.iconBtn {
+  width: 44px;
+  padding: 0;
+}
+
+.iconBtn svg {
+  width: 17px;
+  height: 17px;
+}
+
+.lensBtn svg,
+.toggleBtn svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.iconBtn:hover,
+.lensBtn:hover,
+.toggleBtn:hover {
+  background: var(--accent);
+  border-color: var(--foreground);
+}
+
+.transportGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.lensGroup {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 4px;
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  /* bleed room so focus rings are not clipped by the scrollport */
+  padding: 5px;
+  margin: -5px;
+}
+
+.lensGroup::-webkit-scrollbar {
+  display: none;
+}
+
+.topRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.topRight > span,
+.topRight > output,
+.topRight > time {
+  font:
+    400 11px / 1.3 var(--font-iosevka),
+    monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.audioGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-width: 0;
+}
+
+/* One active look for every toggle, lens, transport and bench key. */
+:is(.iconBtn, .lensBtn, .toggleBtn, .toolBtn, .drawerBtn, .hotbarChip):is(
+    [aria-pressed="true"],
+    [aria-checked="true"],
+    [aria-selected="true"],
+    [data-active="true"],
+    [data-state="active"],
+    [data-state="on"]
+  ) {
+  background: var(--rose-deep);
+  border-color: var(--rose-deep);
+  color: var(--primary-foreground);
+}
+
+:is(.iconBtn, .lensBtn, .toggleBtn, .toolBtn, .drawerBtn, .hotbarChip):is(
+    [aria-pressed="true"],
+    [aria-checked="true"],
+    [aria-selected="true"],
+    [data-active="true"],
+    [data-state="active"],
+    [data-state="on"]
+  ):hover {
+  background: color-mix(in srgb, var(--rose-deep) 90%, var(--foreground));
+  border-color: color-mix(in srgb, var(--rose-deep) 90%, var(--foreground));
+  color: var(--primary-foreground);
+}
+
+/* ----------------------------------------------------------------------------
+   stage — vessel hero + bench
+   ---------------------------------------------------------------------------- */
+
+.stageGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+  min-width: 0;
+}
+
+.vesselColumn {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vesselFrame {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 512 / 320;
+  overflow: hidden;
+  border-radius: var(--radius);
+  background: light-dark(#191e1d, #121719);
+  border: 1px solid light-dark(#191e1d, var(--input));
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--background) 10%, transparent),
+    inset 0 0 26px color-mix(in srgb, var(--rose) 14%, transparent);
+  min-width: 0;
+}
+
+.vesselCanvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+  touch-action: none;
+  cursor: crosshair;
+  background: transparent;
+}
+
+.vesselCanvas:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+}
+
+/* The frame clips the canvas, so the keyboard ring lives on the frame. */
+.vesselFrame:has(.vesselCanvas:focus-visible) {
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+}
+
+.vesselFrame:has(.vesselCanvas:focus-visible) .vesselCanvas {
+  outline: none;
+}
+
+.vesselOverlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--background) 78%, transparent);
+  color: var(--foreground);
+  font:
+    500 11px / 1.4 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  text-align: center;
+  pointer-events: none;
+}
+
+.vesselOverlay > * {
+  pointer-events: auto;
+}
+
+.vesselError {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 8px;
+  padding: 20px;
+  overflow: auto;
+  background: var(--background);
+  color: var(--foreground);
+  border-left: 2px solid var(--destructive);
+  text-align: center;
+  font:
+    400 12px / 1.55 var(--font-iosevka),
+    monospace;
+}
+
+.vesselError p {
+  margin: 0;
+  max-width: 46ch;
+  color: var(--foreground);
+}
+
+.vesselError strong,
+.vesselError h2,
+.vesselError h3 {
+  margin: 0;
+  font:
+    600 12px / 1.35 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.04em;
+  color: var(--destructive);
+}
+
+.vesselError button {
+  min-height: 44px;
+  padding: 0 12px;
+  background: var(--background);
+  color: var(--foreground);
+  border: 1px solid var(--destructive);
+  border-radius: var(--radius);
+  font:
+    500 11px / 1.2 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  transition: background-color 160ms var(--settle);
+}
+
+.vesselError button:hover {
+  background: var(--accent);
+}
+
+.vesselBadge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 7px;
+  background: var(--background);
+  color: var(--foreground);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  font:
+    500 10px / 1.4 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.vesselBadge:is(
+    [data-state="live"],
+    [data-state="recording"],
+    [data-live="true"],
+    [data-recording="true"]
+  ) {
+  background: var(--rose-deep);
+  border-color: var(--rose-deep);
+  color: var(--primary-foreground);
+}
+
+/* ----------------------------------------------------------------------------
+   microscope probe — two quiet lines of tabular telemetry under the vessel
+   ---------------------------------------------------------------------------- */
+
+.probe {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+  min-width: 0;
+  min-height: 48px;
+  padding: 6px 10px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  font-family: var(--font-iosevka), monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--foreground);
+}
+
+.probeCell {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.probeSpecimen {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font:
+    500 12px / 1.3 var(--font-iosevka),
+    monospace;
+  color: var(--foreground);
+}
+
+.probeSpecimen > span:not(.probeSwatch) {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.probeSwatch {
+  flex: none;
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border-radius: 2px;
+  border: 1px solid var(--hairline);
+  vertical-align: -1px;
+}
+
+.probeFamily {
+  color: var(--foreground);
+}
+
+.probeLight {
+  align-items: center;
+}
+
+/* The long live line takes its own full-width row and truncates rather than
+   pushing the strip taller; the full checksum is exposed in its title. */
+.probeTelemetry {
+  flex: 1 1 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.probeLabel {
+  flex: none;
+  font:
+    500 9.5px / 1.15 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.probeVal,
+.probeTemp,
+.probePress,
+.probeVolt,
+.probeLight,
+.probeMass {
+  min-width: 0;
+  max-width: 100%;
+  font:
+    500 11px / 1.3 var(--font-iosevka),
+    monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  color: var(--foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ----------------------------------------------------------------------------
+   bench — tool rail, rotary banks, replay, drawers
+   ---------------------------------------------------------------------------- */
+
+.bench {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.benchSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+}
+
+.benchHeading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font:
+    500 10px / 1.3 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--foreground);
+}
+
+.benchHeading::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--hairline);
+}
+
+.benchHeading span {
+  flex: none;
+  font:
+    400 10px / 1.3 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.04em;
+  text-transform: none;
+  color: var(--foreground);
+}
+
+.toolRail {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px 4px;
+  min-width: 0;
+}
+
+.toolBtn {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  min-height: 48px;
+  padding: 5px 3px 4px;
+  background: var(--background);
+  color: var(--foreground);
+  border: 1px solid var(--muted-foreground);
+  border-radius: var(--radius);
+  font-family: var(--font-iosevka), monospace;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--settle),
+    border-color 160ms var(--settle),
+    color 160ms var(--settle);
+}
+
+.toolBtn:hover {
+  background: var(--accent);
+  border-color: var(--foreground);
+}
+
+.toolKey {
+  display: inline-grid;
+  place-items: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 3px;
+  background: transparent;
+  color: inherit;
+  border: 1px solid var(--muted-foreground);
+  border-radius: 2px;
+  font:
+    500 10px / 1 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.02em;
+}
+
+.toolLabel {
+  max-width: 100%;
+  font:
+    500 10px / 1.15 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: inherit;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.toolBtn:is(
+    [aria-pressed="true"],
+    [aria-selected="true"],
+    [data-active="true"],
+    [data-state="active"]
+  )
+  .toolKey {
+  background: transparent;
+  border-color: var(--primary-foreground);
+  color: var(--primary-foreground);
+}
+
+.toolBtn:is(
+    [aria-pressed="true"],
+    [aria-selected="true"],
+    [data-active="true"],
+    [data-state="active"]
+  )
+  .toolLabel {
+  color: var(--primary-foreground);
+}
+
+/* ----------------------------------------------------------------------------
+   rotary dials — Braun-style detent knobs with etched scales
+   ---------------------------------------------------------------------------- */
+
+.dialBank {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.dialCard {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 8px 6px 7px;
+  background: var(--background);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  text-align: center;
+}
+
+.dialCompact {
+  gap: 4px;
+  padding: 6px 4px 5px;
+}
+
+.dialKnob {
+  position: relative;
+  width: 100%;
+  max-width: 92px;
+  aspect-ratio: 1;
+  margin-inline: auto;
+  border-radius: 50%;
+  cursor: grab;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.dialKnob:active {
+  cursor: grabbing;
+}
+
+.dialKnob:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+}
+
+.dialCompact .dialKnob {
+  max-width: 72px;
+}
+
+.dialSvg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.dialTrack {
+  fill: none;
+  stroke: var(--input);
+  stroke-width: 3;
+}
+
+.dialActiveArc {
+  fill: none;
+  stroke: var(--rose-deep);
+  stroke-width: 3;
+  stroke-linecap: round;
+}
+
+.dialTick {
+  stroke: var(--muted-foreground);
+  stroke-width: 1;
+  stroke-linecap: round;
+}
+
+.dialTickMajor {
+  stroke: var(--foreground);
+  stroke-width: 1.5;
+}
+
+.dialHomePip {
+  fill: var(--rose);
+}
+
+.dialCap {
+  fill: var(--background);
+  stroke: var(--input);
+  stroke-width: 1;
+}
+
+.dialNeedle {
+  stroke: var(--rose-deep);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.dialMeta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  width: 100%;
+  min-width: 0;
+}
+
+.dialLabel {
+  max-width: 100%;
+  font:
+    500 10px / 1.25 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dialValue {
+  width: 100%;
+  padding-top: 2px;
+  border-top: 1px solid var(--hairline);
+  font:
+    500 12px / 1.25 var(--font-iosevka),
+    monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.dialCompact .dialLabel {
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+}
+
+.dialCompact .dialValue {
+  padding-top: 1px;
+  font-size: 11px;
+}
+
+.dialKnob[aria-disabled="true"],
+.dialCard:is([aria-disabled="true"], [data-disabled="true"]) .dialKnob {
+  cursor: not-allowed;
+}
+
+/* ----------------------------------------------------------------------------
+   replay bar
+   ---------------------------------------------------------------------------- */
+
+.replayBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 6px 10px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  font-family: var(--font-iosevka), monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--foreground);
+}
+
+.replayBar > span,
+.replayBar > output,
+.replayBar > label,
+.replayBar > time {
+  font:
+    500 10px / 1.3 var(--font-iosevka),
+    monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.replayProgress {
+  flex: 1 1 140px;
+  min-width: 0;
+  width: 100%;
+  height: 44px;
+  margin: 0;
+  background: transparent;
+  accent-color: var(--rose-deep);
+  cursor: pointer;
+}
+
+.replayProgress:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+}
+
+/* ----------------------------------------------------------------------------
+   drawer — native details for replay/share, specs and shortcuts
+   ---------------------------------------------------------------------------- */
+
+.drawer {
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+}
+
+.drawerSummary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  list-style: none;
+  cursor: pointer;
+  font:
+    500 11px / 1.3 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--foreground);
+  transition: color 160ms var(--settle);
+}
+
+.drawerSummary::-webkit-details-marker {
+  display: none;
+}
+
+.drawerSummary::before {
+  content: "+";
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border: 1px solid var(--muted-foreground);
+  border-radius: 2px;
+  font:
+    500 10px / 1 var(--font-iosevka),
+    monospace;
+  color: var(--foreground);
+}
+
+.drawer[open] > .drawerSummary::before {
+  content: "-";
+  border-color: var(--rose-deep);
+  color: var(--rose-deep);
+}
+
+.drawerSummary:hover,
+.drawerSummary:hover::before {
+  color: var(--rose-deep);
+}
+
+.drawerSummary:hover::before {
+  border-color: var(--rose-deep);
+}
+
+.drawerGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 10px;
+  min-width: 0;
+  padding: 0 10px 10px;
+}
+
+.drawerCard {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  background: var(--background);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  color: var(--foreground);
+  font-family: var(--font-iosevka), monospace;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.drawerCard h2,
+.drawerCard h3 {
+  margin: 0;
+  font:
+    500 11px / 1.3 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--foreground);
+}
+
+.drawerCard p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted-foreground);
+}
+
+.drawerCard code {
+  font-family: var(--font-iosevka), monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--foreground);
+}
+
+.drawerCard a {
+  color: var(--rose-deep);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--rose-deep) 45%, transparent);
+  text-underline-offset: 3px;
+}
+
+.drawerActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 2px;
+}
+
+.drawerBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 12px;
+  background: var(--background);
+  color: var(--foreground);
+  border: 1px solid var(--muted-foreground);
+  border-radius: var(--radius);
+  font:
+    500 11px / 1.2 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.04em;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--settle),
+    border-color 160ms var(--settle),
+    color 160ms var(--settle);
+}
+
+.drawerBtn:hover {
+  background: var(--accent);
+  border-color: var(--foreground);
+}
+
+.shortcutTable {
+  width: 100%;
+  border-collapse: collapse;
+  font:
+    400 11.5px / 1.5 var(--font-iosevka),
+    monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--foreground);
+}
+
+.shortcutTable caption {
+  caption-side: bottom;
+  padding-top: 6px;
+  text-align: left;
+  font-size: 10.5px;
+  color: var(--foreground);
+}
+
+.shortcutTable th,
+.shortcutTable td {
+  padding: 4px 8px 4px 0;
+  border-bottom: 1px solid var(--hairline);
+  text-align: left;
+  vertical-align: baseline;
+}
+
+.shortcutTable th {
+  font-weight: 500;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.shortcutTable td {
+  color: var(--foreground);
+}
+
+.shortcutTable tr:last-child th,
+.shortcutTable tr:last-child td {
+  border-bottom: 0;
+}
+
+.shortcutTable kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  background: var(--background);
+  color: var(--foreground);
+  border: 1px solid var(--muted-foreground);
+  border-radius: 2px;
+  font:
+    500 10px / 1.5 var(--font-iosevka),
+    monospace;
+  white-space: nowrap;
+}
+
+.telemetryList {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr));
+  gap: 4px 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+  font:
+    400 11px / 1.5 var(--font-iosevka),
+    monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--foreground);
+}
+
+.telemetryList li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 3px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.telemetryList li:last-child {
+  border-bottom: 0;
+}
+
+.telemetryList dt,
+.telemetryList span:first-child {
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+
+.telemetryList dd,
+.telemetryList span:last-child {
+  margin: 0;
+  color: var(--foreground);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.statusAnnounce {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.sceneHint {
+  margin: 0;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted-foreground);
+}
+
+.sceneHint[hidden] {
+  display: none;
+}
+
+/* ----------------------------------------------------------------------------
+   specimen tray — hotbar, search, families, catalog grid
+   ---------------------------------------------------------------------------- */
+
+.tray {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px;
+  background: var(--background);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+}
+
+.trayTop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hotbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 5px;
+  margin: -5px;
+}
+
+.hotbar::-webkit-scrollbar {
+  display: none;
+}
+
+.hotbar:empty {
+  display: none;
+}
+
+.hotbarChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 0 9px 0 5px;
+  background: var(--surface);
+  color: var(--foreground);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  font:
+    500 11px / 1.2 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--settle),
+    border-color 160ms var(--settle),
+    color 160ms var(--settle);
+}
+
+.hotbarChip:hover {
+  background: var(--accent);
+  border-color: var(--muted-foreground);
+}
+
+.hotbarNum {
+  display: inline-grid;
+  place-items: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 3px;
+  background: var(--secondary);
+  color: var(--foreground);
+  border-radius: 2px;
+  font:
+    500 10px / 1 var(--font-iosevka),
+    monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.hotbarChip:is(
+    [aria-pressed="true"],
+    [aria-selected="true"],
+    [data-active="true"]
+  )
+  .hotbarNum {
+  background: transparent;
+  color: var(--primary-foreground);
+  box-shadow: inset 0 0 0 1px var(--primary-foreground);
+}
+
+.traySearchWrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 340px;
+  margin-left: auto;
+}
+
+.traySearchWrap > svg {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  z-index: 1;
+  width: 14px;
+  height: 14px;
+  transform: translateY(-50%);
+  color: var(--foreground);
+  pointer-events: none;
+}
+
+.alchemyPage .traySearchWrap input.traySearch {
+  width: 100%;
+  min-width: 0;
+  height: 44px;
+  margin: 0;
+  padding: 0 48px 0 30px;
+  background: var(--background);
+  color: var(--foreground);
+  border: 1px solid var(--muted-foreground);
+  border-radius: var(--radius);
+  font:
+    400 12px / 1.2 var(--font-iosevka),
+    monospace;
+  appearance: none;
+  -webkit-appearance: none;
+  transition: border-color 160ms var(--settle);
+}
+
+.alchemyPage .traySearchWrap input.traySearch:hover {
+  border-color: var(--foreground);
+}
+
+.alchemyPage .traySearchWrap input.traySearch::-webkit-search-cancel-button,
+.alchemyPage .traySearchWrap input.traySearch::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.traySearchClear {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius);
+  color: var(--foreground);
+  font:
+    400 14px / 1 var(--font-iosevka),
+    monospace;
+  cursor: pointer;
+  transition: background-color 160ms var(--settle);
+}
+
+.traySearchClear:hover {
+  background: var(--accent);
+}
+
+.traySearchClear svg {
+  width: 14px;
+  height: 14px;
+}
+
+.traySearchClear[hidden] {
+  display: none;
+}
+
+.familyTabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 5px 5px 5px;
+  margin: -5px -5px 0;
+}
+
+.familyTabs::-webkit-scrollbar {
+  display: none;
+}
+
+.familyTab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 0 8px;
+  background: transparent;
+  color: var(--muted-foreground);
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--radius) var(--radius) 0 0;
+  font:
+    500 10.5px / 1.2 var(--font-iosevka),
+    monospace;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 160ms var(--settle),
+    border-color 160ms var(--settle),
+    background-color 160ms var(--settle);
+}
+
+.familyTab:hover {
+  background: var(--accent);
+  color: var(--foreground);
+}
+
+.familyTab:is(
+    [aria-selected="true"],
+    [data-active="true"],
+    [aria-current="true"]
+  ) {
+  color: var(--foreground);
+  border-bottom-color: var(--rose-deep);
+}
+
+.familyCount {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  padding: 1px 4px;
+  background: var(--secondary);
+  color: var(--foreground);
+  border-radius: 2px;
+  font:
+    500 10px / 1.2 var(--font-iosevka),
+    monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+}
+
+.familyTab:is(
+    [aria-selected="true"],
+    [data-active="true"],
+    [aria-current="true"]
+  )
+  .familyCount {
+  background: var(--rose-deep);
+  color: var(--primary-foreground);
+}
+
+.specimenGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  min-width: 0;
+}
+
+.specimenChip {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 5px;
+  min-width: 0;
+  min-height: 52px;
+  padding: 6px 6px 5px;
+  background: var(--surface);
+  color: var(--foreground);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  font-family: var(--font-iosevka), monospace;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--settle),
+    border-color 160ms var(--settle),
+    box-shadow 160ms var(--settle);
+}
+
+.specimenChip:hover {
+  background: var(--background);
+  border-color: var(--muted-foreground);
+}
+
+.specimenChip:is(
+    [aria-selected="true"],
+    [aria-pressed="true"],
+    [data-active="true"]
+  ) {
+  background: var(--background);
+  border-color: var(--rose-deep);
+  box-shadow: inset 0 0 0 1px var(--rose-deep);
+  color: var(--foreground);
+}
+
+.specimenChip:focus-visible {
+  z-index: 1;
+}
+
+.specimenSwatch {
+  flex: none;
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border-radius: 2px;
+  border: 1px solid var(--hairline);
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--background) 25%, transparent);
+}
+
+.specimenSym {
+  font:
+    500 10px / 1.2 var(--font-iosevka),
+    monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.specimenName {
+  flex: 1 1 100%;
+  max-width: 100%;
+  min-width: 0;
+  font:
+    400 11px / 1.25 var(--font-iosevka),
+    monospace;
+  color: var(--foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hotbarChip .specimenName {
+  flex: 0 0 auto;
+}
+
+.hotbarChip:is(
+    [aria-pressed="true"],
+    [aria-selected="true"],
+    [data-active="true"]
+  )
+  .specimenName {
+  color: var(--primary-foreground);
+}
+
+.specimenChip:is(
+    [aria-selected="true"],
+    [aria-pressed="true"],
+    [data-active="true"]
+  )
+  .specimenSym {
+  font-weight: 600;
+}
+
+.specimenChip:is(
+    [aria-selected="true"],
+    [aria-pressed="true"],
+    [data-active="true"]
+  )
+  .specimenName {
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.specimenFooter {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+
+.specimenDesc {
+  margin: 0;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--foreground);
+}
+
+.specimenSpecs {
+  margin: 0;
+  font:
+    400 10.5px / 1.5 var(--font-iosevka),
+    monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+}
+
+/* ----------------------------------------------------------------------------
+   loading skeleton — same footprint as the live lab
+   ---------------------------------------------------------------------------- */
+
+@keyframes alchemyPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.6;
+  }
+}
+
+.loadingShell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  min-width: 0;
+}
+
+.loadingBar {
+  display: block;
+  width: 100%;
+  height: 12px;
+  background: var(--skeleton);
+  border-radius: var(--radius);
+  animation: alchemyPulse 1.8s ease-in-out infinite;
+}
+
+.loadingShell > .loadingBar {
+  height: 44px;
+}
+
+.loadingVessel {
+  width: 100%;
+  aspect-ratio: 512 / 320;
+  background: var(--skeleton);
+  border-radius: var(--radius);
+  animation: alchemyPulse 1.8s ease-in-out infinite;
+}
+
+.loadingBench {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  align-content: start;
+  min-width: 0;
+}
+
+.loadingBench .loadingBar {
+  height: 52px;
+}
+
+.loadingBench .loadingBar:first-child {
+  grid-column: 1 / -1;
+  height: 12px;
+  max-width: 140px;
+}
+
+/* ----------------------------------------------------------------------------
+   responsive: tablet and desktop
+   ---------------------------------------------------------------------------- */
+
+@media (min-width: 601px) {
+  .topStrip {
+    gap: 8px 12px;
+    padding-bottom: 12px;
+  }
+
+  .topStrip .topGroup,
+  .topStrip .sceneControl {
+    flex: 0 1 auto;
+  }
+
+  .alchemyPage .sceneSelect {
+    height: 36px;
+  }
+
+  .loadingShell {
+    gap: 14px;
+  }
+
+  .loadingShell > .loadingBar {
+    height: 36px;
+  }
+
+  .iconBtn,
+  .lensBtn,
+  .toggleBtn {
+    min-width: 36px;
+    min-height: 36px;
+  }
+
+  .vesselError button {
+    min-height: 36px;
+  }
+
+  .iconBtn {
+    width: 36px;
+  }
+
+  .iconBtn svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .lensGroup {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    overflow-x: visible;
+    padding: 0;
+    margin: 0;
+  }
+
+  .vesselColumn {
+    gap: 8px;
+  }
+
+  .toolRail {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    gap: 6px 4px;
+  }
+
+  .dialBank {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .replayProgress {
+    height: 24px;
+  }
+
+  .hotbarChip {
+    min-height: 32px;
+  }
+
+  .alchemyPage .traySearchWrap input.traySearch {
+    height: 36px;
+    padding: 0 40px 0 10px;
+  }
+
+  .traySearchClear {
+    width: 32px;
+    height: 32px;
+  }
+
+  .familyTab {
+    min-height: 34px;
+  }
+
+  .specimenGrid {
+    grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  }
+
+  .drawerBtn {
+    min-height: 36px;
+  }
+
+  .drawerGrid {
+    padding: 0 12px 12px;
+    gap: 12px;
+  }
+
+  .drawerSummary {
+    padding: 8px 12px;
+  }
+}
+
+@media (min-width: 1001px) {
+  .stageGrid {
+    grid-template-columns: 512px minmax(0, 1fr);
+    column-gap: 24px;
+    row-gap: 0;
+    align-items: start;
+  }
+
+  .bench {
+    gap: 12px;
+  }
+
+  .benchSection {
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .dialCard {
+    gap: 6px;
+    padding: 10px 8px 8px;
+  }
+
+  .tray {
+    padding: 12px;
+  }
+
+  .probe {
+    padding: 4px 12px;
+  }
+
+  .drawerGrid {
+    padding: 0 12px 12px;
+  }
+
+  .loadingShell {
+    grid-template-columns: 512px minmax(0, 1fr);
+    column-gap: 24px;
+    align-items: start;
+  }
+
+  .loadingShell > .loadingBar {
+    grid-column: 1 / -1;
+  }
+
+  .loadingVessel {
+    grid-column: 1;
+  }
+
+  .loadingBench {
+    grid-column: 2;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .loadingBench .loadingBar {
+    height: 72px;
+  }
+
+  .loadingBench .loadingBar:first-child {
+    height: 12px;
+  }
+}
+
+/* 1440x900 bench layout: instrument column beside an 896px-max vessel. */
+@media (min-width: 1300px) and (min-height: 840px) {
+  .stageGrid {
+    grid-template-columns: minmax(0, 896px) 208px;
+    column-gap: 24px;
+  }
+
+  .bench {
+    gap: 10px;
+  }
+
+  .bench .benchSection {
+    gap: 8px;
+    padding: 8px;
+  }
+
+  .bench .toolRail {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+  }
+
+  .bench .toolBtn {
+    min-height: 44px;
+    padding: 4px 2px 3px;
+  }
+
+  .bench .dialBank {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .bench .dialCard {
+    gap: 4px;
+    padding: 6px 4px 5px;
+  }
+
+  .bench .dialKnob {
+    max-width: 72px;
+  }
+
+  .bench .dialLabel {
+    font-size: 9.5px;
+    letter-spacing: 0.06em;
+  }
+
+  .bench .dialValue {
+    padding-top: 1px;
+    font-size: 11px;
+  }
+
+  .loadingShell {
+    grid-template-columns: minmax(0, 896px) 208px;
+    column-gap: 24px;
+  }
+
+  .loadingBench {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .loadingBench .loadingBar {
+    height: 56px;
+  }
+
+  .loadingBench .loadingBar:first-child {
+    height: 12px;
+  }
+}
+
+/* ----------------------------------------------------------------------------
+   responsive: phone (390x844 target, 342px inner content)
+   ---------------------------------------------------------------------------- */
+
+@media (max-width: 600px) {
+  .alchemyPage {
+    gap: 12px;
+  }
+
+  .studio {
+    gap: 12px;
+  }
+
+  .topStrip {
+    gap: 8px;
+  }
+
+  .topStrip .sceneControl {
+    gap: 5px;
+    font-size: 9.5px;
+    letter-spacing: 0.08em;
+  }
+
+  .alchemyPage .sceneSelect {
+    padding: 0 26px 0 8px;
+    background-position:
+      calc(100% - 13px) calc(50% - 2px),
+      calc(100% - 8px) calc(50% - 2px);
+  }
+
+  .lensGroup {
+    flex: 1 1 140px;
+  }
+
+  .lensBtn,
+  .toggleBtn {
+    padding: 0 8px;
+    font-size: 10px;
+  }
+
+  .benchSection {
+    padding: 10px;
+  }
+
+  .dialCard {
+    padding: 8px 6px 8px;
+  }
+
+  .dialKnob {
+    max-width: 96px;
+  }
+
+  .replayBar {
+    padding: 6px 8px;
+  }
+
+  .drawerSummary {
+    padding: 8px 10px;
+  }
+
+  .drawerGrid {
+    gap: 8px;
+    padding: 0 8px 8px;
+  }
+
+  .tray {
+    padding: 10px;
+  }
+
+  .hotbar {
+    flex: 1 1 100%;
+  }
+
+  .traySearchWrap {
+    flex: 1 1 100%;
+    max-width: none;
+    margin-left: 0;
+  }
+
+  .familyTab {
+    padding: 0 6px;
+  }
+
+  .specimenGrid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
+  }
+
+  .specimenChip {
+    min-height: 56px;
+    padding: 6px 5px 5px;
+  }
+
+  .probe {
+    gap: 1px 8px;
+    min-height: 52px;
+    padding: 3px 8px;
+  }
+
+  .probeSpecimen {
+    gap: 4px;
+    font-size: 10.5px;
+  }
+
+  .probeSwatch {
+    width: 9px;
+    height: 9px;
+  }
+
+  .probeLabel {
+    font-size: 8.5px;
+  }
+
+  .probeVal,
+  .probeTemp,
+  .probePress,
+  .probeVolt,
+  .probeLight,
+  .probeMass {
+    font-size: 10px;
+  }
+
+  .loadingShell {
+    gap: 12px;
+  }
+}
+
+/* ----------------------------------------------------------------------------
+   reduced motion — snap every module transition, pulse included
+   ---------------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .alchemyPage *,
+  .alchemyPage *::before,
+  .alchemyPage *::after,
+  .loadingShell,
+  .loadingShell * {
+    animation-duration: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .loadingBar,
+  .loadingVessel {
+    animation: none !important;
+  }
+}

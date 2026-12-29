@@ -1,0 +1,1390 @@
+namespace alchemy_core
+
+// Preset and geometry tests for alchemy_core.
+//
+// Covers every presets_geom.blood primitive (including the 11 exact catalog
+// test vectors), all 12 curated scenes (materials, headers, self-powered
+// lasers, scene invariants), determinism and fallback behavior, and the
+// zero-allocation load_preset entry point.
+
+// Count cells in the MAT plane (OFF_MAT == 0) equal to mat.
+priv fn c8_count_mat(c8: [u8], mat: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..N {
+        if c8[i] == mat {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+// Count non-air cells in the MAT plane.
+priv fn c8_count_non_air(c8: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..N {
+        if c8[i] != MAT_AIR {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+
+// ---- leaf8A ----
+// W2B-4 Coord-8 leaf8A: presets_geom.blood catalog vectors and primitive tests.
+// Fragment only: coordinator supplies `namespace alchemy_core` and the shared
+// c8_count_mat / c8_count_non_air helpers.
+
+test "geom catalog: fill_rect 0,0..2,1 is 6 cells bbox 0,0,2,1" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    fill_rect(mut c8, mut c32, mut f, 0, 0, 2, 1, MAT_STONE, 0, 2950)
+    assert c8_count_non_air(c8) == 6u64
+    assert c8_count_mat(c8, MAT_STONE) == 6u64
+    let minx: u64 = 999999u64
+    let maxx: u64 = 0u64
+    let miny: u64 = 999999u64
+    let maxy: u64 = 0u64
+    for i in 0u64..N {
+        if c8[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < minx { minx = x }
+            if x > maxx { maxx = x }
+            if y < miny { miny = y }
+            if y > maxy { maxy = y }
+        }
+    }
+    assert minx == 0u64 && maxx == 2u64 && miny == 0u64 && maxy == 1u64
+}
+
+test "geom catalog: fill_rect -2,-2..2,2 clamps to 9 cells bbox 0,0,2,2" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    fill_rect(mut c8, mut c32, mut f, -2, -2, 2, 2, MAT_STONE, 0, 2950)
+    assert c8_count_non_air(c8) == 9u64
+    assert c8_count_mat(c8, MAT_STONE) == 9u64
+    let minx: u64 = 999999u64
+    let maxx: u64 = 0u64
+    let miny: u64 = 999999u64
+    let maxy: u64 = 0u64
+    for i in 0u64..N {
+        if c8[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < minx { minx = x }
+            if x > maxx { maxx = x }
+            if y < miny { miny = y }
+            if y > maxy { maxy = y }
+        }
+    }
+    assert minx == 0u64 && maxx == 2u64 && miny == 0u64 && maxy == 2u64
+}
+
+test "geom catalog: stroke_rect 0,0..9,9 t=2 is 64 cells bbox 0,0,9,9" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    stroke_rect(mut c8, mut c32, mut f, 0, 0, 9, 9, 2, MAT_STONE, 0, 2950)
+    assert c8_count_non_air(c8) == 64u64
+    assert c8_count_mat(c8, MAT_STONE) == 64u64
+    let minx: u64 = 999999u64
+    let maxx: u64 = 0u64
+    let miny: u64 = 999999u64
+    let maxy: u64 = 0u64
+    for i in 0u64..N {
+        if c8[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < minx { minx = x }
+            if x > maxx { maxx = x }
+            if y < miny { miny = y }
+            if y > maxy { maxy = y }
+        }
+    }
+    assert minx == 0u64 && maxx == 9u64 && miny == 0u64 && maxy == 9u64
+}
+
+test "geom catalog: fill_circle 10,10 r=3 is 29 cells bbox 7,7,13,13" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    fill_circle(mut c8, mut c32, mut f, 10, 10, 3, MAT_STONE, 0, 2950)
+    assert c8_count_non_air(c8) == 29u64
+    assert c8_count_mat(c8, MAT_STONE) == 29u64
+    let minx: u64 = 999999u64
+    let maxx: u64 = 0u64
+    let miny: u64 = 999999u64
+    let maxy: u64 = 0u64
+    for i in 0u64..N {
+        if c8[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < minx { minx = x }
+            if x > maxx { maxx = x }
+            if y < miny { miny = y }
+            if y > maxy { maxy = y }
+        }
+    }
+    assert minx == 7u64 && maxx == 13u64 && miny == 7u64 && maxy == 13u64
+}
+
+test "geom catalog: stroke_arc full annulus is 2636 cells bbox 96,120,208,232" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    stroke_arc(mut c8, mut c32, mut f, 152, 176, 48, 56, 0, 360, MAT_STONE, 0, 2950)
+    assert c8_count_non_air(c8) == 2636u64
+    assert c8_count_mat(c8, MAT_STONE) == 2636u64
+    let minx: u64 = 999999u64
+    let maxx: u64 = 0u64
+    let miny: u64 = 999999u64
+    let maxy: u64 = 0u64
+    for i in 0u64..N {
+        if c8[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < minx { minx = x }
+            if x > maxx { maxx = x }
+            if y < miny { miny = y }
+            if y > maxy { maxy = y }
+        }
+    }
+    assert minx == 96u64 && maxx == 208u64 && miny == 120u64 && maxy == 232u64
+}
+
+test "geom catalog: stroke_arc 350..20 wrap is 218 cells bbox 198,167,208,194" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    stroke_arc(mut c8, mut c32, mut f, 152, 176, 48, 56, 350, 20, MAT_STONE, 0, 2950)
+    assert c8_count_non_air(c8) == 218u64
+    assert c8_count_mat(c8, MAT_STONE) == 218u64
+    let minx: u64 = 999999u64
+    let maxx: u64 = 0u64
+    let miny: u64 = 999999u64
+    let maxy: u64 = 0u64
+    for i in 0u64..N {
+        if c8[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < minx { minx = x }
+            if x > maxx { maxx = x }
+            if y < miny { miny = y }
+            if y > maxy { maxy = y }
+        }
+    }
+    assert minx == 198u64 && maxx == 208u64 && miny == 167u64 && maxy == 194u64
+}
+
+test "geom catalog: fill_triangle right 4 is 15 cells bbox 0,0,4,4" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    fill_triangle(mut c8, mut c32, mut f, 0, 0, 4, 0, 0, 4, MAT_STONE, 0, 2950)
+    assert c8_count_non_air(c8) == 15u64
+    assert c8_count_mat(c8, MAT_STONE) == 15u64
+    let minx: u64 = 999999u64
+    let maxx: u64 = 0u64
+    let miny: u64 = 999999u64
+    let maxy: u64 = 0u64
+    for i in 0u64..N {
+        if c8[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < minx { minx = x }
+            if x > maxx { maxx = x }
+            if y < miny { miny = y }
+            if y > maxy { maxy = y }
+        }
+    }
+    assert minx == 0u64 && maxx == 4u64 && miny == 0u64 && maxy == 4u64
+}
+
+test "geom catalog: draw_line diagonal 0,0..4,4 t=1 is 13 cells bbox 0,0,4,4" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    draw_line(mut c8, mut c32, mut f, 0, 0, 4, 4, 1, MAT_STONE, 0, 2950)
+    assert c8_count_non_air(c8) == 13u64
+    assert c8_count_mat(c8, MAT_STONE) == 13u64
+    let minx: u64 = 999999u64
+    let maxx: u64 = 0u64
+    let miny: u64 = 999999u64
+    let maxy: u64 = 0u64
+    for i in 0u64..N {
+        if c8[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < minx { minx = x }
+            if x > maxx { maxx = x }
+            if y < miny { miny = y }
+            if y > maxy { maxy = y }
+        }
+    }
+    assert minx == 0u64 && maxx == 4u64 && miny == 0u64 && maxy == 4u64
+}
+
+test "geom catalog: fill_convex_lens is 171 cells bbox 165,232,171,272" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    fill_convex_lens(mut c8, mut c32, mut f, 168, 252, 20, 88, MAT_LENS, 0)
+    assert c8_count_non_air(c8) == 171u64
+    assert c8_count_mat(c8, MAT_LENS) == 171u64
+    let minx: u64 = 999999u64
+    let maxx: u64 = 0u64
+    let miny: u64 = 999999u64
+    let maxy: u64 = 0u64
+    for i in 0u64..N {
+        if c8[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < minx { minx = x }
+            if x > maxx { maxx = x }
+            if y < miny { miny = y }
+            if y > maxy { maxy = y }
+        }
+    }
+    assert minx == 165u64 && maxx == 171u64 && miny == 232u64 && maxy == 272u64
+}
+
+test "geom catalog: fill_parabolic_mirror dir0 is 63 cells bbox 20,62,23,82" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    fill_parabolic_mirror(mut c8, mut c32, mut f, 22, 72, 16, 10, 0, 3, MAT_MIRROR)
+    assert c8_count_non_air(c8) == 63u64
+    assert c8_count_mat(c8, MAT_MIRROR) == 63u64
+    let minx: u64 = 999999u64
+    let maxx: u64 = 0u64
+    let miny: u64 = 999999u64
+    let maxy: u64 = 0u64
+    for i in 0u64..N {
+        if c8[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < minx { minx = x }
+            if x > maxx { maxx = x }
+            if y < miny { miny = y }
+            if y > maxy { maxy = y }
+        }
+    }
+    assert minx == 20u64 && maxx == 23u64 && miny == 62u64 && maxy == 82u64
+}
+
+test "geom catalog: scatter_rect density 25 salt 123 is 22 cells within 0..9" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    scatter_rect(mut c8, mut c32, mut f, 0, 0, 9, 9, MAT_ALGAE, 25, 123, 2950)
+    assert c8_count_non_air(c8) == 22u64
+    assert c8_count_mat(c8, MAT_ALGAE) == 22u64
+    let minx: u64 = 999999u64
+    let maxx: u64 = 0u64
+    let miny: u64 = 999999u64
+    let maxy: u64 = 0u64
+    for i in 0u64..N {
+        if c8[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < minx { minx = x }
+            if x > maxx { maxx = x }
+            if y < miny { miny = y }
+            if y > maxy { maxy = y }
+        }
+    }
+    assert minx <= maxx && miny <= maxy
+    assert minx >= 0u64 && minx <= 9u64
+    assert maxx <= 9u64
+    assert miny <= 9u64
+    assert maxy <= 9u64
+}
+
+test "geom draw_arch builds upper semicircle and downward legs" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    draw_arch(mut c8, mut c32, mut f, 100, 100, 20, 26, 8, MAT_STONE, 0, 2950)
+    let count = c8_count_non_air(c8)
+    assert count > 0u64
+    assert c8_count_mat(c8, MAT_STONE) == count
+    let minx: u64 = 999999u64
+    let maxx: u64 = 0u64
+    let miny: u64 = 999999u64
+    let maxy: u64 = 0u64
+    let bad: u64 = 0u64
+    let arc_cells: u64 = 0u64
+    let leg_cells: u64 = 0u64
+    for i in 0u64..N {
+        if c8[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < minx { minx = x }
+            if x > maxx { maxx = x }
+            if y < miny { miny = y }
+            if y > maxy { maxy = y }
+            let dx = x.to_i32() - 100
+            let adx = if dx < 0 { -dx } else { dx }
+            if y <= 100u64 {
+                let dy = y.to_i32() - 100
+                let d2 = dx * dx + dy * dy
+                if d2 < 400 || d2 > 676 { bad = bad + 1u64 }
+                arc_cells = arc_cells + 1u64
+            } else {
+                // Legs occupy x in [74,80] and [120,126], y in [101,108].
+                let leg_x: bool = (adx >= 20 && adx <= 26)
+                if !leg_x || y > 108u64 { bad = bad + 1u64 }
+                leg_cells = leg_cells + 1u64
+            }
+        }
+    }
+    assert bad == 0u64
+    assert miny >= 74u64
+    assert maxy == 108u64
+    assert minx >= 74u64 && maxx <= 126u64
+    assert arc_cells > 0u64
+    assert leg_cells == 112u64
+    // Both legs are solid stone from cy+1 through cy+leg_h.
+    for yy in 101u64..=108u64 {
+        for xx in 74u64..=80u64 {
+            assert c8[cell_idx(xx, yy)] == MAT_STONE
+        }
+        for xx in 120u64..=126u64 {
+            assert c8[cell_idx(xx, yy)] == MAT_STONE
+        }
+    }
+}
+
+test "geom place_vessel open-top glass walls and interior water rect" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    // Rect x=60..140, y=70..130; 3-cell walls; interior water from y=90.
+    place_vessel(mut c8, mut c32, mut f, 60, 70, 140, 130, 3, MAT_GLASS, MAT_WATER, 90, 2950, 2775)
+    let glass: u64 = 0u64
+    let water: u64 = 0u64
+    let out_bad: u64 = 0u64
+    let temp_bad: u64 = 0u64
+    for i in 0u64..N {
+        let m = c8[i]
+        if m != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < 60u64 || x > 140u64 || y < 70u64 || y > 130u64 { out_bad = out_bad + 1u64 }
+            if m == MAT_GLASS {
+                glass = glass + 1u64
+                if c32[OFF_TEMP + i] != 2950i32 { temp_bad = temp_bad + 1u64 }
+            }
+            if m == MAT_WATER {
+                water = water + 1u64
+                if c32[OFF_TEMP + i] != 2775i32 { temp_bad = temp_bad + 1u64 }
+                if x < 63u64 || x > 137u64 || y < 90u64 || y > 127u64 { out_bad = out_bad + 1u64 }
+            }
+        }
+    }
+    // Wall union: 2 side bands (3*61 each) + bottom band (3*81) minus 2 overlaps (9 each) = 591.
+    assert glass == 591u64
+    // Interior fill: 75 columns x 38 rows = 2850 cells.
+    assert water == 2850u64
+    assert out_bad == 0u64
+    assert temp_bad == 0u64
+    assert c8_count_mat(c8, MAT_GLASS) == glass
+    assert c8_count_mat(c8, MAT_WATER) == water
+    assert c8_count_non_air(c8) == glass + water
+    // Top edge is open: no wall across the top and no fill above fill_top_y.
+    assert c8[cell_idx(100u64, 70u64)] == MAT_AIR
+    assert c8[cell_idx(100u64, 89u64)] == MAT_AIR
+    assert c8[cell_idx(60u64, 100u64)] == MAT_GLASS
+    assert c8[cell_idx(140u64, 100u64)] == MAT_GLASS
+    assert c8[cell_idx(100u64, 130u64)] == MAT_GLASS
+    assert c8[cell_idx(100u64, 90u64)] == MAT_WATER
+}
+
+test "geom fill_terrain_noise columns run y_base to y_bottom deterministically" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    let c8bv = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32bv = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fbv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sbv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8b = c8bv.view_of_mut()
+    let c32b = c32bv.view_of_mut()
+    let fb = fbv.view_of_mut()
+    let sb = sbv.view_of_mut()
+    assert sb.len() == SCRATCH_I32_LEN
+
+    // amp=0 is flat: 40 columns x 30 rows = 1200 cells.
+    fill_terrain_noise(mut c8, mut c32, mut f, 20, 59, 100, 129, 0, 777, MAT_STONE, 0, 2950)
+    assert c8_count_mat(c8, MAT_STONE) == 1200u64
+    assert c8_count_non_air(c8) == 1200u64
+    assert c8[cell_idx(20u64, 100u64)] == MAT_STONE
+    assert c8[cell_idx(59u64, 129u64)] == MAT_STONE
+    assert c8[cell_idx(20u64, 99u64)] == MAT_AIR
+    assert c8[cell_idx(59u64, 130u64)] == MAT_AIR
+
+    // amp=8 varies the top within [y_base, y_base+amp]; each column is a solid
+    // contiguous run from its top through y_bottom.
+    fill_terrain_noise(mut c8b, mut c32b, mut fb, 20, 59, 100, 129, 8, 777, MAT_STONE, 0, 2950)
+    let noisy = c8_count_mat(c8b, MAT_STONE)
+    assert noisy >= 880u64
+    assert noisy <= 1200u64
+    assert c8_count_non_air(c8b) == noisy
+    let bad: u64 = 0u64
+    for i in 0u64..N {
+        if c8b[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < 20u64 || x > 59u64 || y < 100u64 || y > 129u64 { bad = bad + 1u64 }
+        }
+    }
+    assert bad == 0u64
+    let col_total: u64 = 0u64
+    for x in 20u64..=59u64 {
+        let first_solid: u64 = 999u64
+        for y in 100u64..=129u64 {
+            if c8b[cell_idx(x, y)] == MAT_STONE && first_solid == 999u64 {
+                first_solid = y
+            }
+        }
+        assert first_solid >= 100u64 && first_solid <= 129u64
+        for y in 100u64..=129u64 {
+            let want: bool = y >= first_solid
+            let got: bool = c8b[cell_idx(x, y)] == MAT_STONE
+            assert got == want
+        }
+        col_total = col_total + (129u64 - first_solid + 1u64)
+    }
+    assert col_total == noisy
+    // Salt-777 amp-8 surface starts at or below y_base+amp.
+    assert c8b[cell_idx(20u64, 129u64)] == MAT_STONE
+    assert c8b[cell_idx(59u64, 129u64)] == MAT_STONE
+
+    // Deterministic across fresh arenas: identical byte planes at amp=8.
+    clear_world(mut c8, mut c32, mut f, mut s, 1u64)
+    fill_terrain_noise(mut c8, mut c32, mut f, 20, 59, 100, 129, 8, 777, MAT_STONE, 0, 2950)
+    assert c8_count_mat(c8, MAT_STONE) == noisy
+    let all_diff: u64 = 0u64
+    for i in 0u64..N {
+        if c8[i] != c8b[i] { all_diff = all_diff + 1u64 }
+    }
+    assert all_diff == 0u64
+}
+
+test "geom place_laser self powered variant bits and stored energy" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    place_laser(mut c8, mut c32, mut f, 40, 40, 4, 3, 3u8, 4u8, true, 128u8, 55555)
+    assert c8_count_non_air(c8) == 12u64
+    assert c8_count_mat(c8, MAT_LASER) == 12u64
+    // variant = (dir 3) | (color 4 << 3) | (64 self_powered) = 3 + 32 + 64 = 99
+    for yy in 0u64..3u64 {
+        for xx in 0u64..4u64 {
+            let idx = (40u64 + yy) * 512u64 + 40u64 + xx
+            assert c8[OFF_MAT + idx] == MAT_LASER
+            assert c8[OFF_VARIANT + idx] == 99u8
+            assert c32[OFF_STORE + idx] == 55555i32
+        }
+    }
+}
+
+test "geom place_laser unpowered variant clears bit 64" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    place_laser(mut c8, mut c32, mut f, 40, 40, 4, 3, 0u8, 1u8, false, 128u8, 1234)
+    assert c8_count_non_air(c8) == 12u64
+    assert c8_count_mat(c8, MAT_LASER) == 12u64
+    // variant = (dir 0) | (color 1 << 3) | 0 = 8
+    for yy in 0u64..3u64 {
+        for xx in 0u64..4u64 {
+            let idx = (40u64 + yy) * 512u64 + 40u64 + xx
+            assert c8[OFF_MAT + idx] == MAT_LASER
+            assert c8[OFF_VARIANT + idx] == 8u8
+            assert c32[OFF_STORE + idx] == 1234i32
+        }
+    }
+}
+
+test "geom place_spawner variant life and temperature" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    place_spawner(mut c8, mut c32, mut f, 20, 30, 3, 2, MAT_WATER, 10, 2775)
+    assert c8_count_non_air(c8) == 6u64
+    assert c8_count_mat(c8, MAT_SPAWNER) == 6u64
+    for yy in 0u64..2u64 {
+        for xx in 0u64..3u64 {
+            let idx = (30u64 + yy) * 512u64 + 20u64 + xx
+            assert c8[OFF_MAT + idx] == MAT_SPAWNER
+            assert c8[OFF_VARIANT + idx] == MAT_WATER
+            assert c8[OFF_LIFE + idx] == 10u8
+            assert c32[OFF_TEMP + idx] == 2775i32
+        }
+    }
+}
+
+test "geom place_device battery charge store and temperature" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    place_device(mut c8, mut c32, mut f, 50, 60, 4, 3, MAT_BATTERY, 2, 0, 255, 50000, 3000)
+    assert c8_count_non_air(c8) == 12u64
+    assert c8_count_mat(c8, MAT_BATTERY) == 12u64
+    for yy in 0u64..3u64 {
+        for xx in 0u64..4u64 {
+            let idx = (60u64 + yy) * 512u64 + 50u64 + xx
+            assert c8[OFF_MAT + idx] == MAT_BATTERY
+            assert c8[OFF_VARIANT + idx] == 2u8
+            assert c8[OFF_CHARGE + idx] == 255u8
+            assert c32[OFF_STORE + idx] == 50000i32
+            assert c32[OFF_TEMP + idx] == 3000i32
+        }
+    }
+}
+
+test "geom clamp fill_circle negative origin stays in bounds" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    fill_circle(mut c8, mut c32, mut f, -5, -5, 8, MAT_STONE, 0, 2950)
+    let count = c8_count_non_air(c8)
+    assert count > 0u64
+    assert c8_count_mat(c8, MAT_STONE) == count
+}
+
+test "geom clamp fill_rect past right and bottom edges" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    fill_rect(mut c8, mut c32, mut f, 500, 310, 520, 330, MAT_STONE, 0, 2950)
+    let count = c8_count_non_air(c8)
+    assert count > 0u64
+    assert c8_count_mat(c8, MAT_STONE) == count
+    let minx: u64 = 999999u64
+    let miny: u64 = 999999u64
+    for i in 0u64..N {
+        if c8[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x < minx { minx = x }
+            if y < miny { miny = y }
+        }
+    }
+    assert minx >= 500u64 && minx <= 511u64
+    assert miny >= 310u64 && miny <= 319u64
+}
+
+test "geom clamp stroke_arc past right edge stays in bounds" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    stroke_arc(mut c8, mut c32, mut f, 500, 100, 48, 56, 0, 360, MAT_STONE, 0, 2950)
+    let count = c8_count_non_air(c8)
+    assert count > 0u64
+    assert c8_count_mat(c8, MAT_STONE) == count
+    let bad: u64 = 0u64
+    for i in 0u64..N {
+        if c8[i] != 0u8 {
+            let x = i % 512u64
+            let y = i / 512u64
+            if x > 511u64 || y > 319u64 { bad = bad + 1u64 }
+        }
+    }
+    assert bad == 0u64
+}
+
+test "geom clamp draw_line negative start stays in bounds" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    assert s.len() == SCRATCH_I32_LEN
+    draw_line(mut c8, mut c32, mut f, -20, 10, 20, 10, 1, MAT_STONE, 0, 2950)
+    let count = c8_count_non_air(c8)
+    assert count > 0u64
+    assert c8_count_mat(c8, MAT_STONE) == count
+}
+
+
+// ---- leaf8B ----
+// Leaf 8B: per-preset header, ambient/sun, material presence and laser invariants
+// for scene presets 0..5. Uses predefined helpers c8_count_mat and c8_count_non_air.
+
+test "preset 0 headers ambient materials and laser invariant" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    let loaded: u32 = load_preset(mut c8, mut c32, mut f, mut s, 0, 1u64)
+    assert loaded <= 163840u32
+    assert f[HDR_PRESET_ID] == 0i32
+    assert f[HDR_ACTIVE_CHUNKS] == 640i32
+    assert f[HDR_AMBIENT_TEMP] == 2950i32
+    assert f[HDR_SUN_INTENSITY] == 45i32
+
+    assert c8_count_mat(c8, MAT_GLASS) > 0u64
+    assert c8_count_mat(c8, MAT_LASER) > 0u64
+    assert c8_count_mat(c8, MAT_MIRROR) > 0u64
+    assert c8_count_mat(c8, MAT_PRISM) > 0u64
+    assert c8_count_mat(c8, MAT_SOLAR_CELL) > 0u64
+    assert c8_count_mat(c8, MAT_WATER) > 0u64
+    assert c8_count_mat(c8, MAT_LAVA) > 0u64
+    assert c8_count_mat(c8, MAT_OBSIDIAN) > 0u64
+    assert c8_count_mat(c8, MAT_STEAM) > 0u64
+    assert c8_count_mat(c8, MAT_SOIL) > 0u64
+    assert c8_count_mat(c8, MAT_MOSS) > 0u64
+    assert c8_count_mat(c8, MAT_VINE) > 0u64
+    assert c8_count_mat(c8, MAT_ALGAE) > 0u64
+    assert c8_count_mat(c8, MAT_FIREFLY) > 0u64
+    assert c8_count_mat(c8, MAT_TUNGSTEN) > 0u64
+
+    assert c8_count_non_air(c8) > 1000u64
+
+    let lasers: u64 = c8_count_mat(c8, MAT_LASER)
+    assert lasers > 0u64
+    for i in 0..N {
+        if c8[i] == MAT_LASER {
+            assert (c8[OFF_VARIANT + i] & 64u8) != 0u8
+            assert c32[OFF_STORE + i] > 0i32
+        }
+    }
+}
+
+test "preset 1 headers ambient materials and laser invariant" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    let loaded: u32 = load_preset(mut c8, mut c32, mut f, mut s, 1, 1u64)
+    assert loaded <= 163840u32
+    assert f[HDR_PRESET_ID] == 1i32
+    assert f[HDR_ACTIVE_CHUNKS] == 640i32
+    assert f[HDR_AMBIENT_TEMP] == 2950i32
+    assert f[HDR_SUN_INTENSITY] == 10i32
+
+    assert c8_count_mat(c8, MAT_LASER) > 0u64
+    assert c8_count_mat(c8, MAT_MIRROR) > 0u64
+    assert c8_count_mat(c8, MAT_PRISM) > 0u64
+    assert c8_count_mat(c8, MAT_LENS) > 0u64
+    assert c8_count_mat(c8, MAT_PHOSPHOR) > 0u64
+    assert c8_count_mat(c8, MAT_SOLAR_CELL) > 0u64
+    assert c8_count_mat(c8, MAT_DIAMOND) > 0u64
+    assert c8_count_mat(c8, MAT_LIGHT_PIPE) > 0u64
+    assert c8_count_mat(c8, MAT_GUNPOWDER) > 0u64
+    assert c8_count_mat(c8, MAT_WOOD) > 0u64
+
+    assert c8_count_mat(c8, MAT_PRISM) >= 2u64
+
+    let lasers: u64 = c8_count_mat(c8, MAT_LASER)
+    assert lasers > 0u64
+    for i in 0..N {
+        if c8[i] == MAT_LASER {
+            assert (c8[OFF_VARIANT + i] & 64u8) != 0u8
+            assert c32[OFF_STORE + i] > 0i32
+        }
+    }
+}
+
+test "preset 2 headers ambient and circuit materials" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    let loaded: u32 = load_preset(mut c8, mut c32, mut f, mut s, 2, 1u64)
+    assert loaded <= 163840u32
+    assert f[HDR_PRESET_ID] == 2i32
+    assert f[HDR_ACTIVE_CHUNKS] == 640i32
+    assert f[HDR_AMBIENT_TEMP] == 2950i32
+    assert f[HDR_SUN_INTENSITY] == 20i32
+
+    assert c8_count_mat(c8, MAT_BATTERY) > 0u64
+    assert c8_count_mat(c8, MAT_CAPACITOR) > 0u64
+    assert c8_count_mat(c8, MAT_COPPER) > 0u64
+    assert c8_count_mat(c8, MAT_TUNGSTEN) > 0u64
+    assert c8_count_mat(c8, MAT_SUPERCONDUCTOR) > 0u64
+    assert c8_count_mat(c8, MAT_BRINE) > 0u64
+    assert c8_count_mat(c8, MAT_GRAPHITE) > 0u64
+    assert c8_count_mat(c8, MAT_GROUND) > 0u64
+
+    assert c8_count_mat(c8, MAT_BATTERY) >= 8u64
+}
+
+test "preset 3 headers ambient and ecology materials" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    let loaded: u32 = load_preset(mut c8, mut c32, mut f, mut s, 3, 1u64)
+    assert loaded <= 163840u32
+    assert f[HDR_PRESET_ID] == 3i32
+    assert f[HDR_ACTIVE_CHUNKS] == 640i32
+    assert f[HDR_AMBIENT_TEMP] == 2990i32
+    assert f[HDR_SUN_INTENSITY] == 85i32
+
+    assert c8_count_mat(c8, MAT_GLASS) > 0u64
+    assert c8_count_mat(c8, MAT_SOIL) > 0u64
+    assert c8_count_mat(c8, MAT_WATER) > 0u64
+    assert c8_count_mat(c8, MAT_SEED) > 0u64
+    assert c8_count_mat(c8, MAT_ROOT) > 0u64
+    assert c8_count_mat(c8, MAT_STEM) > 0u64
+    assert c8_count_mat(c8, MAT_LEAF) > 0u64
+    assert c8_count_mat(c8, MAT_VINE) > 0u64
+    assert c8_count_mat(c8, MAT_MOSS) > 0u64
+    assert c8_count_mat(c8, MAT_ALGAE) > 0u64
+    assert c8_count_mat(c8, MAT_BRINE) > 0u64
+    assert c8_count_mat(c8, MAT_CORAL) > 0u64
+    assert c8_count_mat(c8, MAT_FIREFLY) > 0u64
+    assert c8_count_mat(c8, MAT_SPAWNER) > 0u64
+    assert c8_count_mat(c8, MAT_DRAIN) > 0u64
+
+    assert c8_count_mat(c8, MAT_SPAWNER) >= 1u64
+    assert c8_count_mat(c8, MAT_FIREFLY) >= 10u64
+}
+
+test "preset 4 headers ambient and cryo thermal materials" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    let loaded: u32 = load_preset(mut c8, mut c32, mut f, mut s, 4, 1u64)
+    assert loaded <= 163840u32
+    assert f[HDR_PRESET_ID] == 4i32
+    assert f[HDR_ACTIVE_CHUNKS] == 640i32
+    assert f[HDR_AMBIENT_TEMP] == 2950i32
+    assert f[HDR_SUN_INTENSITY] == 25i32
+
+    assert c8_count_mat(c8, MAT_LAVA) > 0u64
+    assert c8_count_mat(c8, MAT_OBSIDIAN) > 0u64
+    assert c8_count_mat(c8, MAT_WATER) > 0u64
+    assert c8_count_mat(c8, MAT_ICE) > 0u64
+    assert c8_count_mat(c8, MAT_SNOW) > 0u64
+    assert c8_count_mat(c8, MAT_LIQUID_NITROGEN) > 0u64
+    assert c8_count_mat(c8, MAT_STEAM) > 0u64
+    assert c8_count_mat(c8, MAT_NITROGEN) > 0u64
+    assert c8_count_mat(c8, MAT_SPAWNER) > 0u64
+    assert c8_count_mat(c8, MAT_HEATER) > 0u64
+    assert c8_count_mat(c8, MAT_COOLER) > 0u64
+    assert c8_count_mat(c8, MAT_VALVE) > 0u64
+    assert c8_count_mat(c8, MAT_DRAIN) > 0u64
+
+    assert c8_count_mat(c8, MAT_SPAWNER) >= 1u64
+    assert c8_count_mat(c8, MAT_COOLER) >= 2u64
+}
+
+test "preset 5 headers ambient and pyrotechnic materials" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    let loaded: u32 = load_preset(mut c8, mut c32, mut f, mut s, 5, 1u64)
+    assert loaded <= 163840u32
+    assert f[HDR_PRESET_ID] == 5i32
+    assert f[HDR_ACTIVE_CHUNKS] == 640i32
+    assert f[HDR_AMBIENT_TEMP] == 2950i32
+    assert f[HDR_SUN_INTENSITY] == 10i32
+
+    assert c8_count_mat(c8, MAT_EMBER) > 0u64
+    assert c8_count_mat(c8, MAT_SPARK) > 0u64
+    assert c8_count_mat(c8, MAT_FIRE) > 0u64
+    assert c8_count_mat(c8, MAT_FUSE) > 0u64
+    assert c8_count_mat(c8, MAT_GUNPOWDER) > 0u64
+    assert c8_count_mat(c8, MAT_THERMITE) > 0u64
+    assert c8_count_mat(c8, MAT_IRON) > 0u64
+    assert c8_count_mat(c8, MAT_GLASS) > 0u64
+    assert c8_count_mat(c8, MAT_NITROGLYCERIN) > 0u64
+    assert c8_count_mat(c8, MAT_FIREWORK) > 0u64
+
+    assert c8_count_mat(c8, MAT_THERMITE) > 0u64
+    assert c8_count_mat(c8, MAT_FIREWORK) > 0u64
+}
+
+
+// ---- leaf8C ----
+// Leaf 8C: preset load tests for scenes 6..11.
+
+test "preset 6 loads chemistry lab with all key materials" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    let ok: u32 = load_preset(mut c8, mut c32, mut f, mut s, 6u32, 1u64)
+    assert ok != 0u32
+    assert f[OFF_HEADER + HDR_PRESET_ID] == 6i32
+    assert f[OFF_HEADER + HDR_ACTIVE_CHUNKS] == 640i32
+    assert f[OFF_HEADER + HDR_AMBIENT_TEMP] == 2950i32
+    assert f[OFF_HEADER + HDR_SUN_INTENSITY] == 20i32
+    assert c8_count_mat(c8, MAT_GOLD) > 0u64
+    assert c8_count_mat(c8, MAT_GLASS) > 0u64
+    assert c8_count_mat(c8, MAT_ACID) > 0u64
+    assert c8_count_mat(c8, MAT_IRON) > 0u64
+    assert c8_count_mat(c8, MAT_LIMESTONE) > 0u64
+    assert c8_count_mat(c8, MAT_BASE) > 0u64
+    assert c8_count_mat(c8, MAT_BRINE) > 0u64
+    assert c8_count_mat(c8, MAT_ALKAHEST) > 0u64
+    assert c8_count_mat(c8, MAT_LEAD) > 0u64
+    assert c8_count_mat(c8, MAT_PHILOSOPHERS_STONE) > 0u64
+    assert c8_count_mat(c8, MAT_VALVE) > 0u64
+    assert c8_count_mat(c8, MAT_DRAIN) > 0u64
+    assert c8_count_mat(c8, MAT_ALKAHEST) > 1000u64
+}
+
+test "preset 7 loads stratified fluids lab" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    let ok: u32 = load_preset(mut c8, mut c32, mut f, mut s, 7u32, 1u64)
+    assert ok != 0u32
+    assert f[OFF_HEADER + HDR_PRESET_ID] == 7i32
+    assert f[OFF_HEADER + HDR_ACTIVE_CHUNKS] == 640i32
+    assert f[OFF_HEADER + HDR_AMBIENT_TEMP] == 2950i32
+    assert f[OFF_HEADER + HDR_SUN_INTENSITY] == 25i32
+    assert c8_count_mat(c8, MAT_GLASS) > 0u64
+    assert c8_count_mat(c8, MAT_MERCURY) > 0u64
+    assert c8_count_mat(c8, MAT_HONEY) > 0u64
+    assert c8_count_mat(c8, MAT_BRINE) > 0u64
+    assert c8_count_mat(c8, MAT_WATER) > 0u64
+    assert c8_count_mat(c8, MAT_OIL) > 0u64
+    assert c8_count_mat(c8, MAT_ALCOHOL) > 0u64
+    assert c8_count_mat(c8, MAT_RUBBER) > 0u64
+    assert c8_count_mat(c8, MAT_HELIUM) > 0u64
+    assert c8_count_mat(c8, MAT_HYDROGEN) > 0u64
+    assert c8_count_mat(c8, MAT_CARBON_DIOXIDE) > 0u64
+    assert c8_count_mat(c8, MAT_BATTERY) > 0u64
+    assert c8_count_mat(c8, MAT_WIRE) > 0u64
+    assert c8_count_mat(c8, MAT_GROUND) > 0u64
+    assert c8_count_mat(c8, MAT_PUMP) > 0u64
+    assert c8_count_mat(c8, MAT_VALVE) > 0u64
+}
+
+test "preset 8 loads optics lab with powered lasers" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    let ok: u32 = load_preset(mut c8, mut c32, mut f, mut s, 8u32, 1u64)
+    assert ok != 0u32
+    assert f[OFF_HEADER + HDR_PRESET_ID] == 8i32
+    assert f[OFF_HEADER + HDR_ACTIVE_CHUNKS] == 640i32
+    assert f[OFF_HEADER + HDR_AMBIENT_TEMP] == 3050i32
+    assert f[OFF_HEADER + HDR_SUN_INTENSITY] == 35i32
+    assert c8_count_mat(c8, MAT_LASER) > 0u64
+    assert c8_count_mat(c8, MAT_MIRROR) > 0u64
+    assert c8_count_mat(c8, MAT_LENS) > 0u64
+    assert c8_count_mat(c8, MAT_SAND) > 0u64
+    assert c8_count_mat(c8, MAT_IRON) > 0u64
+    assert c8_count_mat(c8, MAT_IRON_FILINGS) > 0u64
+    assert c8_count_mat(c8, MAT_BRICK) > 0u64
+    assert c8_count_mat(c8, MAT_COPPER) > 0u64
+    assert c8_count_mat(c8, MAT_COOLER) > 0u64
+    let lasers: u64 = 0u64
+    for i in 0..N {
+        if c8[OFF_MAT + i] == MAT_LASER {
+            lasers = lasers + 1u64
+            assert (c8[OFF_VARIANT + i] & 64u8) != 0u8
+            assert c32[OFF_STORE + i] > 0i32
+        }
+    }
+    assert lasers > 0u64
+}
+
+test "preset 9 loads cryogenics and superconductors" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    let ok: u32 = load_preset(mut c8, mut c32, mut f, mut s, 9u32, 1u64)
+    assert ok != 0u32
+    assert f[OFF_HEADER + HDR_PRESET_ID] == 9i32
+    assert f[OFF_HEADER + HDR_ACTIVE_CHUNKS] == 640i32
+    assert f[OFF_HEADER + HDR_AMBIENT_TEMP] == 2500i32
+    assert f[OFF_HEADER + HDR_SUN_INTENSITY] == 30i32
+    assert c8_count_mat(c8, MAT_LIQUID_NITROGEN) > 0u64
+    assert c8_count_mat(c8, MAT_COOLER) > 0u64
+    assert c8_count_mat(c8, MAT_SUPERCONDUCTOR) > 0u64
+    assert c8_count_mat(c8, MAT_BATTERY) > 0u64
+    assert c8_count_mat(c8, MAT_CAPACITOR) > 0u64
+    assert c8_count_mat(c8, MAT_WIRE) > 0u64
+    assert c8_count_mat(c8, MAT_TUNGSTEN) > 0u64
+    assert c8_count_mat(c8, MAT_HEATER) > 0u64
+    assert c8_count_mat(c8, MAT_MAGNET) > 0u64
+    assert c8_count_mat(c8, MAT_SAND) > 0u64
+    assert c8_count_mat(c8, MAT_IRON_FILINGS) > 0u64
+    assert c8_count_mat(c8, MAT_SUPERCONDUCTOR) > 1500u64
+}
+
+test "preset 10 loads ecology and decay lab" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    let ok: u32 = load_preset(mut c8, mut c32, mut f, mut s, 10u32, 1u64)
+    assert ok != 0u32
+    assert f[OFF_HEADER + HDR_PRESET_ID] == 10i32
+    assert f[OFF_HEADER + HDR_ACTIVE_CHUNKS] == 640i32
+    assert f[OFF_HEADER + HDR_AMBIENT_TEMP] == 2800i32
+    assert f[OFF_HEADER + HDR_SUN_INTENSITY] == 15i32
+    assert c8_count_mat(c8, MAT_STONE) > 0u64
+    assert c8_count_mat(c8, MAT_SOIL) > 0u64
+    assert c8_count_mat(c8, MAT_WOOD) > 0u64
+    assert c8_count_mat(c8, MAT_TERMITE) > 0u64
+    assert c8_count_mat(c8, MAT_SAWDUST) > 0u64
+    assert c8_count_mat(c8, MAT_FUNGUS) > 0u64
+    assert c8_count_mat(c8, MAT_SPORE) > 0u64
+    assert c8_count_mat(c8, MAT_FIREFLY) > 0u64
+    assert c8_count_mat(c8, MAT_MOSS) > 0u64
+    assert c8_count_mat(c8, MAT_WATER) > 0u64
+    assert c8_count_mat(c8, MAT_ALGAE) > 0u64
+    assert c8_count_mat(c8, MAT_SPAWNER) > 0u64
+    assert c8_count_mat(c8, MAT_SPAWNER) >= 2u64
+    assert c8_count_mat(c8, MAT_FIREFLY) > 0u64
+}
+
+test "preset 11 loads stone wall enclosure mostly air" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    let ok: u32 = load_preset(mut c8, mut c32, mut f, mut s, 11u32, 1u64)
+    assert ok != 0u32
+    assert f[OFF_HEADER + HDR_PRESET_ID] == 11i32
+    assert f[OFF_HEADER + HDR_ACTIVE_CHUNKS] == 640i32
+    assert f[OFF_HEADER + HDR_AMBIENT_TEMP] == 2950i32
+    assert f[OFF_HEADER + HDR_SUN_INTENSITY] == 50i32
+    assert c8_count_mat(c8, MAT_WALL) > 0u64
+    assert c8_count_mat(c8, MAT_STONE) > 0u64
+    assert c8_count_mat(c8, MAT_GRAVEL) > 0u64
+    assert c8_count_mat(c8, MAT_STONE) > 1000u64
+    assert c8_count_mat(c8, MAT_AIR) > 150000u64
+}
+
+
+// ---- leaf8D ----
+test "all 12 presets are bit-exact deterministic for a fixed seed" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    for p in 0..12u64 {
+        load_preset(mut c8, mut c32, mut f, mut s, p.to_u32(), 0x123456789abcdef0u64)
+        let h1 = alchemy_checksum(c8, c32, f)
+        assert h1 != 0u64
+        load_preset(mut c8, mut c32, mut f, mut s, p.to_u32(), 0x123456789abcdef0u64)
+        assert alchemy_checksum(c8, c32, f) == h1
+        assert f[HDR_PRESET_ID] == p.to_i32()
+    }
+}
+
+test "all 12 presets have pairwise distinct checksums" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    let hs: [u64; 12] = [0u64; 12]
+    for p in 0..12u64 {
+        load_preset(mut c8, mut c32, mut f, mut s, p.to_u32(), 0x1234u64)
+        hs[p] = alchemy_checksum(c8, c32, f)
+    }
+    for i in 0..12u64 {
+        assert hs[i] != 0u64
+        let j: u64 = i + 1u64
+        while j < 12u64 {
+            assert hs[i] != hs[j]
+            j = j + 1u64
+        }
+    }
+}
+
+test "different seeds produce distinct checksums" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    for p in 0..12u64 {
+        load_preset(mut c8, mut c32, mut f, mut s, p.to_u32(), 1u64)
+        let h1 = alchemy_checksum(c8, c32, f)
+        assert h1 != 0u64
+        load_preset(mut c8, mut c32, mut f, mut s, p.to_u32(), 2u64)
+        let h2 = alchemy_checksum(c8, c32, f)
+        assert h2 != 0u64
+        assert h1 != h2
+    }
+    load_preset(mut c8, mut c32, mut f, mut s, 0u32, 0u64)
+    let h0 = alchemy_checksum(c8, c32, f)
+    load_preset(mut c8, mut c32, mut f, mut s, 0u32, 1u64)
+    let h1p0 = alchemy_checksum(c8, c32, f)
+    assert h0 != 0u64
+    assert h1p0 != 0u64
+    assert h0 != h1p0
+}
+
+test "out-of-range preset ids fall back bit-identically to preset 0" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    load_preset(mut c8, mut c32, mut f, mut s, 0u32, 77u64)
+    let h0 = alchemy_checksum(c8, c32, f)
+    assert h0 != 0u64
+    assert f[HDR_PRESET_ID] == 0i32
+    let bads: [u32; 3] = [12u32, 99u32, 9999u32]
+    for b in bads {
+        load_preset(mut c8, mut c32, mut f, mut s, b, 77u64)
+        assert f[HDR_PRESET_ID] == 0i32
+        assert alchemy_checksum(c8, c32, f) == h0
+    }
+}
+
+test "malformed buffers return 0u32 without writing" {
+    let s8: [u8; 8] = [0xAAu8; 8]
+    let s32: [i32; 8] = [0x123456i32; 8]
+    let sn: [i32; 8] = [-777i32; 8]
+    let sm: [i32; 8] = [42i32; 8]
+    let r = load_preset(mut s8, mut s32, mut sn, mut sm, 0u32, 1u64)
+    assert r == 0u32
+    for i in 0..8u64 {
+        assert s8[i] == 0xAAu8
+        assert s32[i] == 0x123456i32
+        assert sn[i] == -777i32
+        assert sm[i] == 42i32
+    }
+    let r9 = load_preset(mut s8, mut s32, mut sn, mut sm, 9u32, 1u64)
+    assert r9 == 0u32
+    for i in 0..8u64 {
+        assert s8[i] == 0xAAu8
+        assert s32[i] == 0x123456i32
+        assert sn[i] == -777i32
+        assert sm[i] == 42i32
+    }
+}
+
+
+// ---- leaf8E ----
+// Zero-allocation test wrapper for load_preset.
+@budget(max_heap_allocs: 0)
+priv fn budget_load_preset(mut c8: [u8], mut c32: [i32], mut f: [i32], mut s: [i32], preset_id: u32, seed: u64) -> u32 {
+    load_preset(mut c8, mut c32, mut f, mut s, preset_id, seed)
+}
+
+test "load_preset performs zero heap allocations for all 12 presets" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    let before = std.perf.heap_allocs()
+    for p in 0..12u64 {
+        let loaded = budget_load_preset(mut c8, mut c32, mut f, mut s, p.to_u32(), 0x00C0FFEEu64)
+        assert loaded <= 163840u32
+        assert f[HDR_PRESET_ID] == p.to_i32()
+    }
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert f[HDR_PRESET_ID] == 11i32
+    assert c8_count_non_air(c8) > 0u64
+}
+
+test "a deliberate allocation raises the heap allocation counter" {
+    let before = std.perf.heap_allocs()
+    let xs = Vec.new<u64>()
+    xs.push(1u64)
+    let after = std.perf.heap_allocs()
+    assert after > before
+}
+
+test "all curated self-powered lasers set variant bit 64 and expose open Air on emitting face" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    let laser_scenes: [u32; 3] = [0u32, 1u32, 8u32]
+    for si in 0..3u64 {
+        let pid = laser_scenes[si]
+        assert load_preset(mut c8, mut c32, mut f, mut s, pid, 777u64) == 1u32
+        let laser_cells: u64 = 0u64
+        let emitting_face_cells: u64 = 0u64
+        for y in 0..H {
+            for x in 0..W {
+                let i = cell_idx(x, y)
+                if c8[OFF_MAT + i] == MAT_LASER {
+                    laser_cells = laser_cells + 1u64
+                    let v = c8[OFF_VARIANT + i]
+                    assert (v & 64u8) != 0u8
+                    assert c32[OFF_STORE + i] > 0i32
+                    let dir = v & 7u8
+                    // Check step in emitting direction: if neighbor is not MAT_LASER, it MUST be MAT_AIR!
+                    let dx: i32 = match dir {
+                        0u8 => 1,
+                        1u8 => 1,
+                        2u8 => 0,
+                        3u8 => -1,
+                        4u8 => -1,
+                        5u8 => -1,
+                        6u8 => 0,
+                        _ => 1,
+                    }
+                    let dy: i32 = match dir {
+                        0u8 => 0,
+                        1u8 => 1,
+                        2u8 => 1,
+                        3u8 => 1,
+                        4u8 => 0,
+                        5u8 => -1,
+                        6u8 => -1,
+                        _ => -1,
+                    }
+                    let nx = x.to_i32() + dx
+                    let ny = y.to_i32() + dy
+                    assert in_bounds(nx, ny)
+                    let ni = cell_idx(nx.to_u64(), ny.to_u64())
+                    let nmat = c8[OFF_MAT + ni]
+                    if nmat != MAT_LASER {
+                        assert nmat == MAT_AIR
+                        emitting_face_cells = emitting_face_cells + 1u64
+                    }
+                }
+            }
+        }
+        assert laser_cells > 0u64
+        assert emitting_face_cells > 0u64
+    }
+}
+
+test "scene 11 blank vessel has intact 4px wall floor and 155448 open air cells" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    assert load_preset(mut c8, mut c32, mut f, mut s, 11u32, 42u64) == 1u32
+    for y in 316..320u64 {
+        for x in 0..W {
+            assert c8[OFF_MAT + cell_idx(x, y)] == MAT_WALL
+        }
+    }
+    let open_air: u64 = 0u64
+    for y in 2..308u64 {
+        for x in 2..510u64 {
+            assert c8[OFF_MAT + cell_idx(x, y)] == MAT_AIR
+            open_air = open_air + 1u64
+        }
+    }
+    assert open_air == 155448u64
+}

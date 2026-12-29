@@ -1,0 +1,110 @@
+namespace alchemy_core
+
+@overflow(wrap)
+fn read_seed(fields_i32: [i32]) -> u64 {
+    let lo = fields_i32[HDR_SEED_LO].to_u32().to_u64()
+    let hi = fields_i32[HDR_SEED_HI].to_u32().to_u64()
+    lo | (hi << 32)
+}
+
+@overflow(wrap)
+fn reset_tick_telemetry(mut fields_i32: [i32]) {
+    let s: u64 = HDR_SND_SAND
+    while s <= HDR_SND_GLASS {
+        fields_i32[s] = 0
+        s += 1
+    }
+    fields_i32[HDR_REACTIONS_TICK] = 0
+    fields_i32[HDR_RAYS_TRACED] = 0
+    fields_i32[HDR_ARCS_FIRED] = 0
+}
+
+pub fn alchemy_preset(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    mut scratch_i32: [i32],
+    preset_id: u32,
+    seed: u64,
+) -> u32 {
+    if !buffers_valid(cells_u8, cells_i32, fields_i32, scratch_i32) {
+        return 0
+    }
+    let ok = load_preset(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, preset_id, seed)
+    if ok == 0 {
+        return 0
+    }
+    // Prime optics & electrical overlays for tick 0 so lasers, prisms, and sunlit basins glow on first paint.
+    step_optics(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, 0, seed)
+    step_electricity(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, 0, seed)
+    wake_all_chunks(mut fields_i32)
+    ok
+}
+
+pub fn alchemy_init(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    mut scratch_i32: [i32],
+    seed: u64,
+    preset_id: u32,
+) -> u32 {
+    alchemy_preset(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, preset_id, seed)
+}
+
+@overflow(wrap)
+pub fn alchemy_step(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    mut scratch_i32: [i32],
+) -> u32 {
+    if !buffers_valid(cells_u8, cells_i32, fields_i32, scratch_i32) {
+        return 0
+    }
+    let tick_i = fields_i32[HDR_TICK]
+    let tick = if tick_i < 0 { 0u64 } else { tick_i.to_u64() }
+    let seed = read_seed(fields_i32)
+
+    reset_tick_telemetry(mut fields_i32)
+    clear_step_flags(mut cells_u8)
+
+    // 1. Coarse acoustic pressure & flow relaxation
+    step_pressure_field(cells_u8, cells_i32, mut fields_i32)
+
+    // 2. Chunked falling-sand, liquid, gas & mechanism kinematics
+    step_kinematics(mut cells_u8, mut cells_i32, mut fields_i32, tick, seed)
+
+    // 3. Full-res 2D DDA photonic optics (clears OPT_OVERLAY, traces lasers/prisms/mirrors/lenses)
+    step_optics(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, tick, seed)
+
+    // 4. Conductive networks, Joule heating, electrolysis & branching lightning arcs (composites onto OPT_OVERLAY)
+    step_electricity(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, tick, seed)
+
+    // 5. SIMD 2D heat diffusion, latent-heat phase transitions & combustion
+    step_thermo_simd(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, tick, seed)
+
+    // 6. Pairwise chemistry, alchemy, pyrotechnics & blast waves
+    step_reactions(mut cells_u8, mut cells_i32, mut fields_i32, tick, seed)
+
+    // 7. Living ecology trophic web (staggered per chunk)
+    step_ecology(mut cells_u8, mut cells_i32, mut fields_i32, tick, seed)
+
+    // 8. Swap active chunk masks & advance tick counter
+    let active_chunks = advance_chunk_masks(mut fields_i32)
+    fields_i32[HDR_ACTIVE_CHUNKS] = active_chunks.to_i32()
+    fields_i32[HDR_TICK] = tick_i + 1
+    active_chunks
+}
+
+pub fn alchemy_render(
+    cells_u8: [u8],
+    cells_i32: [i32],
+    fields_i32: [i32],
+    scratch_i32: [i32],
+    mut rgba: [u32],
+    lens: u32,
+    dark_mode: u32,
+) -> u32 {
+    render_frame(cells_u8, cells_i32, fields_i32, scratch_i32, mut rgba, lens, dark_mode)
+}

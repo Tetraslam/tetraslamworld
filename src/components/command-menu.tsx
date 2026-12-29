@@ -172,6 +172,14 @@ export function CommandMenu() {
       group: "navigation",
       icon: "A",
     },
+    {
+      id: "alchemy",
+      label: "alchemy",
+      shortcut: ["Y"],
+      action: () => navigate("/alchemy"),
+      group: "navigation",
+      icon: "al",
+    },
 
     // External
     {
@@ -278,6 +286,8 @@ export function CommandMenu() {
   commandsRef.current = commands;
   const openRef = useRef(open);
   openRef.current = open;
+  const pathnameRef = useRef(pathname);
+  pathnameRef.current = pathname;
 
   // Toggle with cmd+k / ctrl+k, plus global single-key shortcuts
   useEffect(() => {
@@ -311,7 +321,11 @@ export function CommandMenu() {
         e.ctrlKey ||
         e.altKey ||
         document.querySelector('[role="dialog"]') ||
-        isTypingTarget(e.target)
+        isTypingTarget(e.target) ||
+        pathnameRef.current === "/alchemy" ||
+        pathnameRef.current.startsWith("/alchemy/") ||
+        document.documentElement.hasAttribute("data-disable-single-key-nav") ||
+        Boolean(document.querySelector("[data-disable-single-key-nav]"))
       ) {
         return;
       }

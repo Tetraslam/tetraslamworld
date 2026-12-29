@@ -1,5 +1,85 @@
 namespace alchemy_wasm
 
-pub fn version() -> u32 {
-    alchemy_core.ENGINE_VERSION
+@export("alchemy_init")
+pub fn alchemy_init(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    mut scratch_i32: [i32],
+    seed: u64,
+    preset_id: u32,
+) -> u32 {
+    alchemy_core.alchemy_init(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, seed, preset_id)
+}
+
+@export("alchemy_step")
+pub fn alchemy_step(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    mut scratch_i32: [i32],
+) -> u32 {
+    alchemy_core.alchemy_step(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32)
+}
+
+@export("alchemy_render")
+pub fn alchemy_render(
+    cells_u8: [u8],
+    cells_i32: [i32],
+    fields_i32: [i32],
+    scratch_i32: [i32],
+    mut rgba: [u32],
+    lens: u32,
+    dark_mode: u32,
+) -> u32 {
+    alchemy_core.alchemy_render(cells_u8, cells_i32, fields_i32, scratch_i32, mut rgba, lens, dark_mode)
+}
+
+@export("alchemy_brush")
+pub fn alchemy_brush(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: i32,
+    mat: u32,
+    mode: u32,
+) -> u32 {
+    alchemy_core.alchemy_brush(mut cells_u8, mut cells_i32, mut fields_i32, x0, y0, x1, y1, radius, mat, mode)
+}
+
+@export("alchemy_inspect")
+pub fn alchemy_inspect(
+    cells_u8: [u8],
+    cells_i32: [i32],
+    fields_i32: [i32],
+    x: i32,
+    y: i32,
+    mut out_i32: [i32],
+) -> u32 {
+    alchemy_core.alchemy_inspect(cells_u8, cells_i32, fields_i32, x, y, mut out_i32)
+}
+
+@export("alchemy_checksum")
+pub fn alchemy_checksum(
+    cells_u8: [u8],
+    cells_i32: [i32],
+    fields_i32: [i32],
+) -> u64 {
+    alchemy_core.alchemy_checksum(cells_u8, cells_i32, fields_i32)
+}
+
+@export("alchemy_preset")
+pub fn alchemy_preset(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    mut scratch_i32: [i32],
+    preset_id: u32,
+    seed: u64,
+) -> u32 {
+    alchemy_core.alchemy_preset(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, preset_id, seed)
 }

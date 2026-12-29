@@ -1,0 +1,218 @@
+namespace alchemy_core
+
+// The same conductance is used on both sides of each face. The maximum
+// Courant number per face is 255/1024, even for the lighter packet.
+@inline
+priv fn face_weight(m: u8, n: u8) -> i32 {
+    if m == MAT_INSULATOR || n == MAT_INSULATOR { return 0 }
+    let k = std.num.min(mat_k_therm(m), mat_k_therm(n))
+    let c = std.num.min(mat_c_heat(m), mat_c_heat(n))
+    k.to_i32() * c.to_i32()
+}
+
+// Four independent faces. Round toward zero before summing: opposite
+// directed faces cancel exactly, including across vector boundaries.
+priv fn heat_flux(a: [u8], t: [i32], i: u64, j: u64, center: simd<i32, 4>) -> simd<i32, 4> {
+    let other = std.simd.i32x4.load_slice(t, j)
+    let diff = other.wrapping_sub(center)
+    if (diff == std.simd.i32x4.splat(0)).all() { return diff }
+    return std.simd.i32x4.from_array([
+        face_flux(diff.lane(0), a[i], a[j]),
+        face_flux(diff.lane(1), a[i + 1], a[j + 1]),
+        face_flux(diff.lane(2), a[i + 2], a[j + 2]),
+        face_flux(diff.lane(3), a[i + 3], a[j + 3]),
+    ])
+}
+
+@inline
+priv fn face_flux(delta: i32, m: u8, n: u8) -> i32 {
+    (delta.to_i64() * face_weight(m, n).to_i64() / 1024).to_i32()
+}
+
+priv fn diffuse_row(a: [u8], t: [i32], mut scratch: [i32], base: u64, west: bool, east: bool, north: bool, south: bool) {
+    for group in 0u64..4 {
+        let i = base + group * 4
+        let center = std.simd.i32x4.load_slice(t, i)
+        let flux = std.simd.i32x4.splat(0)
+        if north { flux = heat_flux(a, t, i, i - W, center) }
+        if south { flux = flux.wrapping_add(heat_flux(a, t, i, i + W, center)) }
+        if group > 0 || west {
+            flux = flux.wrapping_add(heat_flux(a, t, i, i - 1, center))
+        } else {
+            let lanes = heat_flux(a, t, i + 1, i, std.simd.i32x4.load_slice(t, i + 1))
+            flux = flux.wrapping_add(std.simd.i32x4.from_array([0, lanes.lane(0), lanes.lane(1), lanes.lane(2)]))
+        }
+        if group < 3 || east {
+            flux = flux.wrapping_add(heat_flux(a, t, i, i + 1, center))
+        } else {
+            let lanes = heat_flux(a, t, i - 1, i, std.simd.i32x4.load_slice(t, i - 1))
+            flux = flux.wrapping_add(std.simd.i32x4.from_array([lanes.lane(1), lanes.lane(2), lanes.lane(3), 0]))
+        }
+        std.simd.i32x4.store_slice(flux, mut scratch, OFF_TEMP_NEXT + i)
+    }
+}
+
+// Enthalpy is local to the current phase: C*T plus a sub-degree remainder
+// and, on a plateau, the signed energy already paid toward the next phase.
+// Fresh packets therefore need no latent offset. Reversing a partial change
+// first cancels that payment; completing one carries surplus into the product.
+priv fn decode_heat(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, q: i32) {
+    let m = a[i]
+    let c = mat_c_heat(m).to_i32()
+    let origin = get_variant(a, i)
+    let metal = m == MAT_MOLTEN_METAL && mat_phase_high(origin) == MAT_MOLTEN_METAL
+    let low = if metal { origin } else { mat_phase_low(m) }
+    let high = mat_phase_high(m)
+    let freeze = if metal { alloy_freeze_temp(origin) } else { mat_t_freeze(m) }
+    let hot = std.num.max(mat_t_boil(m), mat_t_melt(m))
+    let temp = std.num.clamp(t[i], MIN_TEMP, MAX_TEMP)
+    let h = get_enthalpy(t, i)
+    let sensible = c * temp
+    let residual = h - sensible
+    let heating = high != MAT_AIR && temp >= hot && residual > 0
+    let cooling = low != MAT_AIR && temp <= freeze && residual < 0
+    let energy = (if heating || cooling || (residual > -c && residual < c) { h } else { sensible }) + q
+    let next = m
+    let result = energy
+    let degree = energy / c
+    if high != MAT_AIR && energy > hot * c {
+        let excess = energy - hot * c - mat_latent_heat(m)
+        degree = hot
+        if excess >= 0 {
+            next = high
+            result = mat_c_heat(next).to_i32() * hot + excess
+        }
+    } else if low != MAT_AIR && energy < freeze * c {
+        let excess = energy - freeze * c + mat_latent_heat(low)
+        degree = freeze
+        if excess <= 0 {
+            next = low
+            result = mat_c_heat(next).to_i32() * freeze + excess
+        }
+    }
+    if next != m {
+        a[i] = next
+        a[OFF_VARIANT + i] = if next == MAT_MOLTEN_METAL { m } else { 0 }
+        a[OFF_FLAGS + i] = (a[OFF_FLAGS + i] & GRAIN_MASK) | FLAG_REACTED
+        a[OFF_LIFE + i] = 0
+        degree = result / mat_c_heat(next).to_i32()
+        if next == MAT_STEAM || m == MAT_STEAM { add_sound_telemetry(mut f, HDR_SND_STEAM, 1) }
+    }
+    t[i] = std.num.clamp(degree, MIN_TEMP, MAX_TEMP)
+    t[OFF_ENTHALPY + i] = if degree != t[i] { t[i] * mat_c_heat(next).to_i32() } else { result }
+}
+
+priv fn burn_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, tick: u64, seed: u64) {
+    let m = a[i]
+    let x = i % W
+    let y = i / W
+    let b = OFF_O2 + y / COARSE * CW + x / COARSE
+    if m == MAT_LIGHTNING { return }
+    if mat_state(m) == STATE_ENERGY || m == MAT_EMBER || m == MAT_SMOKE {
+        let life = get_life(a, i)
+        if life <= 1 {
+            let product = if m == MAT_EMBER { MAT_ASH } else if m == MAT_FIRE { MAT_SMOKE } else if m == MAT_SMOKE { MAT_CARBON_DIOXIDE } else { MAT_AIR }
+            let temp = t[i]
+            let mass = get_mass(a, i)
+            place_cell(mut a, mut t, mut f, x, y, product, 0, temp)
+            // A visual flame has zero mass. Its exhaust must not create a
+            // fresh material packet's worth of matter on every expiry.
+            set_mass(mut a, i, mass)
+            a[OFF_FLAGS + i] = a[OFF_FLAGS + i] | FLAG_REACTED
+            return
+        }
+        a[OFF_LIFE + i] = life - 1
+        let ambient = f[HDR_AMBIENT_TEMP]
+        let loss = std.num.max(0i32, t[i] - ambient) / life.to_i32()
+        t[i] = std.num.clamp(t[i] - loss, MIN_TEMP, MAX_TEMP)
+        t[OFF_ENTHALPY + i] = mat_c_heat(m).to_i32() * t[i]
+        if m == MAT_FIRE { add_sound_telemetry(mut f, HDR_SND_FIRE, 1) }
+        wake_chunk_xy(mut f, x, y)
+        return
+    }
+    let ignition = mat_t_ignite(m)
+    if ignition == 0 || mat_flammable(m) == 0 || is_explosive(m) { return }
+    let burning = get_flags(a, i) & FLAG_BURNING != 0
+    if t[i] < ignition && !burning { return }
+    if f[b] <= 0 || t[i] < ignition * 3 / 4 || get_store(t, i) <= 0 {
+        a[OFF_FLAGS + i] = a[OFF_FLAGS + i] & 251
+        return
+    }
+    f[b] -= 1
+    a[OFF_FLAGS + i] = a[OFF_FLAGS + i] | FLAG_BURNING
+    let fuel = std.num.min(500i32, get_store(t, i))
+    t[OFF_STORE + i] -= fuel
+    t[i] = std.num.min(MAX_TEMP, t[i] + fuel)
+    t[OFF_ENTHALPY + i] = mat_c_heat(m).to_i32() * t[i]
+    add_sound_telemetry(mut f, HDR_SND_FIRE, 1)
+    wake_chunk_xy(mut f, x, y)
+    let h = hash_cell(seed, tick, x, y, 77)
+    if get_store(t, i) == 0 {
+        let product = if mat_state(m) == STATE_GAS { MAT_CARBON_DIOXIDE } else if h & 1 == 0 { MAT_EMBER } else { MAT_ASH }
+        let temp = t[i]
+        place_cell(mut a, mut t, mut f, x, y, product, 0, temp)
+        a[OFF_FLAGS + i] = a[OFF_FLAGS + i] | FLAG_REACTED
+    } else {
+        let dx = (h % 3).to_i32() - 1
+        let j = motion_offset(i, dx, -1)
+        if j < N && a[j] == MAT_AIR {
+            place_cell(mut a, mut t, mut f, j % W, j / W, MAT_FIRE, 0, 0)
+            a[OFF_FLAGS + j] = a[OFF_FLAGS + j] | FLAG_REACTED
+        }
+    }
+}
+
+pub fn step_thermo_simd(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], mut scratch_i32: [i32], tick: u64, seed: u64) {
+    if !buffers_valid(cells_u8, cells_i32, fields_i32, scratch_i32) { return }
+    // Wake calls update both masks. Freeze the set of rows whose scratch
+    // is valid, so a newly woken neighbor cannot consume last tick's flux.
+    let active: [i32; 640] = [0; 640]
+    for k in 0..CHN { active[k] = fields_i32[OFF_CHUNK_ACTIVE + k] }
+    for k in 0..CHN {
+        if active[k] == 0 { continue }
+        let x = k % CHW * CHUNK
+        let y = k / CHW * CHUNK
+        let west = x > 0 && active[k - 1] != 0
+        let east = x + CHUNK < W && active[k + 1] != 0
+        for row in 0..CHUNK {
+            let north = row > 0 || y > 0 && active[k - CHW] != 0
+            let south = row + 1 < CHUNK || y + CHUNK < H && active[k + CHW] != 0
+            diffuse_row(cells_u8, cells_i32, mut scratch_i32, (y + row) * W + x, west, east, north, south)
+        }
+    }
+    for k in 0..CHN {
+        if active[k] == 0 { continue }
+        let x = k % CHW * CHUNK
+        let y = k / CHW * CHUNK
+        let dirty = false
+        for row in 0..CHUNK {
+            let base = (y + row) * W + x
+            for i in base..base + CHUNK {
+                let q = scratch_i32[OFF_TEMP_NEXT + i]
+                let old = cells_i32[i]
+                if cells_u8[i] == MAT_AIR {
+                    if i < W || i >= N - W || i % W == 0 || i % W == W - 1 {
+                        q += (fields_i32[HDR_AMBIENT_TEMP] - old) * mat_c_heat(MAT_AIR).to_i32() / 32
+                    }
+                    if q == 0 && old >= MIN_TEMP && old <= MAX_TEMP { continue }
+                }
+                decode_heat(mut cells_u8, mut cells_i32, mut fields_i32, i, q)
+                if q != 0 || old != cells_i32[i] { dirty = true }
+            }
+        }
+        if dirty { wake_chunk_xy(mut fields_i32, x, y) }
+    }
+    // Sources run after all heat commits, never against stale scratch.
+    for k in 0..CHN {
+        if active[k] == 0 { continue }
+        let start = k / CHW * CHUNK * W + k % CHW * CHUNK
+        for row in 0..CHUNK {
+            let base = start + row * W
+            for i in base..base + CHUNK {
+                if cells_u8[i] != MAT_AIR && get_flags(cells_u8, i) & FLAG_REACTED == 0 {
+                    burn_packet(mut cells_u8, mut cells_i32, mut fields_i32, i, tick, seed)
+                }
+            }
+        }
+    }
+}

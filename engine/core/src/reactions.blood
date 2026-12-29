@@ -1,0 +1,1114 @@
+namespace alchemy_core
+
+// A cell index of N denotes a closed boundary. Never wrap a horizontal
+// contact onto the next scanline, even at a chunk seam.
+@inline
+priv fn rx_near(i: u64, d: u64) -> u64 {
+    if d == 0 && i >= W { return i - W }
+    if d == 1 && i % W + 1 < W { return i + 1 }
+    if d == 2 && i + W < N { return i + W }
+    if d == 3 && i % W != 0 { return i - 1 }
+    N
+}
+
+@inline
+priv fn rx_free(u: [u8], i: u64) -> bool {
+    i < N && (u[OFF_FLAGS + i] & FLAG_REACTED) == 0
+}
+
+priv fn rx_find(u: [u8], i: u64, m: u8) -> u64 {
+    for d in 0u64..4 {
+        let j = rx_near(i, d)
+        if rx_free(u, j) && u[j] == m { return j }
+    }
+    N
+}
+
+@inline
+priv fn rx_block(i: u64) -> u64 {
+    (i / W / COARSE) * CW + (i % W) / COARSE
+}
+
+priv fn rx_mark(mut u: [u8], mut f: [i32], i: u64) {
+    u[OFF_FLAGS + i] = u[OFF_FLAGS + i] | FLAG_REACTED
+    wake_chunk_xy(mut f, i % W, i / W)
+}
+
+priv fn rx_event(mut f: [i32], sound: u64) {
+    f[HDR_REACTIONS_TICK] = f[HDR_REACTIONS_TICK].saturating_add(1)
+    if sound != 0 { add_sound_telemetry(mut f, sound, 1) }
+}
+
+// Unlike brush placement a product inherits the existing packet's mass
+// and heat budget. Splits explicitly redistribute mass at the call site.
+priv fn rx_write(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, m: u8, temp: i32) {
+    u[i] = m
+    u[OFF_FLAGS + i] = u[OFF_FLAGS + i] & (GRAIN_MASK | FLAG_MOVED)
+    u[OFF_VARIANT + i] = 0
+    u[OFF_LIFE + i] = match m {
+        28 => 120, 61 => 36, 62 => 100, 63 => 24, 64 => 3, 71 => 8,
+        73 => 60, _ => 0,
+    }
+    if m == MAT_AIR { u[OFF_MASS + i] = 0 }
+    u[OFF_VEL_X + i] = VEL_ZERO
+    u[OFF_VEL_Y + i] = VEL_ZERO
+    u[OFF_CHARGE + i] = CHARGE_ZERO
+    if temp > 0 { t[i] = std.num.clamp(temp, MIN_TEMP, MAX_TEMP) } else if t[i] == 0 { t[i] = AMBIENT_TEMP }
+    t[OFF_STORE + i] = 0
+    if t[OFF_ENTHALPY + i] > 0 { t[OFF_ENTHALPY + i] -= 1 }
+    rx_mark(mut u, mut f, i)
+}
+
+// A tagged mercury packet binds exactly eight tokens. Never release the
+// solute into a blocked cell or replenish the binding cost on separation.
+priv fn rx_amalgamate(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, j: u64) -> bool {
+    let metal = u[j]
+    if metal != MAT_GOLD && metal != MAT_TIN { return false }
+    if u[OFF_VARIANT + i] != 0 || t[i] < 2730 || t[i] > 3250 || t[j] >= mat_t_melt(metal) { return false }
+    if t[OFF_STORE + i] < 3 || u[OFF_MASS + i] > 247 || u[OFF_MASS + j] < 8 { return false }
+    t[OFF_STORE + i] -= 3
+    t[OFF_ENTHALPY + i] = t[OFF_ENTHALPY + i].saturating_add(2)
+    u[OFF_VARIANT + i] = metal
+    u[OFF_MASS + i] += 8
+    u[OFF_MASS + j] -= 8
+    rx_mark(mut u, mut f, i)
+    if u[OFF_MASS + j] == 0 {
+        rx_write(mut u, mut t, mut f, j, MAT_AIR, 0)
+    } else {
+        rx_mark(mut u, mut f, j)
+    }
+    rx_event(mut f, 0)
+    true
+}
+
+priv fn rx_distill(mut u: [u8], mut t: [i32], mut f: [i32], i: u64) {
+    let metal = u[OFF_VARIANT + i]
+    if metal != MAT_GOLD && metal != MAT_TIN { return }
+    let ceiling: i32 = if metal == MAT_GOLD { 13300 } else { 4950 }
+    let temp = t[i]
+    if temp < 3300 || temp > ceiling || t[OFF_ENTHALPY + i] < 6 || u[OFF_MASS + i] <= 8 { return }
+    let j = rx_find(u, i, MAT_AIR)
+    if j == N { return }
+    t[OFF_ENTHALPY + i] -= 6
+    u[OFF_VARIANT + i] = 0
+    u[OFF_MASS + i] -= 8
+    rx_mark(mut u, mut f, i)
+    rx_write(mut u, mut t, mut f, j, metal, temp)
+    u[OFF_MASS + j] = 8
+    rx_event(mut f, 0)
+}
+
+priv fn rx_contact(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, j: u64) -> bool {
+    if u[j] == MAT_AIR || u[i] == u[j] || !rx_free(u, j) { return false }
+    if rx_mineral(mut u, mut t, mut f, i, j) { return true }
+    if u[i] == MAT_MERCURY && rx_amalgamate(mut u, mut t, mut f, i, j) { return true }
+    if u[j] == MAT_MERCURY && rx_amalgamate(mut u, mut t, mut f, j, i) { return true }
+    rx_chem(mut u, mut t, mut f, i, j)
+}
+
+// Resolve all E/S contacts before unary conversion. In particular, cold
+// acid vapor still has a chance to attack a surface before condensing.
+priv fn rx_unary(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, tick: u64, seed: u64, shock: bool) {
+    let m = u[i]
+    if m == MAT_MERCURY {
+        rx_distill(mut u, mut t, mut f, i)
+        return
+    }
+    if m == MAT_ACID && t[i] > 3900 {
+        rx_write(mut u, mut t, mut f, i, MAT_ACID_VAPOR, 0)
+        rx_event(mut f, HDR_SND_ACID)
+        return
+    }
+    if m == MAT_ACID_VAPOR && t[i] < 3860 {
+        rx_write(mut u, mut t, mut f, i, MAT_ACID, 0)
+        rx_event(mut f, HDR_SND_ACID)
+        return
+    }
+    if rx_thermal(mut u, mut t, mut f, i) { return }
+    if m >= MAT_GUNPOWDER && m <= MAT_FLASH_POWDER && m != MAT_SPARK {
+        let roll = hash_cell(seed, tick, i % W, i / W, 0xB1A5)
+        if rx_pyro(mut u, mut t, mut f, i, roll, shock) { return }
+    } else if mat_t_ignite(m) > 0 || m == MAT_HYDROGEN {
+        let roll = hash_cell(seed, tick, i % W, i / W, 0xF1AE)
+        if rx_burn(mut u, mut t, mut f, i, roll) { return }
+    }
+}
+
+pub fn step_reactions(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], tick: u64, seed: u64) {
+    if !core_buffers_valid(cells_u8, cells_i32, fields_i32) { return }
+    fields_i32[HDR_REACTIONS_TICK] = 0
+    // Snapshot eligibility and shock fronts so a new blast cannot detonate
+    // the entire row in scan order. Both masks live on the stack.
+    let active: [u8; 640] = [0u8; 640]
+    let shocks: [u64; 160] = [0u64; 160]
+    for c in 0..CHN {
+        if fields_i32[OFF_CHUNK_ACTIVE + c] != 0 { active[c] = 1 }
+    }
+    for b in 0..CN {
+        let p = fields_i32[OFF_PRESSURE + b]
+        if p >= 96 || p <= -96 { shocks[b >> 6] = shocks[b >> 6] | (1u64 << (b & 63)) }
+    }
+    for pass in 0u64..3 {
+        for c in 0..CHN {
+            if active[c] == 0 { continue }
+            let start = (c / CHW * W + c % CHW) * CHUNK
+            for row in 0..CHUNK {
+                let first = start + row * W
+                for i in first..first + CHUNK {
+                    let m = cells_u8[i]
+                    if m == MAT_AIR || !rx_free(cells_u8, i) { continue }
+                    if pass == 0 {
+                        if i % W + 1 < W && rx_contact(mut cells_u8, mut cells_i32, mut fields_i32, i, i + 1) { continue }
+                        if i + W < N && rx_contact(mut cells_u8, mut cells_i32, mut fields_i32, i, i + W) { continue }
+                    } else if pass == 1 {
+                        let b = rx_block(i)
+                        let shock = (shocks[b >> 6] & (1u64 << (b & 63))) != 0
+                        rx_unary(mut cells_u8, mut cells_i32, mut fields_i32, i, tick, seed, shock)
+                    } else if m == MAT_SMOKE || (m >= MAT_FIRE && m <= MAT_LIGHTNING) || m == MAT_SPARK {
+                        let roll = hash_cell(seed, tick, i % W, i / W, 0xDECA)
+                        if rx_burn(mut cells_u8, mut cells_i32, mut fields_i32, i, roll) { continue }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- w2b3 mineral and thermal reactions ---
+// Pair chemistry between mineral packets plus unary kiln, evaporation and
+// curing. Ordinary metal phase changes stay with the thermo pass.
+
+priv fn rx_mineral(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, j: u64) -> bool {
+    if i >= N || j >= N || i == j { return false }
+    if !rx_free(u, i) || !rx_free(u, j) { return false }
+    let mi: u8 = u[OFF_MAT + i]
+    let mj: u8 = u[OFF_MAT + j]
+    let ti: i32 = t[OFF_TEMP + i]
+    let tj: i32 = t[OFF_TEMP + j]
+    let ma: i32 = u[OFF_MASS + i].to_i32()
+    let mb: i32 = u[OFF_MASS + j].to_i32()
+
+    // Lava quenches against water. Cold water against fresh lava flashes to
+    // obsidian; already warm water or cooled lava leaves rough stone instead.
+    // Each cell keeps its own mass; the water packet turns to steam.
+    if (mi == MAT_LAVA && mj == MAT_WATER) || (mi == MAT_WATER && mj == MAT_LAVA) {
+        let li: u64 = if mi == MAT_LAVA { i } else { j }
+        let wi: u64 = if mi == MAT_WATER { i } else { j }
+        let lt: i32 = if mi == MAT_LAVA { ti } else { tj }
+        let wt: i32 = if mi == MAT_WATER { ti } else { tj }
+        let fast: bool = wt < 3500 && lt >= 14500
+        let product: u8 = if fast { MAT_OBSIDIAN } else { MAT_STONE }
+        let ptemp: i32 = if fast { 6000 } else { 10000 }
+        let stemp: i32 = if fast { 4200 } else { 3800 }
+        rx_write(mut u, mut t, mut f, li, product, ptemp)
+        rx_write(mut u, mut t, mut f, wi, MAT_STEAM, stemp)
+        rx_event(mut f, HDR_SND_STEAM)
+        return true
+    }
+
+    // Liquid nitrogen boils to cold nitrogen gas while chilling its contact.
+    if mi == MAT_LIQUID_NITROGEN || mj == MAT_LIQUID_NITROGEN {
+        let other: u8 = if mi == MAT_LIQUID_NITROGEN { mj } else { mi }
+        if other == MAT_WATER || other == MAT_OIL || other == MAT_MERCURY || other == MAT_LAVA || other == MAT_SUPERCONDUCTOR {
+            let ni: u64 = if mi == MAT_LIQUID_NITROGEN { i } else { j }
+            let xi: u64 = if mi == MAT_LIQUID_NITROGEN { j } else { i }
+            let cold: i32 = match other {
+                13 => 2500, 15 => 2000, 16 => 1800, 17 => 5000, _ => 700,
+            }
+            rx_write(mut u, mut t, mut f, ni, MAT_NITROGEN, 1000)
+            if other == MAT_LAVA || other == MAT_WATER {
+                let product = if other == MAT_LAVA { MAT_OBSIDIAN } else { MAT_ICE }
+                rx_write(mut u, mut t, mut f, xi, product, cold)
+            } else {
+                // Oil and mercury freeze by temperature. Keep fuel and amalgam tags.
+                t[xi] = cold
+                set_vel(mut u, xi, 0, 0)
+                rx_mark(mut u, mut f, xi)
+            }
+            rx_event(mut f, HDR_SND_STEAM)
+            return true
+        }
+    }
+
+    // Condensing steam against ice melts both packets to near-freezing water.
+    if (mi == MAT_STEAM && mj == MAT_ICE) || (mi == MAT_ICE && mj == MAT_STEAM) {
+        let si: u64 = if mi == MAT_STEAM { i } else { j }
+        let ii: u64 = if mi == MAT_ICE { i } else { j }
+        rx_write(mut u, mut t, mut f, si, MAT_WATER, 3000)
+        rx_write(mut u, mut t, mut f, ii, MAT_WATER, 2800)
+        rx_event(mut f, HDR_SND_WATER)
+        return true
+    }
+
+    // Water quenching molten glass freezes it to glass and flashes steam.
+    if (mi == MAT_MOLTEN_GLASS && mj == MAT_WATER) || (mi == MAT_WATER && mj == MAT_MOLTEN_GLASS) {
+        let gi: u64 = if mi == MAT_MOLTEN_GLASS { i } else { j }
+        let wi: u64 = if mi == MAT_WATER { i } else { j }
+        rx_write(mut u, mut t, mut f, gi, MAT_GLASS, 6500)
+        rx_write(mut u, mut t, mut f, wi, MAT_STEAM, 4000)
+        rx_event(mut f, HDR_SND_GLASS)
+        return true
+    }
+
+    // Salt dissolves into water until the brine is saturated. Solute count
+    // rides in VARIANT, remaining dry salt stays behind with reduced mass.
+    if (mi == MAT_SALT && mj == MAT_WATER) || (mi == MAT_WATER && mj == MAT_SALT) {
+        let si: u64 = if mi == MAT_SALT { i } else { j }
+        let wi: u64 = if mi == MAT_WATER { i } else { j }
+        let s: i32 = if mi == MAT_SALT { ma } else { mb }
+        let w: i32 = if mi == MAT_WATER { ma } else { mb }
+        let room: i32 = 255 - w
+        let half: i32 = w / 2
+        let tk = std.num.min(s, std.num.min(room, half))
+        if tk <= 0 { return false }
+        let left: i32 = s - tk
+        rx_write(mut u, mut t, mut f, wi, MAT_BRINE, 0)
+        u[OFF_MASS + wi] = (w + tk).to_u8()
+        u[OFF_VARIANT + wi] = tk.to_u8()
+        if left > 0 {
+            u[OFF_MASS + si] = left.to_u8()
+            t[OFF_STORE + si] = 0
+            rx_mark(mut u, mut f, si)
+        } else {
+            rx_write(mut u, mut t, mut f, si, MAT_AIR, 0)
+        }
+        rx_event(mut f, HDR_SND_WATER)
+        return true
+    }
+
+    // A setting cement packet stays cement, distinct from acid waste.
+    if mi == MAT_WATER || mj == MAT_WATER {
+        let dry = if mi == MAT_WATER { j } else { i }
+        let wet = if mi == MAT_WATER { i } else { j }
+        let m = u[dry]
+        if m != MAT_SOIL && m != MAT_CEMENT { return false }
+        if (u[OFF_FLAGS + dry] & FLAG_WET) != 0 { return false }
+        let mass = u[OFF_MASS + dry]
+        let water = u[OFF_MASS + wet]
+        let take = std.num.min(water, std.num.min(mass / 2, 255u8 - mass))
+        if take == 0 { return false }
+        let product = if m == MAT_SOIL { MAT_MUD } else { MAT_CEMENT }
+        rx_write(mut u, mut t, mut f, dry, product, 0)
+        u[OFF_FLAGS + dry] = u[OFF_FLAGS + dry] | FLAG_WET
+        u[OFF_MASS + dry] = mass + take
+        u[OFF_VARIANT + dry] = take
+        u[OFF_MASS + wet] = water - take
+        if water == take {
+            rx_write(mut u, mut t, mut f, wet, MAT_AIR, 0)
+        } else {
+            rx_mark(mut u, mut f, wet)
+        }
+        rx_event(mut f, HDR_SND_WATER)
+        return true
+    }
+    false
+}
+
+// A blocked vent defers conversion, retaining the entire original packet.
+priv fn rx_vent(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, solid: u8, steam: i32) -> bool {
+    let mass = u[OFF_MASS + i].to_i32()
+    if steam <= 0 || steam >= mass { return false }
+    let j = rx_find(u, i, MAT_AIR)
+    if j == N { return false }
+    let temp = std.num.clamp(t[i], 3900, 6000)
+    rx_write(mut u, mut t, mut f, i, solid, 0)
+    rx_write(mut u, mut t, mut f, j, MAT_STEAM, temp)
+    u[OFF_MASS + i] = (mass - steam).to_u8()
+    u[OFF_MASS + j] = steam.to_u8()
+    rx_event(mut f, HDR_SND_STEAM)
+    true
+}
+
+priv fn rx_thermal(mut u: [u8], mut t: [i32], mut f: [i32], i: u64) -> bool {
+    if i >= N || !rx_free(u, i) { return false }
+    let m: u8 = u[OFF_MAT + i]
+    let temp: i32 = t[OFF_TEMP + i]
+    let mass: i32 = u[OFF_MASS + i].to_i32()
+    let variant: u8 = u[OFF_VARIANT + i]
+    let life: u8 = u[OFF_LIFE + i]
+
+    // Fired clay becomes brick above kiln temperature.
+    if m == MAT_CLAY && temp >= 9000 {
+        rx_write(mut u, mut t, mut f, i, MAT_BRICK, 0)
+        rx_event(mut f, HDR_SND_GLASS)
+        return true
+    }
+
+    // Sand and glass fuse to molten glass at their melting point.
+    if (m == MAT_SAND || m == MAT_GLASS) && temp > 17000 {
+        rx_write(mut u, mut t, mut f, i, MAT_MOLTEN_GLASS, 0)
+        rx_event(mut f, HDR_SND_GLASS)
+        return true
+    }
+
+    if m == MAT_MOLTEN_GLASS && temp < 16500 {
+        rx_write(mut u, mut t, mut f, i, MAT_GLASS, 0)
+        rx_event(mut f, HDR_SND_GLASS)
+        return true
+    }
+    if m == MAT_SUGAR && temp > 4500 {
+        return rx_vent(mut u, mut t, mut f, i, MAT_CHAR, mass / 3)
+    }
+
+    // Resin cures to rubber in moderate heat and chars in strong heat.
+    if m == MAT_RESIN {
+        if temp >= 6200 {
+            rx_write(mut u, mut t, mut f, i, MAT_CHAR, 0)
+            rx_event(mut f, HDR_SND_FIRE)
+            return true
+        }
+        if temp >= 3600 {
+            rx_write(mut u, mut t, mut f, i, MAT_RUBBER, 0)
+            rx_event(mut f, HDR_SND_GLASS)
+            return true
+        }
+    }
+
+    // Rubber that overheats degrades to char.
+    if m == MAT_RUBBER && temp >= 7000 {
+        rx_write(mut u, mut t, mut f, i, MAT_CHAR, 0)
+        rx_event(mut f, HDR_SND_FIRE)
+        return true
+    }
+
+    if m == MAT_CEMENT && (u[OFF_FLAGS + i] & FLAG_WET) != 0 {
+        wake_chunk_xy(mut f, i % W, i / W)
+        if temp >= 4200 || life >= 12 {
+            return rx_vent(mut u, mut t, mut f, i, MAT_CONCRETE, std.num.max(1i32, variant.to_i32() / 2))
+        }
+        u[OFF_LIFE + i] = life + 1
+        return true
+    }
+    if m == MAT_BRINE && temp >= 3800 {
+        let salt = if variant > 0 { variant.to_i32() } else { mass / 4 }
+        return rx_vent(mut u, mut t, mut f, i, MAT_SALT, mass - salt)
+    }
+    if m == MAT_MUD && temp >= 3780 {
+        let water = if variant > 0 { variant.to_i32() } else { mass / 3 }
+        return rx_vent(mut u, mut t, mut f, i, MAT_SOIL, water)
+    }
+    false
+}
+
+// --- Combustion and burn-product decay (rx_burn) ---
+// Reached from rx_unary for flammable materials and hydrogen, and from the
+// late pass for smoke, fire..lightning and spark. Each commit debits a finite
+// oxygen resource (an explicit O2 packet for hydrogen, OFF_O2 otherwise),
+// conserves packet mass, marks via rx_write, and reports its sound slot.
+
+@inline
+priv fn rx_burn_is_igniter(m: u8) -> bool {
+    m == MAT_FIRE || m == MAT_EMBER || m == MAT_PLASMA || m == MAT_LIGHTNING || m == MAT_SPARK
+}
+
+priv fn rx_burn_ignited(u: [u8], i: u64, temp: i32, threshold: i32) -> bool {
+    if temp >= threshold { return true }
+    for d in 0u64..4 {
+        let j = rx_near(i, d)
+        if rx_free(u, j) && rx_burn_is_igniter(u[j]) { return true }
+    }
+    false
+}
+
+// Two-cell conversion with exact mass conservation. Masses are stored before
+// rx_write so both non-air products keep them and u is not touched afterwards.
+priv fn rx_burn_split(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, j: u64, main_m: u8, gas_m: u8, keep_mass: u8, share: u8, main_temp: i32, gas_temp: i32) {
+    u[OFF_MASS + i] = keep_mass
+    u[OFF_MASS + j] = share
+    rx_write(mut u, mut t, mut f, i, main_m, main_temp)
+    rx_write(mut u, mut t, mut f, j, gas_m, gas_temp)
+}
+
+priv fn rx_burn_fire_temp(m: u8) -> i32 {
+    match m {
+        15 => 13200,
+        20 => 12600,
+        22 => 14000,
+        34 => 14800,
+        _ => 13000,
+    }
+}
+
+priv const RX_BURN_H2_TEMP: i32 = 9000
+priv const RX_BURN_H2_POWER: i32 = 128
+
+// Hydrogen needs an explicit adjacent oxygen packet, never the OFF_O2
+// reservoir. Both packets become steam and keep their mass; the blast adds
+// pressure and the commit counts as an explosion.
+priv fn rx_burn_hydrogen(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32) -> bool {
+    if !rx_free(u, i) { return false }
+    if u[i] != MAT_HYDROGEN { return false }
+    let temp = t[i]
+    if !rx_burn_ignited(u, i, temp, mat_t_ignite(MAT_HYDROGEN)) { return false }
+    let ox = rx_find(u, i, MAT_OXYGEN)
+    if ox >= N { return false }
+    let steam_t = RX_BURN_H2_TEMP + (roll % 401u32).to_i32() - 200
+    rx_write(mut u, mut t, mut f, i, MAT_STEAM, steam_t)
+    rx_write(mut u, mut t, mut f, ox, MAT_STEAM, steam_t)
+    rx_blast(mut f, i, RX_BURN_H2_POWER)
+    rx_event(mut f, 0)
+    true
+}
+
+// Fluid fuels: deterministic FIRE main product plus a split-off gas (smoke for
+// oil and tar, CO2 for alcohol and vapour). Fuel vapour does not blast.
+priv fn rx_burn_fluid(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32) -> bool {
+    if !rx_free(u, i) { return false }
+    let m = u[i]
+    if m != MAT_OIL && m != MAT_ALCOHOL && m != MAT_TAR && m != MAT_FUEL_VAPOR { return false }
+    let temp = t[i]
+    if !rx_burn_ignited(u, i, temp, mat_t_ignite(m)) { return false }
+    let slot = OFF_O2 + rx_block(i)
+    let o2 = f[slot]
+    if o2 <= 0 { return false }
+    f[slot] = o2 - 1
+    let mass = u[OFF_MASS + i]
+    let target = rx_find(u, i, MAT_AIR)
+    let gas_m: u8 = if m == MAT_ALCOHOL || m == MAT_FUEL_VAPOR { MAT_CARBON_DIOXIDE } else { MAT_SMOKE }
+    let fire_t = rx_burn_fire_temp(m) + (roll % 201u32).to_i32() - 100
+    let gas_t: i32 = if gas_m == MAT_SMOKE { 4700 } else { 4300 }
+    let share: u8 = if target < N && mass >= 2u8 { mass / 2u8 } else { 0u8 }
+    let keep = mass - share
+    if share > 0u8 {
+        rx_burn_split(mut u, mut t, mut f, i, target, MAT_FIRE, gas_m, keep, share, fire_t, gas_t)
+    } else {
+        rx_write(mut u, mut t, mut f, i, MAT_FIRE, fire_t)
+    }
+    rx_event(mut f, HDR_SND_FIRE)
+    true
+}
+
+// Solid fuels: sawdust smolders to ember + smoke, wood leaves char and vents a
+// flame (falling back to ember when confined), coal smoulders to ember + CO2,
+// and sulfur burns to fire + CO2. Ash arrives when ember expires.
+priv fn rx_burn_solid(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32) -> bool {
+    if !rx_free(u, i) { return false }
+    let m = u[i]
+    if m != MAT_SAWDUST && m != MAT_WOOD && m != MAT_COAL && m != MAT_SULFUR { return false }
+    let temp = t[i]
+    if !rx_burn_ignited(u, i, temp, mat_t_ignite(m)) { return false }
+    let slot = OFF_O2 + rx_block(i)
+    let o2 = f[slot]
+    if o2 <= 0 { return false }
+    f[slot] = o2 - 1
+    let mass = u[OFF_MASS + i]
+    let target = rx_find(u, i, MAT_AIR)
+    let can_split = target < N && mass >= 2u8
+    let share: u8 = if can_split { mass / 2u8 } else { 0u8 }
+    let keep = mass - share
+    let wood = m == MAT_WOOD
+    let main_m: u8 = if wood {
+        if can_split { MAT_CHAR } else { MAT_EMBER }
+    } else if m == MAT_SULFUR {
+        MAT_FIRE
+    } else {
+        MAT_EMBER
+    }
+    let emit_m: u8 = if wood { MAT_FIRE } else if m == MAT_SAWDUST { MAT_SMOKE } else { MAT_CARBON_DIOXIDE }
+    let fire_t = rx_burn_fire_temp(MAT_OIL) + (roll % 201u32).to_i32() - 100
+    let main_t: i32 = if main_m == MAT_FIRE { fire_t } else if main_m == MAT_CHAR { 6100 } else { 9200 }
+    let emit_t: i32 = if emit_m == MAT_FIRE { fire_t } else if emit_m == MAT_SMOKE { 5000 } else { 4300 }
+    if can_split {
+        rx_burn_split(mut u, mut t, mut f, i, target, main_m, emit_m, keep, share, main_t, emit_t)
+    } else {
+        rx_write(mut u, mut t, mut f, i, main_m, main_t)
+    }
+    rx_event(mut f, HDR_SND_FIRE)
+    true
+}
+
+// Transient burn products count down their life lane. Pure decrement wakes the
+// chunk (so the countdown cannot freeze) without counting a reaction; expiry
+// converts fire->smoke, ember->ash, and leaves CO2 for spent packets carrying mass.
+priv fn rx_burn_decay(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32) -> bool {
+    if i >= N { return false }
+    let m = u[i]
+    if m != MAT_SMOKE && m != MAT_SPARK && (m < MAT_FIRE || m > MAT_LIGHTNING) { return false }
+    let life = u[OFF_LIFE + i]
+    if life > 1u8 {
+        u[OFF_LIFE + i] = life - 1u8
+        rx_mark(mut u, mut f, i)
+        return true
+    }
+    let hot = t[i]
+    let cool = (roll % 41u32).to_i32()
+    let product: u8 = if m == MAT_FIRE { MAT_SMOKE } else if m == MAT_EMBER { MAT_ASH } else if u[OFF_MASS + i] > 0 { MAT_CARBON_DIOXIDE } else { MAT_AIR }
+    let ptemp: i32 = if product == MAT_SMOKE {
+        std.num.clamp(std.num.min(hot, 3600 - cool), MIN_TEMP, MAX_TEMP)
+    } else if product == MAT_ASH {
+        std.num.clamp(std.num.min(hot, 3200 - cool), MIN_TEMP, MAX_TEMP)
+    } else {
+        std.num.clamp(hot, MIN_TEMP, MAX_TEMP)
+    }
+    rx_write(mut u, mut t, mut f, i, product, ptemp)
+    rx_event(mut f, 0)
+    true
+}
+
+priv fn rx_burn(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32) -> bool {
+    if i >= N || !rx_free(u, i) { return false }
+    let m = u[i]
+    if m == MAT_HYDROGEN { return rx_burn_hydrogen(mut u, mut t, mut f, i, roll) }
+    if m == MAT_OIL || m == MAT_ALCOHOL || m == MAT_TAR || m == MAT_FUEL_VAPOR {
+        return rx_burn_fluid(mut u, mut t, mut f, i, roll)
+    }
+    if m == MAT_SAWDUST || m == MAT_WOOD || m == MAT_COAL || m == MAT_SULFUR {
+        return rx_burn_solid(mut u, mut t, mut f, i, roll)
+    }
+    if m == MAT_SMOKE || (m >= MAT_FIRE && m <= MAT_LIGHTNING) || m == MAT_SPARK {
+        return rx_burn_decay(mut u, mut t, mut f, i, roll)
+    }
+    false
+}
+
+// --- Chemistry, corrosion and alchemy (rx_chem) ---
+// Pair reactions commit exactly once in either argument orientation. Every
+// branch reads its inputs into locals before the first mutating helper call.
+
+priv const RXC_CORRODE_HEAT: i32 = 400
+priv const RXC_BASE_HEAT: i32 = 500
+priv const RXC_LYE_HEAT: i32 = 400
+priv const RXC_SOAP_HEAT: i32 = 200
+priv const RXC_CHLOR_HEAT: i32 = 200
+priv const RXC_GOLD_HEAT: i32 = 300
+
+priv fn rxc_hot(temp: i32, delta: i32) -> i32 {
+    std.num.clamp(temp.saturating_add(delta), MIN_TEMP, MAX_TEMP)
+}
+
+priv fn rxc_acid_like(m: u8) -> bool {
+    m == MAT_ACID || m == MAT_ACID_VAPOR
+}
+
+priv fn rxc_acid_target(m: u8) -> bool {
+    m == MAT_IRON || m == MAT_ZINC || m == MAT_ALUMINUM || m == MAT_COPPER || m == MAT_LIMESTONE || m == MAT_STONE || m == MAT_WOOD || m == MAT_SOIL || m == MAT_RUST
+}
+
+priv fn rxc_acid_gas(m: u8) -> u8 {
+    if m == MAT_IRON || m == MAT_ZINC || m == MAT_ALUMINUM || m == MAT_COPPER {
+        MAT_HYDROGEN
+    } else {
+        MAT_CARBON_DIOXIDE
+    }
+}
+
+// Merge both packet masses into `keep` (as `m`) and empty `gone`. Refuse
+// before writing when the combined mass cannot fit in one packet.
+priv fn rxc_merge_write(mut u: [u8], mut t: [i32], mut f: [i32], keep: u64, gone: u64, m: u8, temp: i32) -> bool {
+    let total: u32 = u[OFF_MASS + keep].to_u32() + u[OFF_MASS + gone].to_u32()
+    if total == 0u32 || total > 255u32 { return false }
+    rx_write(mut u, mut t, mut f, keep, m, temp)
+    rx_write(mut u, mut t, mut f, gone, MAT_AIR, 0)
+    u[OFF_MASS + keep] = total.to_u8()
+    true
+}
+
+priv fn rx_chem(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, j: u64) -> bool {
+    if i >= N || j >= N || i == j { return false }
+    if !rx_free(u, i) || !rx_free(u, j) { return false }
+    let mi: u8 = u[OFF_MAT + i]
+    let mj: u8 = u[OFF_MAT + j]
+    if mi == MAT_AIR || mj == MAT_AIR || mi == mj { return false }
+    let ti: i32 = t[OFF_TEMP + i]
+    let tj: i32 = t[OFF_TEMP + j]
+
+    // Acid + Base -> Brine. The acid cell holds the merged brine packet.
+    if (mi == MAT_ACID && mj == MAT_BASE) || (mi == MAT_BASE && mj == MAT_ACID) {
+        let aidx: u64 = if mi == MAT_ACID { i } else { j }
+        let bidx: u64 = if mi == MAT_BASE { i } else { j }
+        let ta: i32 = if mi == MAT_ACID { ti } else { tj }
+        let hot: i32 = rxc_hot(ta, RXC_BASE_HEAT)
+        if !rxc_merge_write(mut u, mut t, mut f, aidx, bidx, MAT_BRINE, hot) { return false }
+        rx_event(mut f, HDR_SND_ACID)
+        return true
+    }
+
+    // Acid + Lye -> Brine + Water (both packets keep their own mass).
+    if (mi == MAT_ACID && mj == MAT_LYE) || (mi == MAT_LYE && mj == MAT_ACID) {
+        let aidx: u64 = if mi == MAT_ACID { i } else { j }
+        let lidx: u64 = if mi == MAT_LYE { i } else { j }
+        let ta: i32 = if mi == MAT_ACID { ti } else { tj }
+        let tl: i32 = if mi == MAT_LYE { ti } else { tj }
+        let hot_a: i32 = rxc_hot(ta, RXC_LYE_HEAT)
+        let hot_l: i32 = rxc_hot(tl, RXC_LYE_HEAT)
+        rx_write(mut u, mut t, mut f, aidx, MAT_BRINE, hot_a)
+        rx_write(mut u, mut t, mut f, lidx, MAT_WATER, hot_l)
+        rx_event(mut f, HDR_SND_ACID)
+        return true
+    }
+
+    // Acid / Acid Vapor corrosion. Target becomes Slurry; the acid packet
+    // becomes Hydrogen (Fe/Zn/Al/Cu) or Carbon Dioxide (minerals/organics).
+    let ai: bool = rxc_acid_like(mi)
+    let aj: bool = rxc_acid_like(mj)
+    if ai != aj && mi != MAT_ALKAHEST && mj != MAT_ALKAHEST {
+        let aidx: u64 = if ai { i } else { j }
+        let tidx: u64 = if ai { j } else { i }
+        let tm: u8 = if ai { mj } else { mi }
+        let ta: i32 = if ai { ti } else { tj }
+        let tt: i32 = if ai { tj } else { ti }
+        if !rxc_acid_target(tm) { return false }
+        let gas: u8 = rxc_acid_gas(tm)
+        let hot_a: i32 = rxc_hot(ta, RXC_CORRODE_HEAT)
+        let hot_t: i32 = rxc_hot(tt, RXC_CORRODE_HEAT)
+        rx_write(mut u, mut t, mut f, tidx, MAT_SLURRY, hot_t)
+        rx_write(mut u, mut t, mut f, aidx, gas, hot_a)
+        rx_event(mut f, HDR_SND_ACID)
+        return true
+    }
+
+    // Lye + Oil -> Soap. The lye cell holds the merged soap packet.
+    if (mi == MAT_LYE && mj == MAT_OIL) || (mi == MAT_OIL && mj == MAT_LYE) {
+        let lidx: u64 = if mi == MAT_LYE { i } else { j }
+        let oidx: u64 = if mi == MAT_OIL { i } else { j }
+        let tl: i32 = if mi == MAT_LYE { ti } else { tj }
+        let hot: i32 = rxc_hot(tl, RXC_SOAP_HEAT)
+        if !rxc_merge_write(mut u, mut t, mut f, lidx, oidx, MAT_SOAP, hot) { return false }
+        rx_event(mut f, 0)
+        return true
+    }
+
+    // Peroxide + Catalyst -> Water + Oxygen. The catalyst is preserved in
+    // place; oxygen is split out of the peroxide mass into the first free
+    // adjacent air cell and receives the foam thrust impulse.
+    if (mi == MAT_PEROXIDE && mj == MAT_CATALYST) || (mi == MAT_CATALYST && mj == MAT_PEROXIDE) {
+        let pidx: u64 = if mi == MAT_PEROXIDE { i } else { j }
+        let cidx: u64 = if mi == MAT_CATALYST { i } else { j }
+        let pm: u8 = u[OFF_MASS + pidx]
+        if pm < 3u8 { return false }
+        let kidx: u64 = rx_find(u, pidx, MAT_AIR)
+        if kidx >= N { return false }
+        let oxy32: u32 = pm.to_u32() / 3u32
+        let wat32: u32 = pm.to_u32() - oxy32
+        let oxy: u8 = oxy32.to_u8()
+        let wat: u8 = wat32.to_u8()
+        let px: u64 = pidx % W
+        let py: u64 = pidx / W
+        let kx: u64 = kidx % W
+        let ky: u64 = kidx / W
+        let dx: i32 = kx.to_i32() - px.to_i32()
+        let dy: i32 = ky.to_i32() - py.to_i32()
+        rx_write(mut u, mut t, mut f, pidx, MAT_WATER, 0)
+        rx_write(mut u, mut t, mut f, kidx, MAT_OXYGEN, 0)
+        u[OFF_MASS + pidx] = wat
+        u[OFF_MASS + kidx] = oxy
+        rx_mark(mut u, mut f, cidx)
+        set_vel(mut u, kidx, dx * 32, dy * 32 - 8)
+        rx_event(mut f, HDR_SND_STEAM)
+        return true
+    }
+
+    // Iron + Water/Brine -> Rust, with an adjacent Zinc preferentially
+    // sacrificed to Slag so the Iron survives the contact.
+    if (mi == MAT_IRON && (mj == MAT_WATER || mj == MAT_BRINE)) || (mj == MAT_IRON && (mi == MAT_WATER || mi == MAT_BRINE)) {
+        let ridx: u64 = if mi == MAT_IRON { i } else { j }
+        let widx: u64 = if mi == MAT_IRON { j } else { i }
+        let z1: u64 = rx_find(u, ridx, MAT_ZINC)
+        let zidx: u64 = if z1 < N { z1 } else { rx_find(u, widx, MAT_ZINC) }
+        if zidx < N && u[OFF_MASS + zidx] > 0u8 {
+            rx_write(mut u, mut t, mut f, zidx, MAT_SLAG, 0)
+            rx_mark(mut u, mut f, ridx)
+            rx_mark(mut u, mut f, widx)
+            rx_event(mut f, 0)
+            return true
+        }
+        rx_write(mut u, mut t, mut f, ridx, MAT_RUST, 0)
+        rx_mark(mut u, mut f, widx)
+        rx_event(mut f, 0)
+        return true
+    }
+
+    // Rust + Aluminum -> Thermite (merged into the rust cell; Al -> air).
+    if (mi == MAT_RUST && mj == MAT_ALUMINUM) || (mi == MAT_ALUMINUM && mj == MAT_RUST) {
+        let ridx: u64 = if mi == MAT_RUST { i } else { j }
+        let alidx: u64 = if mi == MAT_ALUMINUM { i } else { j }
+        if !rxc_merge_write(mut u, mut t, mut f, ridx, alidx, MAT_THERMITE, 0) { return false }
+        rx_event(mut f, 0)
+        return true
+    }
+
+    // Chlorine + Ammonia -> Chloramine (merged into the chlorine cell).
+    if (mi == MAT_CHLORINE && mj == MAT_AMMONIA) || (mi == MAT_AMMONIA && mj == MAT_CHLORINE) {
+        let cidx: u64 = if mi == MAT_CHLORINE { i } else { j }
+        let nidx: u64 = if mi == MAT_AMMONIA { i } else { j }
+        let tc: i32 = if mi == MAT_CHLORINE { ti } else { tj }
+        let hot: i32 = rxc_hot(tc, RXC_CHLOR_HEAT)
+        if !rxc_merge_write(mut u, mut t, mut f, cidx, nidx, MAT_CHLORAMINE, hot) { return false }
+        rx_event(mut f, 0)
+        return true
+    }
+
+    // Philosopher's Stone spends one STORE charge to transmute Lead, Iron
+    // or Stone into Gold. When STORE reaches zero the stone becomes Stone.
+    if mi == MAT_PHILOSOPHERS_STONE || mj == MAT_PHILOSOPHERS_STONE {
+        let sidx: u64 = if mi == MAT_PHILOSOPHERS_STONE { i } else { j }
+        let tidx: u64 = if mi == MAT_PHILOSOPHERS_STONE { j } else { i }
+        let tm: u8 = if mi == MAT_PHILOSOPHERS_STONE { mj } else { mi }
+        if tm == MAT_LEAD || tm == MAT_IRON || tm == MAT_STONE {
+            let sto: i32 = t[OFF_STORE + sidx]
+            if sto <= 0i32 { return false }
+            let tt: i32 = if mi == MAT_PHILOSOPHERS_STONE { tj } else { ti }
+            let hot: i32 = rxc_hot(tt, RXC_GOLD_HEAT)
+            let next: i32 = sto - 1i32
+            rx_write(mut u, mut t, mut f, tidx, MAT_GOLD, hot)
+            if next <= 0i32 {
+                rx_write(mut u, mut t, mut f, sidx, MAT_STONE, 0)
+            } else {
+                t[OFF_STORE + sidx] = next
+                rx_mark(mut u, mut f, sidx)
+            }
+            rx_event(mut f, HDR_SND_GLASS)
+            return true
+        }
+    }
+
+    // Finite Alkahest: dissolves ordinary matter into Slurry while LIFE
+    // lasts. Wall, Gold and Diamond are immune; spent Alkahest is inert.
+    if mi == MAT_ALKAHEST || mj == MAT_ALKAHEST {
+        let aidx: u64 = if mi == MAT_ALKAHEST { i } else { j }
+        let tidx: u64 = if mi == MAT_ALKAHEST { j } else { i }
+        let tm: u8 = if mi == MAT_ALKAHEST { mj } else { mi }
+        let life: u8 = u[OFF_LIFE + aidx]
+        if life == 0u8 { return false }
+        if tm == MAT_WALL || tm == MAT_GOLD || tm == MAT_DIAMOND || tm == MAT_ALKAHEST || tm == MAT_SLURRY || tm == MAT_AIR { return false }
+        if u[OFF_MASS + tidx] == 0u8 { return false }
+        rx_write(mut u, mut t, mut f, tidx, MAT_SLURRY, 0)
+        u[OFF_LIFE + aidx] = life - 1u8
+        rx_mark(mut u, mut f, aidx)
+        rx_event(mut f, HDR_SND_ACID)
+        return true
+    }
+
+    false
+}
+
+// --- Pyrotechnics: explosives only (gunpowder 65, thermite 66,
+// nitroglycerin 67, dynamite 68, fuse 69, firework 70, flash powder 72).
+// Ordinary combustion and burn-product decay remain in rx_burn.
+
+priv const RX_PYRO_SHOCK: i32 = 96
+priv const RX_PYRO_BLAST_R_MAX: i32 = 4
+priv const RX_PYRO_FUSE_LIFE: u8 = 4
+priv const RX_PYRO_DYNAMITE_LIFE: u8 = 3
+priv const RX_PYRO_FIREWORK_LIFE: u8 = 12
+priv const RX_PYRO_FW_LAUNCHED: u8 = 128
+priv const RX_PYRO_BLAST_TEMP: i32 = 12000
+priv const RX_PYRO_FUSE_TEMP: i32 = 5000
+priv const RX_PYRO_THERMITE_TEMP: i32 = 28000
+priv const RX_PYRO_SPARK_TEMP: i32 = 12000
+priv const RX_PYRO_SPARK_LIFE: u8 = 4
+priv const RX_PYRO_FLASH_UNITS: i32 = 255
+
+// Coarse-cell pressure pulse. Positive overpressure falls off linearly in a
+// Chebyshev square of coarse blocks whose reach grows with power. Each shell
+// reaches the 96 game-unit shock threshold. Explosion telemetry only: no
+// reaction count. Used by detonations and by hydrogen combustion.
+priv fn rx_blast(mut f: [i32], i: u64, power: i32) {
+    if i >= N || power <= 0i32 { return }
+    if f.len() < OFF_VEL_FX { return }
+    let r: i32 = std.num.clamp(power / RX_PYRO_SHOCK - 1i32, 0i32, RX_PYRO_BLAST_R_MAX)
+    let bx: i32 = ((i % W) / COARSE).to_i32()
+    let by: i32 = ((i / W) / COARSE).to_i32()
+    let span: u64 = (r + r + 1i32).to_u64()
+    for ky in 0u64..span {
+        let dy: i32 = ky.to_i32() - r
+        let byy: i32 = by + dy
+        if byy < 0 || byy >= 80 { continue }
+        for kx in 0u64..span {
+            let dx: i32 = kx.to_i32() - r
+            let bxx: i32 = bx + dx
+            if bxx < 0 || bxx >= 128 { continue }
+            let adx: i32 = if dx < 0 { 0i32 - dx } else { dx }
+            let ady: i32 = if dy < 0 { 0i32 - dy } else { dy }
+            let d: i32 = if adx > ady { adx } else { ady }
+            let delta: i32 = (power * (r + 1i32 - d)) / (r + 1i32)
+            if delta > 0i32 {
+                let b: u64 = (byy * 128 + bxx).to_u64()
+                f[OFF_PRESSURE + b] = f[OFF_PRESSURE + b].saturating_add(delta)
+                wake_chunk_xy(mut f, (bxx * 4).to_u64(), (byy * 4).to_u64())
+            }
+        }
+    }
+    add_sound_telemetry(mut f, HDR_SND_EXPLOSION, 1)
+}
+
+priv fn rx_pyro_igniters_near(u: [u8], i: u64) -> bool {
+    if rx_find(u, i, MAT_FIRE) < N { return true }
+    if rx_find(u, i, MAT_EMBER) < N { return true }
+    if rx_find(u, i, MAT_SPARK) < N { return true }
+    if rx_find(u, i, MAT_PLASMA) < N { return true }
+    if rx_find(u, i, MAT_LIGHTNING) < N { return true }
+    false
+}
+
+priv fn rx_pyro_triggered(u: [u8], i: u64, temp: i32, m: u8, shock: bool) -> bool {
+    if shock { return true }
+    if temp >= mat_t_ignite(m) { return true }
+    if m == MAT_NITROGLYCERIN {
+        let vy: i32 = get_vy(u, i)
+        if vy > 24i32 || vy < -24i32 { return true }
+    }
+    rx_pyro_igniters_near(u, i)
+}
+
+// First unlocked adjacent air cell that is neither skip_a nor skip_b.
+priv fn rx_pyro_air(u: [u8], i: u64, skip_a: u64, skip_b: u64) -> u64 {
+    for d in 0u64..4 {
+        let j = rx_near(i, d)
+        if j < N && j != skip_a && j != skip_b && rx_free(u, j) && u[j] == MAT_AIR {
+            return j
+        }
+    }
+    N
+}
+
+// Three product packets with shares w1/24, w2/24, and the remainder. For 24
+// input mass equal weights give 8+8+8 and fuse weights 12,8 give 12+8+4.
+priv fn rx_pyro_write3(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, a: u64, b: u64, p1: u8, p2: u8, p3: u8, w1: u8, w2: u8, temp: i32) {
+    let mass: i32 = u[OFF_MASS + i].to_i32()
+    let s1: i32 = (mass * w1.to_i32()) / 24i32
+    let s2: i32 = (mass * w2.to_i32()) / 24i32
+    let s3: i32 = mass - s1 - s2
+    rx_write(mut u, mut t, mut f, i, p1, temp)
+    u[OFF_MASS + i] = s1.to_u8()
+    rx_write(mut u, mut t, mut f, a, p2, temp)
+    u[OFF_MASS + a] = s2.to_u8()
+    rx_write(mut u, mut t, mut f, b, p3, temp)
+    u[OFF_MASS + b] = s3.to_u8()
+}
+
+// Detonation cannot require an empty chamber. Keep unvented material
+// in the center packet and boost confinement pressure instead.
+priv fn rx_detonate(mut u: [u8], mut t: [i32], mut f: [i32], i: u64) -> bool {
+    let powder = u[i] == MAT_GUNPOWDER
+    let mass = u[OFF_MASS + i]
+    let fire = rx_find(u, i, MAT_AIR)
+    let power: i32 = if powder { 192 } else { 384 }
+    rx_write(mut u, mut t, mut f, i, MAT_SMOKE, RX_PYRO_BLAST_TEMP)
+    if fire < N {
+        rx_write(mut u, mut t, mut f, fire, MAT_FIRE, RX_PYRO_BLAST_TEMP)
+        u[OFF_MASS + fire] = mass / 2
+        u[OFF_MASS + i] -= mass / 2
+        let spark = rx_find(u, i, MAT_AIR)
+        if spark < N {
+            rx_write(mut u, mut t, mut f, spark, MAT_SPARK, RX_PYRO_SPARK_TEMP)
+            let dx = (spark % W).to_i32() - (i % W).to_i32()
+            let dy = (spark / W).to_i32() - (i / W).to_i32()
+            set_vel(mut u, spark, dx * 20, dy * 20)
+        }
+    } else { power += 96 }
+    rx_blast(mut f, i, power)
+    rx_event(mut f, 0)
+    true
+}
+
+// An expiring fuse arms adjacent unlit fuse and unarmed dynamite. The source
+// must commit first; newly armed neighbors are locked for the rest of the tick
+// and begin their own countdown on the next tick.
+priv fn rx_pyro_propagate(mut u: [u8], mut f: [i32], i: u64) {
+    for d in 0u64..4 {
+        let j = rx_near(i, d)
+        if j < N && rx_free(u, j) {
+            let nm: u8 = u[j]
+            if nm == MAT_FUSE || nm == MAT_DYNAMITE {
+                let fl: u8 = u[OFF_FLAGS + j]
+                if (fl & FLAG_BURNING) == 0u8 {
+                    u[OFF_LIFE + j] = if nm == MAT_FUSE { RX_PYRO_FUSE_LIFE } else { RX_PYRO_DYNAMITE_LIFE }
+                    u[OFF_FLAGS + j] = fl | FLAG_BURNING
+                    rx_mark(mut u, mut f, j)
+                }
+            }
+        }
+    }
+}
+
+priv fn rx_pyro_fw_burst(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32) -> bool {
+    let variant: u8 = u[OFF_VARIANT + i]
+    if (variant & RX_PYRO_FW_LAUNCHED) == 0u8 { return false }
+    let palette = ((variant & 3u8) + (roll & 3).to_u8()) % 3u8
+    let mass: i32 = u[OFF_MASS + i].to_i32()
+    if mass <= 0i32 { return false }
+    let a: u64 = rx_pyro_air(u, i, N, N)
+    let b: u64 = rx_pyro_air(u, i, a, N)
+    if b < N {
+        rx_pyro_write3(mut u, mut t, mut f, i, a, b, MAT_SMOKE, MAT_ASH, MAT_CARBON_DIOXIDE, 8u8, 8u8, RX_PYRO_BLAST_TEMP)
+    } else { rx_write(mut u, mut t, mut f, i, MAT_SMOKE, RX_PYRO_BLAST_TEMP) }
+    let cx: i32 = (i % W).to_i32()
+    let cy: i32 = (i / W).to_i32()
+    let dxs: [i32; 8] = [0i32, 1i32, 1i32, 1i32, 0i32, -1i32, -1i32, -1i32]
+    let dys: [i32; 8] = [-1i32, -1i32, 0i32, 1i32, 1i32, 1i32, 0i32, -1i32]
+    for k in 0u64..8u64 {
+        let dxx: i32 = dxs[k]
+        let dyy: i32 = dys[k]
+        let tx: i32 = cx + dxx
+        let ty: i32 = cy + dyy
+        if !in_bounds(tx, ty) { continue }
+        let j: u64 = ty.to_u64() * W + tx.to_u64()
+        if u[j] == MAT_AIR && rx_free(u, j) {
+            rx_write(mut u, mut t, mut f, j, MAT_SPARK, RX_PYRO_SPARK_TEMP)
+            u[OFF_MASS + j] = 0u8
+            u[OFF_VARIANT + j] = ((palette.to_u32() + k.to_u32()) % 3u32).to_u8()
+            u[OFF_LIFE + j] = RX_PYRO_SPARK_LIFE
+            set_vel(mut u, j, dxx * 20i32, dyy * 20i32)
+        }
+    }
+    rx_blast(mut f, i, 288i32)
+    rx_event(mut f, 0u64)
+    true
+}
+
+priv fn rx_pyro_fuse(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, shock: bool) -> bool {
+    let flags: u8 = u[OFF_FLAGS + i]
+    if (flags & FLAG_BURNING) == 0u8 {
+        let temp: i32 = t[i]
+        let m: u8 = u[i]
+        let lit: bool = shock || temp >= mat_t_ignite(m) || rx_pyro_igniters_near(u, i)
+        if !lit { return false }
+        u[OFF_LIFE + i] = RX_PYRO_FUSE_LIFE
+        u[OFF_FLAGS + i] = flags | FLAG_BURNING
+        rx_mark(mut u, mut f, i)
+        rx_event(mut f, HDR_SND_FIRE)
+        return true
+    }
+    let life: u8 = u[OFF_LIFE + i]
+    if life > 1u8 {
+        u[OFF_LIFE + i] = life - 1u8
+        rx_mark(mut u, mut f, i)
+        return true
+    }
+    let a: u64 = rx_pyro_air(u, i, N, N)
+    let b: u64 = rx_pyro_air(u, i, a, N)
+    rx_pyro_propagate(mut u, mut f, i)
+    if b < N {
+        rx_pyro_write3(mut u, mut t, mut f, i, a, b, MAT_SMOKE, MAT_ASH, MAT_CHAR, 12u8, 8u8, RX_PYRO_FUSE_TEMP)
+    } else { rx_write(mut u, mut t, mut f, i, MAT_CHAR, RX_PYRO_FUSE_TEMP) }
+    rx_event(mut f, HDR_SND_FIRE)
+    true
+}
+
+priv fn rx_pyro_dynamite(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, shock: bool) -> bool {
+    let flags: u8 = u[OFF_FLAGS + i]
+    if (flags & FLAG_BURNING) == 0u8 {
+        if shock { return rx_detonate(mut u, mut t, mut f, i) }
+        let temp: i32 = t[i]
+        let m: u8 = u[i]
+        if !rx_pyro_triggered(u, i, temp, m, false) { return false }
+        u[OFF_LIFE + i] = RX_PYRO_DYNAMITE_LIFE
+        u[OFF_FLAGS + i] = flags | FLAG_BURNING
+        rx_mark(mut u, mut f, i)
+        rx_event(mut f, HDR_SND_FIRE)
+        return true
+    }
+    if shock { return rx_detonate(mut u, mut t, mut f, i) }
+    let life: u8 = u[OFF_LIFE + i]
+    if life > 1u8 {
+        u[OFF_LIFE + i] = life - 1u8
+        rx_mark(mut u, mut f, i)
+        return true
+    }
+    rx_detonate(mut u, mut t, mut f, i)
+}
+
+priv fn rx_pyro_firework(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32, shock: bool) -> bool {
+    let variant: u8 = u[OFF_VARIANT + i]
+    if (variant & RX_PYRO_FW_LAUNCHED) == 0u8 {
+        let temp: i32 = t[i]
+        let m: u8 = u[i]
+        if !rx_pyro_triggered(u, i, temp, m, shock) { return false }
+        let palette: u8 = (roll % 3u32).to_u8()
+        u[OFF_VARIANT + i] = RX_PYRO_FW_LAUNCHED | palette
+        u[OFF_LIFE + i] = RX_PYRO_FIREWORK_LIFE
+        u[OFF_FLAGS + i] = u[OFF_FLAGS + i] | FLAG_BURNING
+        set_vel(mut u, i, 0i32, -4i32)
+        rx_mark(mut u, mut f, i)
+        rx_event(mut f, HDR_SND_FIRE)
+        return true
+    }
+    let vy: i32 = get_vy(u, i)
+    let life0: u8 = u[OFF_LIFE + i]
+    if vy >= 0i32 || life0 <= 1u8 {
+        if rx_pyro_fw_burst(mut u, mut t, mut f, i, roll) { return true }
+        u[OFF_LIFE + i] = 0u8
+        set_vel(mut u, i, 0i32, 0i32)
+        wake_chunk_xy(mut f, i % W, i / W)
+        return false
+    }
+    let g: i32 = if f[HDR_GRAVITY_Y] != 0 { 1i32 } else { 0i32 }
+    let steps: i32 = std.num.clamp(0i32 - vy, 1i32, 6i32)
+    let cur: u64 = i
+    let moved: i32 = 0i32
+    let hit: bool = false
+    while moved < steps && !hit {
+        let a: u64 = rx_near(cur, 0u64)
+        if a >= N || u[a] != MAT_AIR || !rx_free(u, a) {
+            hit = true
+        } else {
+            swap_cells(mut u, mut t, mut f, cur % W, cur / W, a % W, a / W)
+            cur = a
+            moved = moved + 1i32
+        }
+    }
+    let life1: u8 = life0 - 1u8
+    let vy1: i32 = vy + g
+    let apex: bool = hit || life1 == 0u8 || vy1 >= 0i32
+    if apex {
+        if rx_pyro_fw_burst(mut u, mut t, mut f, cur, roll) { return true }
+        u[OFF_LIFE + cur] = 0u8
+        set_vel(mut u, cur, 0i32, 0i32)
+        rx_mark(mut u, mut f, cur)
+        return true
+    }
+    u[OFF_LIFE + cur] = life1
+    set_vel(mut u, cur, 0i32, vy1)
+    rx_mark(mut u, mut f, cur)
+    true
+}
+
+priv fn rx_pyro_thermite(mut u: [u8], mut t: [i32], mut f: [i32], i: u64) -> bool {
+    let mass: i32 = u[OFF_MASS + i].to_i32()
+    if mass <= 0i32 { return false }
+    let slag: i32 = mass / 2i32
+    let metal: i32 = mass - slag
+    if slag > 0i32 {
+        let target: u64 = rx_pyro_air(u, i, N, N)
+        if target >= N {
+            wake_chunk_xy(mut f, i % W, i / W)
+            return false
+        }
+        rx_write(mut u, mut t, mut f, i, MAT_MOLTEN_METAL, RX_PYRO_THERMITE_TEMP)
+        u[OFF_VARIANT + i] = MAT_IRON
+        u[OFF_MASS + i] = metal.to_u8()
+        rx_write(mut u, mut t, mut f, target, MAT_SLAG, RX_PYRO_THERMITE_TEMP)
+        u[OFF_MASS + target] = slag.to_u8()
+    } else {
+        rx_write(mut u, mut t, mut f, i, MAT_MOLTEN_METAL, RX_PYRO_THERMITE_TEMP)
+        u[OFF_VARIANT + i] = MAT_IRON
+        u[OFF_MASS + i] = metal.to_u8()
+    }
+    rx_event(mut f, HDR_SND_FIRE)
+    true
+}
+
+priv fn rx_pyro(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32, shock: bool) -> bool {
+    if i >= N || !rx_free(u, i) { return false }
+    let m: u8 = u[i]
+    if m == MAT_FUSE { return rx_pyro_fuse(mut u, mut t, mut f, i, shock) }
+    if m == MAT_DYNAMITE { return rx_pyro_dynamite(mut u, mut t, mut f, i, shock) }
+    if m == MAT_FIREWORK { return rx_pyro_firework(mut u, mut t, mut f, i, roll, shock) }
+    let temp: i32 = t[i]
+    if !rx_pyro_triggered(u, i, temp, m, shock) { return false }
+    if m == MAT_THERMITE { return rx_pyro_thermite(mut u, mut t, mut f, i) }
+    if m == MAT_GUNPOWDER || m == MAT_NITROGLYCERIN {
+        return rx_detonate(mut u, mut t, mut f, i)
+    }
+    if m == MAT_FLASH_POWDER {
+        rx_write(mut u, mut t, mut f, i, MAT_SMOKE, RX_PYRO_BLAST_TEMP)
+        let blk = rx_block(i)
+        f[OFF_LIGHT_R + blk] = f[OFF_LIGHT_R + blk].saturating_add(RX_PYRO_FLASH_UNITS)
+        f[OFF_LIGHT_G + blk] = f[OFF_LIGHT_G + blk].saturating_add(RX_PYRO_FLASH_UNITS)
+        f[OFF_LIGHT_B + blk] = f[OFF_LIGHT_B + blk].saturating_add(RX_PYRO_FLASH_UNITS)
+        rx_event(mut f, HDR_SND_LASER)
+        return true
+    }
+    false
+}

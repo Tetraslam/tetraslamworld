@@ -17,6 +17,7 @@ const pages = [
   ["/travel", "travel", "T"],
   ["/gallery", "gallery", "G"],
   ["/pixels", "pixels", "P"],
+  ["/alchemy", "alchemy", "Y"],
 ];
 
 export function SiteHeader() {

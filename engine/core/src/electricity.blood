@@ -1,0 +1,755 @@
+namespace alchemy_core
+
+// Budgeted gameplay DC electricity. Potentials live in the signed charge
+// plane (raw u8 with CHARGE_ZERO bias).
+
+priv const ELEC_PIN_BATTERY: i32 = 122      // raw 250
+priv const ELEC_PIN_GROUND: i32 = 0         // raw 128
+priv const ELEC_PIN_SOLAR: i32 = 112        // raw 240
+priv const ELEC_PIN_LIGHTNING: i32 = 127    // raw 255
+priv const ELEC_CRYO_TEMP: i32 = 1100
+priv const ELEC_ELECTRO_THRESHOLD: i32 = 35
+
+priv fn elec_is_pin(m: u8) -> bool {
+    m == MAT_BATTERY || m == MAT_GROUND || m == MAT_SOLAR_CELL || m == MAT_CAPACITOR || m == MAT_LIGHTNING
+}
+
+priv fn elec_dir(variant: u8) -> (i32, i32) {
+    match variant & 3 {
+        0 => (1i32, 0i32),
+        1 => (0i32, 1i32),
+        2 => (-1i32, 0i32),
+        _ => (0i32, -1i32),
+    }
+}
+
+// Effective conductance in 0..255. Mechanism bodies (battery/capacitor) are
+// ports on every face in this reduced solver; components with finite body
+// conductance (laser, heater, cooler, pump, valve, magnet, ground) use it.
+priv fn elec_weight(cells_u8: [u8], cells_i32: [i32], i: u64) -> i32 {
+    let m = get_mat(cells_u8, i)
+    if m == MAT_BATTERY {
+        if get_store(cells_i32, i) > 0 { return 255 }
+        return 0
+    }
+    if m == MAT_GROUND { return 240 }
+    if m == MAT_CAPACITOR { return 200 }
+    if m == MAT_SOLAR_CELL { return 90 }
+    if m == MAT_SUPERCONDUCTOR {
+        if get_temp(cells_i32, i) < ELEC_CRYO_TEMP { return 255 }
+        return 64
+    }
+    if m == MAT_SILICON { return 90 }
+    if m == MAT_LIGHTNING {
+        if get_life(cells_u8, i) > 0 { return 250 }
+        return 0
+    }
+    if m == MAT_LASER { return 60 }
+    mat_conductance(m).to_i32()
+}
+
+priv fn elec_pot(cells_u8: [u8], scratch_i32: [i32], fields_i32: [i32], i: u64, x: u64, y: u64) -> i32 {
+    let cidx = (y / CHUNK) * CHW + x / CHUNK
+    if fields_i32[OFF_CHUNK_ACTIVE + cidx] != 0 {
+        scratch_i32[OFF_TEMP_NEXT + i]
+    } else {
+        get_charge(cells_u8, i)
+    }
+}
+
+priv fn elec_decay(v: i32) -> i32 {
+    if v > 0 {
+        let step = std.num.max(1, v / 16)
+        v - step
+    } else if v < 0 {
+        let av = if v == -128 { 128 } else { 0 - v }
+        let step = std.num.max(1, av / 16)
+        v + step
+    } else {
+        0
+    }
+}
+
+// A diode cell only couples its two axial neighbours. Forward conduction needs
+// back-front >= 2; reverse avalanche needs >= 8 and is weaker.
+priv fn elec_si_edge(
+    cells_u8: [u8],
+    cells_i32: [i32],
+    fields_i32: [i32],
+    scratch_i32: [i32],
+    sx: u64,
+    sy: u64,
+    si: u64,
+    nx: u64,
+    ny: u64,
+) -> i32 {
+    if get_mat(cells_u8, si) != MAT_SILICON { return 0 }
+    let (dx, dy) = elec_dir(get_variant(cells_u8, si))
+    let ox = nx.to_i32() - sx.to_i32()
+    let oy = ny.to_i32() - sy.to_i32()
+    let along = ox * dx + oy * dy
+    if along != 1 && along != -1 { return 0 }
+    let fx = sx.to_i32() + dx
+    let fy = sy.to_i32() + dy
+    let bx = sx.to_i32() - dx
+    let by = sy.to_i32() - dy
+    if !in_bounds(fx, fy) || !in_bounds(bx, by) { return 0 }
+    let fi = cell_idx(fx.to_u64(), fy.to_u64())
+    let bi = cell_idx(bx.to_u64(), by.to_u64())
+    if elec_weight(cells_u8, cells_i32, fi) <= 0 || elec_weight(cells_u8, cells_i32, bi) <= 0 { return 0 }
+    let vf = elec_pot(cells_u8, scratch_i32, fields_i32, fi, fx.to_u64(), fy.to_u64())
+    let vb = elec_pot(cells_u8, scratch_i32, fields_i32, bi, bx.to_u64(), by.to_u64())
+    if vb - vf >= 2 { return 90 }
+    // Reverse breakdown is metered as local avalanche heat in the diode body
+    // rather than allowing the wire network to run backwards.
+    0
+}
+
+priv fn elec_edge_g(
+    cells_u8: [u8],
+    cells_i32: [i32],
+    fields_i32: [i32],
+    scratch_i32: [i32],
+    xi: u64,
+    yi: u64,
+    i: u64,
+    xj: u64,
+    yj: u64,
+    j: u64,
+) -> i32 {
+    let gi = elec_weight(cells_u8, cells_i32, i)
+    if gi <= 0 { return 0 }
+    let gj = elec_weight(cells_u8, cells_i32, j)
+    if gj <= 0 { return 0 }
+    let mi = get_mat(cells_u8, i)
+    let mj = get_mat(cells_u8, j)
+    if mi == MAT_SILICON { return elec_si_edge(cells_u8, cells_i32, fields_i32, scratch_i32, xi, yi, i, xj, yj) }
+    if mj == MAT_SILICON { return elec_si_edge(cells_u8, cells_i32, fields_i32, scratch_i32, xj, yj, j, xi, yi) }
+    std.num.min(gi, gj)
+}
+
+// Heat one packet and keep H = c_heat * T coherent with the temperature rise.
+priv fn elec_heat(mut cells_i32: [i32], mut fields_i32: [i32], cells_u8: [u8], i: u64, q: i32, x: u64, y: u64) {
+    if q <= 0 { return }
+    let m = get_mat(cells_u8, i)
+    let ch = std.num.max(1, mat_c_heat(m).to_i32())
+    let old_t = get_temp(cells_i32, i)
+    if old_t >= MAX_TEMP { return }
+    let raw_dt = q / ch
+    let dt = if raw_dt < 1 { 1 } else { raw_dt }
+    let new_t = std.num.clamp(old_t + dt, MIN_TEMP, MAX_TEMP)
+    let actual = new_t - old_t
+    if actual <= 0 { return }
+    set_temp(mut cells_i32, i, new_t)
+    let old_h = get_enthalpy(cells_i32, i)
+    let new_h = old_h.saturating_add(actual * ch)
+    set_enthalpy(mut cells_i32, i, new_h)
+    wake_chunk_xy(mut fields_i32, x, y)
+}
+
+priv fn elec_solar_light(fields_i32: [i32], x: u64, y: u64) -> i32 {
+    let k = coarse_idx(x / COARSE, y / COARSE)
+    let r = fields_i32[OFF_LIGHT_R + k]
+    let g = fields_i32[OFF_LIGHT_G + k]
+    let b = fields_i32[OFF_LIGHT_B + k]
+    std.num.max(r, std.num.max(g, b))
+}
+
+priv fn elec_cap_pin(store: i32) -> i32 {
+    if store <= 0 { return 0 }
+    std.num.clamp((std.num.min(store, 4095) + 31) / 32, 1, 122)
+}
+
+priv fn elec_clear_cell(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], i: u64, x: u64, y: u64) {
+    let temp = std.num.clamp(get_temp(cells_i32, i), MIN_TEMP, MAX_TEMP)
+    set_mat(mut cells_u8, i, MAT_AIR)
+    set_variant(mut cells_u8, i, 0)
+    set_life(mut cells_u8, i, 0)
+    set_flags(mut cells_u8, i, 0)
+    set_mass(mut cells_u8, i, 0)
+    set_vel(mut cells_u8, i, 0, 0)
+    set_charge(mut cells_u8, i, 0)
+    set_store(mut cells_i32, i, 0)
+    set_temp(mut cells_i32, i, temp)
+    set_enthalpy(mut cells_i32, i, mat_c_heat(MAT_AIR).to_i32() * temp)
+    wake_chunk_xy(mut fields_i32, x, y)
+}
+
+priv fn elec_place_product(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    i: u64,
+    mat: u8,
+    mass: u8,
+    temp: i32,
+    x: u64,
+    y: u64,
+) {
+    let t = std.num.clamp(temp, MIN_TEMP, MAX_TEMP)
+    set_mat(mut cells_u8, i, mat)
+    set_variant(mut cells_u8, i, 0)
+    set_life(mut cells_u8, i, 0)
+    set_flags(mut cells_u8, i, 0)
+    set_mass(mut cells_u8, i, mass)
+    set_vel(mut cells_u8, i, 0, -1)
+    set_charge(mut cells_u8, i, 0)
+    set_store(mut cells_i32, i, 0)
+    set_temp(mut cells_i32, i, t)
+    set_enthalpy(mut cells_i32, i, mat_c_heat(mat).to_i32() * t)
+    wake_chunk_xy(mut fields_i32, x, y)
+}
+
+priv fn elec_has_load(cells_u8: [u8], cells_i32: [i32], i: u64, x: u64, y: u64) -> bool {
+    if x > 0 && elec_weight(cells_u8, cells_i32, i - 1) > 0 { return true }
+    if x + 1 < W && elec_weight(cells_u8, cells_i32, i + 1) > 0 { return true }
+    if y > 0 && elec_weight(cells_u8, cells_i32, i - W) > 0 { return true }
+    if y + 1 < H && elec_weight(cells_u8, cells_i32, i + W) > 0 { return true }
+    false
+}
+
+priv fn elec_max_neighbor_pot(
+    cells_u8: [u8],
+    cells_i32: [i32],
+    fields_i32: [i32],
+    scratch_i32: [i32],
+    i: u64,
+    x: u64,
+    y: u64,
+) -> i32 {
+    let best = -129i32
+    if x > 0 {
+        let j = i - 1
+        if elec_weight(cells_u8, cells_i32, j) > 0 {
+            best = std.num.max(best, elec_pot(cells_u8, scratch_i32, fields_i32, j, x - 1, y))
+        }
+    }
+    if x + 1 < W {
+        let j = i + 1
+        if elec_weight(cells_u8, cells_i32, j) > 0 {
+            best = std.num.max(best, elec_pot(cells_u8, scratch_i32, fields_i32, j, x + 1, y))
+        }
+    }
+    if y > 0 {
+        let j = i - W
+        if elec_weight(cells_u8, cells_i32, j) > 0 {
+            best = std.num.max(best, elec_pot(cells_u8, scratch_i32, fields_i32, j, x, y - 1))
+        }
+    }
+    if y + 1 < H {
+        let j = i + W
+        if elec_weight(cells_u8, cells_i32, j) > 0 {
+            best = std.num.max(best, elec_pot(cells_u8, scratch_i32, fields_i32, j, x, y + 1))
+        }
+    }
+    best
+}
+
+priv fn elec_edge_apply(
+    cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    i: u64,
+    j: u64,
+    xi: u64,
+    yi: u64,
+    xj: u64,
+    yj: u64,
+    dv: i32,
+    w: i32,
+) {
+    if w <= 0 { return }
+    let ad = if dv < 0 { -dv } else { dv }
+    if ad == 0 { return }
+    let work = w * ad * ad
+    let base = std.num.clamp(work / 8192, 1, 16)
+    let mi = get_mat(cells_u8, i)
+    let mj = get_mat(cells_u8, j)
+    if mi == MAT_BATTERY && dv > 0 {
+        let st = get_store(cells_i32, i)
+        if st > 0 {
+            let ns = st - (base + 1)
+            set_store(mut cells_i32, i, if ns < 0 { 0 } else { ns })
+            wake_chunk_xy(mut fields_i32, xi, yi)
+        }
+    }
+    if mj == MAT_BATTERY && dv < 0 {
+        let st = get_store(cells_i32, j)
+        if st > 0 {
+            let ns = st - (base + 1)
+            set_store(mut cells_i32, j, if ns < 0 { 0 } else { ns })
+            wake_chunk_xy(mut fields_i32, xj, yj)
+        }
+    }
+    // g * dV² is I²R. Thin conductors concentrate the work in less mass.
+    let heat = work / 128
+    if !elec_is_pin(mi) && !(mi == MAT_SUPERCONDUCTOR && cells_i32[i] < ELEC_CRYO_TEMP) {
+        let gain = if mi == MAT_WIRE || mi == MAT_TUNGSTEN { 2 } else { 1 }
+        elec_heat(mut cells_i32, mut fields_i32, cells_u8, i, heat * gain, xi, yi)
+    }
+    if !elec_is_pin(mj) && !(mj == MAT_SUPERCONDUCTOR && cells_i32[j] < ELEC_CRYO_TEMP) {
+        let gain = if mj == MAT_WIRE || mj == MAT_TUNGSTEN { 2 } else { 1 }
+        elec_heat(mut cells_i32, mut fields_i32, cells_u8, j, heat * gain, xj, yj)
+    }
+}
+
+priv fn elec_debit_source_near(
+    cells_u8: [u8],
+    mut cells_i32: [i32],
+    x: u64,
+    y: u64,
+    cost: i32,
+) -> bool {
+    let x0 = if x > 3 { x - 3 } else { 0u64 }
+    let y0 = if y > 3 { y - 3 } else { 0u64 }
+    let x1 = if x + 3 < W { x + 3 } else { W - 1 }
+    let y1 = if y + 3 < H { y + 3 } else { H - 1 }
+    let nearby = false
+    for yy in y0..=y1 {
+        for xx in x0..=x1 {
+            let k = yy * W + xx
+            let m = get_mat(cells_u8, k)
+            if m == MAT_BATTERY || m == MAT_CAPACITOR || m == MAT_SOLAR_CELL {
+                nearby = true
+                let st = get_store(cells_i32, k)
+                if st >= cost {
+                    set_store(mut cells_i32, k, st - cost)
+                    return true
+                }
+            }
+        }
+    }
+    // A remote supply can also drive a charged packet through a wire.
+    !nearby
+}
+
+priv fn elec_electrolyse(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    scratch_i32: [i32],
+    i: u64,
+    x: u64,
+    y: u64,
+) {
+    let m0 = get_mat(cells_u8, i)
+    let mass = get_mass(cells_u8, i).to_i32()
+    if mass < 2 { return }
+    let hi = -129i32
+    let lo = 129i32
+    let empties: [u64; 4] = [0u64; 4]
+    let ec = 0u64
+    // Prefer the upper void when one is available.
+    for d in 0u8..4 {
+        let (dx, dy) = elec_dir(d + 3)
+        let nx = x.to_i32() + dx
+        let ny = y.to_i32() + dy
+        if !in_bounds(nx, ny) { continue }
+        let j = ny.to_u64() * W + nx.to_u64()
+        if cells_u8[j] == MAT_AIR {
+            empties[ec] = j
+            ec += 1
+        } else if elec_weight(cells_u8, cells_i32, j) > 0 {
+            let v = scratch_i32[OFF_TEMP_NEXT + j]
+            hi = std.num.max(hi, v)
+            lo = std.num.min(lo, v)
+        }
+    }
+    let self_v = scratch_i32[OFF_TEMP_NEXT + i]
+    if hi - lo <= ELEC_ELECTRO_THRESHOLD && photon_abs(self_v) <= ELEC_ELECTRO_THRESHOLD { return }
+    let cost = if m0 == MAT_WATER { 18 } else { 30 }
+    let temp = get_temp(cells_i32, i)
+    if ec == 0 { return }
+    // The reacting cell can hold one product in a narrow electrode gap.
+    if ec == 1 { empties[1] = i }
+    if !elec_debit_source_near(cells_u8, mut cells_i32, x, y, cost) { return }
+    let hm = std.num.max(1, mass / 9)
+    elec_place_product(mut cells_u8, mut cells_i32, mut fields_i32, empties[0], MAT_HYDROGEN, hm.to_u8(), temp, empties[0] % W, empties[0] / W)
+    elec_place_product(mut cells_u8, mut cells_i32, mut fields_i32, empties[1], MAT_OXYGEN, (mass - hm).to_u8(), temp, empties[1] % W, empties[1] / W)
+    if ec > 1 { elec_clear_cell(mut cells_u8, mut cells_i32, mut fields_i32, i, x, y) }
+    add_sound_telemetry(mut fields_i32, HDR_SND_ELECTRIC, 1)
+}
+
+priv fn elec_si_heat(
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    cells_u8: [u8],
+    scratch_i32: [i32],
+    i: u64,
+    x: u64,
+    y: u64,
+) {
+    let (dx, dy) = elec_dir(get_variant(cells_u8, i))
+    let fx = x.to_i32() + dx
+    let fy = y.to_i32() + dy
+    let bx = x.to_i32() - dx
+    let by = y.to_i32() - dy
+    if !in_bounds(fx, fy) || !in_bounds(bx, by) { return }
+    let fi = cell_idx(fx.to_u64(), fy.to_u64())
+    let bi = cell_idx(bx.to_u64(), by.to_u64())
+    if elec_weight(cells_u8, cells_i32, fi) <= 0 || elec_weight(cells_u8, cells_i32, bi) <= 0 { return }
+    let vf = elec_pot(cells_u8, scratch_i32, fields_i32, fi, fx.to_u64(), fy.to_u64())
+    let vb = elec_pot(cells_u8, scratch_i32, fields_i32, bi, bx.to_u64(), by.to_u64())
+    if vb - vf >= 2 {
+        elec_heat(mut cells_i32, mut fields_i32, cells_u8, i, 2, x, y)
+    } else if vf - vb >= 8 {
+        elec_heat(mut cells_i32, mut fields_i32, cells_u8, i, 4, x, y)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn step_electricity(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    mut scratch_i32: [i32],
+    tick: u64,
+    seed: u64,
+) {
+    if !buffers_valid(cells_u8, cells_i32, fields_i32, scratch_i32) { return }
+
+    // Snapshot the active chunks once; wakes go to the next tick.
+    let active: [u64; 10] = [0u64; 10]
+    for c in 0..CHN {
+        if fields_i32[OFF_CHUNK_ACTIVE + c] != 0 {
+            active[c >> 6] = active[c >> 6] | (1u64 << (c & 63))
+        }
+    }
+
+    // Active-chunk prepass: TTLs and pin potentials.
+    for c in 0..CHN {
+        if (active[c >> 6] & (1u64 << (c & 63))) == 0 { continue }
+        let bx = (c % CHW) * CHUNK
+        let by = (c / CHW) * CHUNK
+        for yy in 0..CHUNK {
+            let y = by + yy
+            for xx in 0..CHUNK {
+                let x = bx + xx
+                let i = y * W + x
+                let m = get_mat(cells_u8, i)
+                if m == MAT_LIGHTNING {
+                    let life = get_life(cells_u8, i)
+                    if life == 0 {
+                        elec_clear_cell(mut cells_u8, mut cells_i32, mut fields_i32, i, x, y)
+                    } else {
+                        let nl = life - 1
+                        set_life(mut cells_u8, i, nl)
+                        if nl == 0 {
+                            elec_clear_cell(mut cells_u8, mut cells_i32, mut fields_i32, i, x, y)
+                        } else {
+                            if get_charge(cells_u8, i) != ELEC_PIN_LIGHTNING {
+                                set_charge(mut cells_u8, i, ELEC_PIN_LIGHTNING)
+                                wake_chunk_xy(mut fields_i32, x, y)
+                            }
+                        }
+                    }
+                    continue
+                }
+                if m == MAT_BATTERY {
+                    let pin = if get_store(cells_i32, i) > 0 { ELEC_PIN_BATTERY } else { ELEC_PIN_GROUND }
+                    if get_charge(cells_u8, i) != pin {
+                        set_charge(mut cells_u8, i, pin)
+                        wake_chunk_xy(mut fields_i32, x, y)
+                    }
+                } else if m == MAT_GROUND {
+                    if get_charge(cells_u8, i) != ELEC_PIN_GROUND {
+                        set_charge(mut cells_u8, i, ELEC_PIN_GROUND)
+                        wake_chunk_xy(mut fields_i32, x, y)
+                    }
+                } else if m == MAT_SOLAR_CELL {
+                    let light = elec_solar_light(fields_i32, x, y)
+                    if light > 0 {
+                        let volts = std.num.min(ELEC_PIN_SOLAR, (light + 5) / 6)
+                        if get_charge(cells_u8, i) != volts {
+                            set_charge(mut cells_u8, i, volts)
+                            wake_chunk_xy(mut fields_i32, x, y)
+                        }
+                        let st = get_store(cells_i32, i)
+                        if st < 4095 {
+                            let gain = light * 6 / 4095
+                            let add = if gain < 1 { 1 } else { gain }
+                            let ns = std.num.min(4095, st + add)
+                            if ns != st {
+                                set_store(mut cells_i32, i, ns)
+                                wake_chunk_xy(mut fields_i32, x, y)
+                            }
+                        }
+                    } else {
+                        if get_charge(cells_u8, i) != ELEC_PIN_GROUND {
+                            set_charge(mut cells_u8, i, ELEC_PIN_GROUND)
+                            wake_chunk_xy(mut fields_i32, x, y)
+                        }
+                    }
+                } else if m == MAT_CAPACITOR {
+                    let pin = elec_cap_pin(get_store(cells_i32, i))
+                    if get_charge(cells_u8, i) != pin {
+                        set_charge(mut cells_u8, i, pin)
+                        wake_chunk_xy(mut fields_i32, x, y)
+                    }
+                }
+            }
+        }
+    }
+
+    // Arcs must see the source pins before the first relaxation sweep.
+    fields_i32[HDR_ARCS_FIRED] = 0
+    elec_arcs(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, tick, seed)
+
+    // The thermal pass has finished with the second scratch plane.
+    for i in 0..N { scratch_i32[OFF_TEMP_NEXT + i] = get_charge(cells_u8, i) }
+
+    // Four weighted relaxation sweeps over active chunks. Pins stay fixed;
+    // isolated nodes decay toward zero.
+    for sweep in 0..4u64 {
+        for c in 0..CHN {
+            if (active[c >> 6] & (1u64 << (c & 63))) == 0 { continue }
+            let bx = (c % CHW) * CHUNK
+            let by = (c / CHW) * CHUNK
+            for yy in 0..CHUNK {
+                let y = by + yy
+                for xx in 0..CHUNK {
+                    let x = bx + xx
+                    let i = y * W + x
+                    let m = get_mat(cells_u8, i)
+                    if m == MAT_AIR || elec_is_pin(m) { continue }
+                    let gi = elec_weight(cells_u8, cells_i32, i)
+                    if gi <= 0 { continue }
+                    // Four weights <=255 and |v|<=128 fit comfortably in i32.
+                    let sum_g = 0i32
+                    let sum_gv = 0i32
+                    for direction in 0u8..4 {
+                        let (dx, dy) = elec_dir(direction)
+                        let nx = x.to_i32() + dx
+                        let ny = y.to_i32() + dy
+                        if !in_bounds(nx, ny) { continue }
+                        let j = ny.to_u64() * W + nx.to_u64()
+                        if cells_u8[j] == MAT_AIR { continue }
+                        let w = elec_edge_g(cells_u8, cells_i32, fields_i32, scratch_i32, x, y, i, nx.to_u64(), ny.to_u64(), j)
+                        sum_g += w
+                        sum_gv += w * scratch_i32[OFF_TEMP_NEXT + j]
+                    }
+                    let v = scratch_i32[OFF_TEMP_NEXT + i]
+                    if sum_g == 0 {
+                        scratch_i32[OFF_TEMP_NEXT + i] = elec_decay(v)
+                    } else {
+                        let num = v * sum_g + 2 * sum_gv
+                        scratch_i32[OFF_TEMP_NEXT + i] = num / (3 * sum_g)
+                    }
+                }
+            }
+        }
+    }
+
+    let electro_budget = 16i32
+    // Write solved potentials back, then Joule heat, drains, capacitor
+    // charging and electrolysis on the same active snapshot.
+    for c in 0..CHN {
+        if (active[c >> 6] & (1u64 << (c & 63))) == 0 { continue }
+        let bx = (c % CHW) * CHUNK
+        let by = (c / CHW) * CHUNK
+        for yy in 0..CHUNK {
+            let y = by + yy
+            for xx in 0..CHUNK {
+                let x = bx + xx
+                let i = y * W + x
+                let m = get_mat(cells_u8, i)
+                if m == MAT_AIR { continue }
+                if elec_weight(cells_u8, cells_i32, i) > 0 || elec_is_pin(m) {
+                    let v = std.num.clamp(scratch_i32[OFF_TEMP_NEXT + i], -128, 127)
+                    if get_charge(cells_u8, i) != v {
+                        set_charge(mut cells_u8, i, v)
+                        wake_chunk_xy(mut fields_i32, x, y)
+                    }
+                }
+                if m == MAT_BATTERY {
+                    let st = get_store(cells_i32, i)
+                    if st > 0 && elec_has_load(cells_u8, cells_i32, i, x, y) {
+                        set_store(mut cells_i32, i, st - 1)
+                        wake_chunk_xy(mut fields_i32, x, y)
+                    }
+                } else if m == MAT_CAPACITOR {
+                    let st = std.num.clamp(get_store(cells_i32, i), 0, 4095)
+                    let v = scratch_i32[OFF_TEMP_NEXT + i]
+                    let maxn = elec_max_neighbor_pot(cells_u8, cells_i32, fields_i32, scratch_i32, i, x, y)
+                    let ns = st
+                    if maxn > v + 2 {
+                        ns = std.num.min(4095, st + std.num.max(1, (maxn - v) / 4))
+                    } else if st > 0 && maxn < v + 1 {
+                        ns = st - std.num.max(1, st / 64)
+                    }
+                    if ns != st {
+                        set_store(mut cells_i32, i, ns)
+                        set_charge(mut cells_u8, i, elec_cap_pin(ns))
+                        wake_chunk_xy(mut fields_i32, x, y)
+                    }
+                } else if m == MAT_SILICON {
+                    elec_si_heat(mut cells_i32, mut fields_i32, cells_u8, scratch_i32, i, x, y)
+                } else if (m == MAT_WATER || m == MAT_BRINE) && electro_budget > 0 {
+                    elec_electrolyse(mut cells_u8, mut cells_i32, mut fields_i32, scratch_i32, i, x, y)
+                    if cells_u8[i] != m { electro_budget -= 1 }
+                }
+                // East and south edges are visited once for Joule work.
+                if x + 1 < W {
+                    let j = i + 1
+                    let w = elec_edge_g(cells_u8, cells_i32, fields_i32, scratch_i32, x, y, i, x + 1, y, j)
+                    if w > 0 {
+                        let vi = scratch_i32[OFF_TEMP_NEXT + i]
+                        let vj = elec_pot(cells_u8, scratch_i32, fields_i32, j, x + 1, y)
+                        elec_edge_apply(cells_u8, mut cells_i32, mut fields_i32, i, j, x, y, x + 1, y, vi - vj, w)
+                    }
+                }
+                if y + 1 < H {
+                    let j = i + W
+                    let w = elec_edge_g(cells_u8, cells_i32, fields_i32, scratch_i32, x, y, i, x, y + 1, j)
+                    if w > 0 {
+                        let vi = scratch_i32[OFF_TEMP_NEXT + i]
+                        let vj = elec_pot(cells_u8, scratch_i32, fields_i32, j, x, y + 1)
+                        elec_edge_apply(cells_u8, mut cells_i32, mut fields_i32, i, j, x, y, x, y + 1, vi - vj, w)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A 29x29 local wavefront cannot escape the radius-14 disk. Store the
+// predecessor as a local index so a failed search never paints or heats.
+priv fn arc_gas(m: u8) -> bool { m == MAT_AIR || mat_state(m) == STATE_GAS }
+
+priv fn arc_strike(mut c: [u8], mut t: [i32], mut f: [i32], mut s: [i32], i: u64, branch: bool) {
+    let x = i % W
+    let y = i / W
+    let heat = if branch { 12000i32 } else { 64000i32 }
+    elec_heat(mut t, mut f, c, i, heat, x, y)
+    if mat_flammable(c[i]) > 0 { c[OFF_FLAGS + i] = c[OFF_FLAGS + i] | FLAG_BURNING }
+    if branch { photon_add(mut s, i, 104, 72, 218) }
+    else { photon_add(mut s, i, 200, 240, 255) }
+    photon_light(mut f, i, 150, 275, 500)
+    for d in 0u8..4 {
+        let (dx, dy) = elec_dir(d)
+        let nx = x.to_i32() + dx
+        let ny = y.to_i32() + dy
+        if !in_bounds(nx, ny) { continue }
+        let j = ny.to_u64() * W + nx.to_u64()
+        photon_add(mut s, j, 14, 10, 36)
+        if mat_flammable(c[j]) > 0 && !branch {
+            elec_heat(mut t, mut f, c, j, 160000, nx.to_u64(), ny.to_u64())
+            if t[j] >= mat_t_ignite(c[j]) { c[OFF_FLAGS + j] = c[OFF_FLAGS + j] | FLAG_BURNING }
+        }
+    }
+}
+
+priv fn arc_world(root: u64, local: u64) -> u64 {
+    let x = (root % W).to_i32() + (local % 29).to_i32() - 14
+    let y = (root / W).to_i32() + (local / 29).to_i32() - 14
+    y.to_u64() * W + x.to_u64()
+}
+
+priv fn arc_search(mut c: [u8], mut t: [i32], mut f: [i32], mut s: [i32], root: u64, tick: u64, seed: u64) -> bool {
+    let q = get_charge(c, root)
+    let queue: [u64; 841] = [0u64; 841]
+    let parent: [i32; 841] = [-1i32; 841]
+    let depth: [i32; 841] = [0i32; 841]
+    queue[0] = 420
+    parent[420] = 420
+    let head = 0u64
+    let tail = 1u64
+    let target = N
+    let end = 0u64
+    while head < tail && target == N {
+        let node = queue[head]
+        head += 1
+        if depth[node] >= 20 { continue }
+        let ax = (node % 29).to_i32() - 14
+        let ay = (node / 29).to_i32() - 14
+        let order = hash_cell(seed, tick, root, node, 0x41524331).to_u8()
+        for d in 0u8..4 {
+            let (dx, dy) = elec_dir((order & 3) + d)
+            let rx = ax + dx
+            let ry = ay + dy
+            let radius2 = rx * rx + ry * ry
+            if radius2 > 196 { continue }
+            let x = (root % W).to_i32() + rx
+            let y = (root / W).to_i32() + ry
+            if !in_bounds(x, y) { continue }
+            let next = (ry + 14).to_u64() * 29 + (rx + 14).to_u64()
+            if parent[next] >= 0 { continue }
+            let j = y.to_u64() * W + x.to_u64()
+            if arc_gas(c[j]) {
+                parent[next] = node.to_i32()
+                depth[next] = depth[node] + 1
+                queue[tail] = next
+                tail += 1
+            } else if radius2 >= 4 && (c[j] == MAT_GROUND || mat_conductance(c[j]) > 0) {
+                let delta = if q > 0 { q - get_charge(c, j) } else { get_charge(c, j) - q }
+                if depth[node] + 1 <= photon_abs(rx) + photon_abs(ry) && delta >= 36 + depth[node] * 3 && (!elec_is_pin(c[j]) || c[j] == MAT_GROUND) {
+                    target = j
+                    end = node
+                    break
+                }
+            }
+        }
+    }
+    if target == N { return false }
+    let transfer = if q < 0 { -24i32 } else { 24i32 }
+    if !elec_is_pin(c[root]) { set_charge(mut c, root, q - transfer) }
+    if c[target] != MAT_GROUND {
+        let after = get_charge(c, target) + transfer
+        set_charge(mut c, target, after)
+    }
+    if c[root] == MAT_BATTERY || c[root] == MAT_CAPACITOR || c[root] == MAT_SOLAR_CELL {
+        t[OFF_STORE + root] = std.num.max(0, t[OFF_STORE + root] - 1)
+    }
+    arc_strike(mut c, mut t, mut f, mut s, target, false)
+    // Side leaders follow gas cells, away from the trunk.
+    let length = depth[end]
+    while end != 420 {
+        let i = arc_world(root, end)
+        arc_strike(mut c, mut t, mut f, mut s, i, false)
+        if length >= 5 && (depth[end] == length / 3 || depth[end] == 2 * length / 3) {
+            let dir = hash_cell(seed, tick, i, root, 0x41524332).to_u8() & 3
+            let (ax, ay) = elec_dir(dir)
+            let (bx, by) = elec_dir(dir + 1)
+            let dx = (end % 29).to_i32() - (parent[end].to_u64() % 29).to_i32()
+            let dy = (end / 29).to_i32() - (parent[end].to_u64() / 29).to_i32()
+            let side_x = if dx == 0 { ax + bx } else { 0 }
+            let side_y = if dy == 0 { ay + by } else { 0 }
+            for n in 1i32..=3 {
+                let x = (i % W).to_i32() + side_x * n + dx * (n / 2)
+                let y = (i / W).to_i32() + side_y * n + dy * (n / 2)
+                if !in_bounds(x, y) { break }
+                let rx = x - (root % W).to_i32()
+                let ry = y - (root / W).to_i32()
+                if rx * rx + ry * ry > 196 { break }
+                let j = y.to_u64() * W + x.to_u64()
+                if !arc_gas(c[j]) { break }
+                arc_strike(mut c, mut t, mut f, mut s, j, true)
+            }
+        }
+        end = parent[end].to_u64()
+    }
+    arc_strike(mut c, mut t, mut f, mut s, root, false)
+    true
+}
+
+priv fn elec_arcs(mut c: [u8], mut t: [i32], mut f: [i32], mut s: [i32], tick: u64, seed: u64) {
+    let searches = 0i32
+    let start = tick % N * 997 % N
+    for k in 0..N {
+        let i = (start + k) % N
+        if c[i] == MAT_AIR { continue }
+        let q = get_charge(c, i)
+        if q >= -70 && q <= 70 { continue }
+        if elec_weight(c, t, i) == 0 { continue }
+        let x = i % W
+        let y = i / W
+        if f[OFF_CHUNK_ACTIVE + (y / CHUNK) * CHW + x / CHUNK] == 0 { continue }
+        if !((x > 0 && arc_gas(c[i - 1])) || (x + 1 < W && arc_gas(c[i + 1])) || (y > 0 && arc_gas(c[i - W])) || (y + 1 < H && arc_gas(c[i + W]))) { continue }
+        searches += 1
+        if arc_search(mut c, mut t, mut f, mut s, i, tick, seed) {
+            f[HDR_ARCS_FIRED] += 1
+            add_sound_telemetry(mut f, HDR_SND_ELECTRIC, 1)
+        }
+        if searches >= 16 { break }
+    }
+}

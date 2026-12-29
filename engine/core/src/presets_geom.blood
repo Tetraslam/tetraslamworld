@@ -1,0 +1,880 @@
+namespace alchemy_core
+
+// Preset geometry, placement and scatter primitives for alchemy_core.
+// Pure integer math, deterministic on native and wasm, zero heap, zero floats.
+// Screen coordinates: x right 0..511, y down 0..319.
+
+priv fn geom_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn geom_max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn geom_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// Exact floor integer square root of a u64, pure integer bit-by-bit
+// restoring algorithm (radix 4, no floats). Correct for every u64:
+// isqrt_u64(0) == 0, isqrt_u64(1) == 1, isqrt_u64(18446744073709551615)
+// == 4294967295. Intermediate res + bit stays below 5 * 2^60 < 2^63, so no
+// addition can overflow and no shift count reaches 64.
+pub fn isqrt_u64(n: u64) -> u64 {
+    let rem: u64 = n
+    let res: u64 = 0
+    let bit: u64 = 1u64 << 62
+    while bit > rem {
+        bit >>= 2
+    }
+    while bit != 0 {
+        if rem >= res + bit {
+            rem -= res + bit
+            res = (res >> 1) + bit
+        } else {
+            res >>= 1
+        }
+        bit >>= 2
+    }
+    res
+}
+
+// Deterministic 32-bit hash of an integer cell coordinate and salt. Every
+// multiply/add wraps by declaration so negative coordinates, the i32 extremes,
+// and any salt produce a defined value on both native and wasm builds.
+@overflow(wrap)
+pub fn geom_hash_cell(x: i32, y: i32, salt: u32) -> u32 {
+    let k: u32 = x.to_u32().wrapping_mul(0x9E3779B1u32).wrapping_add(y.to_u32().wrapping_mul(0x85EBCA77u32)).wrapping_add(salt)
+    let z0: u32 = k ^ (k >> 16u32)
+    let z1: u32 = z0.wrapping_mul(0x7feb352du32)
+    let z2: u32 = z1 ^ (z1 >> 15u32)
+    let z3: u32 = z2.wrapping_mul(0x846ca68bu32)
+    z3 ^ (z3 >> 16u32)
+}
+
+// Draw one cell. Grid coordinates are i32 so callers can pass pre-clamp values.
+pub fn put_cell_i32(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], x: i32, y: i32, mat: u8, variant: u8, temp: i32) {
+    if !in_bounds(x, y) { return }
+    place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x.to_u64(), y.to_u64(), mat, variant, temp)
+}
+
+// Inclusive filled rectangle. Endpoints are normalized, then clamped to the
+// world; a rectangle entirely outside the world writes nothing.
+pub fn fill_rect(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], x0: i32, y0: i32, x1: i32, y1: i32, mat: u8, variant: u8, temp: i32) {
+    let lx0: i32 = if x0 <= x1 { x0 } else { x1 }
+    let lx1: i32 = if x0 <= x1 { x1 } else { x0 }
+    let ly0: i32 = if y0 <= y1 { y0 } else { y1 }
+    let ly1: i32 = if y0 <= y1 { y1 } else { y0 }
+    if lx1 < 0 || lx0 > 511 || ly1 < 0 || ly0 > 319 { return }
+    let ax0: i32 = std.num.clamp(lx0, 0, 511)
+    let ax1: i32 = std.num.clamp(lx1, 0, 511)
+    let ay0: i32 = std.num.clamp(ly0, 0, 319)
+    let ay1: i32 = std.num.clamp(ly1, 0, 319)
+    if ax0 > ax1 || ay0 > ay1 { return }
+    let yy: i32 = ay0
+    while yy <= ay1 {
+        let xx: i32 = ax0
+        while xx <= ax1 {
+            put_cell_i32(mut cells_u8, mut cells_i32, mut fields_i32, xx, yy, mat, variant, temp)
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+}
+
+// Inclusive rectangle outline drawn inward from the clamped rectangle's edge.
+// Thickness is at least 1; thickness >= 512 covers the whole grid, so clamping
+// the upper bound there is equivalent to unbounded thickness and avoids
+// overflow in ax0 + t / ax1 - t.
+pub fn stroke_rect(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], x0: i32, y0: i32, x1: i32, y1: i32, thickness: i32, mat: u8, variant: u8, temp: i32) {
+    let lx0: i32 = if x0 <= x1 { x0 } else { x1 }
+    let lx1: i32 = if x0 <= x1 { x1 } else { x0 }
+    let ly0: i32 = if y0 <= y1 { y0 } else { y1 }
+    let ly1: i32 = if y0 <= y1 { y1 } else { y0 }
+    if lx1 < 0 || lx0 > 511 || ly1 < 0 || ly0 > 319 { return }
+    let ax0: i32 = std.num.clamp(lx0, 0, 511)
+    let ax1: i32 = std.num.clamp(lx1, 0, 511)
+    let ay0: i32 = std.num.clamp(ly0, 0, 319)
+    let ay1: i32 = std.num.clamp(ly1, 0, 319)
+    if ax0 > ax1 || ay0 > ay1 { return }
+    let t: i32 = std.num.clamp(thickness, 1, 512)
+    let yy: i32 = ay0
+    while yy <= ay1 {
+        let xx: i32 = ax0
+        while xx <= ax1 {
+            if xx < ax0 + t || xx > ax1 - t || yy < ay0 + t || yy > ay1 - t {
+                put_cell_i32(mut cells_u8, mut cells_i32, mut fields_i32, xx, yy, mat, variant, temp)
+            }
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+}
+
+pub fn draw_rect_outline(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], x0: i32, y0: i32, x1: i32, y1: i32, thickness: i32, mat: u8, variant: u8, temp: i32) {
+    stroke_rect(mut cells_u8, mut cells_i32, mut fields_i32, x0, y0, x1, y1, thickness, mat, variant, temp)
+}
+
+// Filled circle with an inclusive i64 radial test. Bounds are computed in i64
+// before clamping so absurd centers/radii cannot overflow or mark huge ranges.
+pub fn fill_circle(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], cx: i32, cy: i32, r: i32, mat: u8, variant: u8, temp: i32) {
+    if r < 0 { return }
+    let cx64: i64 = cx.to_i64()
+    let cy64: i64 = cy.to_i64()
+    let r64: i64 = r.to_i64()
+    let bx0: i64 = cx64 - r64
+    let bx1: i64 = cx64 + r64
+    let by0: i64 = cy64 - r64
+    let by1: i64 = cy64 + r64
+    if bx1 < 0 || bx0 > 511 || by1 < 0 || by0 > 319 { return }
+    let xmin: i32 = std.num.clamp(bx0, 0, 511).to_i32()
+    let xmax: i32 = std.num.clamp(bx1, 0, 511).to_i32()
+    let ymin: i32 = std.num.clamp(by0, 0, 319).to_i32()
+    let ymax: i32 = std.num.clamp(by1, 0, 319).to_i32()
+    let r2: i64 = r64 * r64
+    let yy: i32 = ymin
+    while yy <= ymax {
+        let dy: i64 = yy.to_i64() - cy64
+        let xx: i32 = xmin
+        while xx <= xmax {
+            let dx: i64 = xx.to_i64() - cx64
+            if dx * dx + dy * dy <= r2 {
+                put_cell_i32(mut cells_u8, mut cells_i32, mut fields_i32, xx, yy, mat, variant, temp)
+            }
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+}
+
+pub fn draw_circle_outline(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], cx: i32, cy: i32, r_in: i32, r_out: i32, mat: u8, variant: u8, temp: i32) {
+    stroke_arc(mut cells_u8, mut cells_i32, mut fields_i32, cx, cy, r_in, r_out, 0, 360, mat, variant, temp)
+}
+
+// Q14 sine table for 0..90 degrees inclusive:
+// round(sin(k degrees) * 16384) for k = 0..=90.
+pub const SIN_Q14_0_TO_90: [i32; 91] = [0,286,572,857,1143,1428,1713,1997,2280,2563,2845,3126,3406,3686,3964,4240,4516,4790,5063,5334,5604,5872,6138,6402,6664,6924,7182,7438,7692,7943,8192,8438,8682,8923,9162,9397,9630,9860,10087,10311,10531,10749,10963,11174,11381,11585,11786,11982,12176,12365,12551,12733,12911,13085,13255,13421,13583,13741,13894,14044,14189,14330,14466,14598,14726,14849,14968,15082,15191,15296,15396,15491,15582,15668,15749,15826,15897,15964,16026,16083,16135,16182,16225,16262,16294,16322,16344,16362,16374,16382,16384]
+
+// Reduce the angle in i64 first so any i32 input (including i32 min/max)
+// normalizes without overflow. Screen convention: y down, so increasing
+// degrees rotates from +x toward +y.
+priv fn g1b_sin_q14_i64(deg: i64) -> i32 {
+    let m: i64 = deg % 360i64
+    let d: i64 = if m < 0i64 { m + 360i64 } else { m }
+    if d <= 90i64 {
+        return SIN_Q14_0_TO_90[d.to_u64()]
+    }
+    if d <= 180i64 {
+        return SIN_Q14_0_TO_90[(180i64 - d).to_u64()]
+    }
+    if d <= 270i64 {
+        return 0i32 - SIN_Q14_0_TO_90[(d - 180i64).to_u64()]
+    }
+    0i32 - SIN_Q14_0_TO_90[(360i64 - d).to_u64()]
+}
+
+/// Integer Q14 sine in screen coordinates. Period 360 degrees.
+pub fn sin_q14(deg: i32) -> i32 {
+    g1b_sin_q14_i64(deg.to_i64())
+}
+
+/// Integer Q14 cosine in screen coordinates: cos(d) = sin(d + 90).
+/// The addition happens in i64 so i32 max cannot overflow.
+pub fn cos_q14(deg: i32) -> i32 {
+    g1b_sin_q14_i64(deg.to_i64() + 90i64)
+}
+
+// Filled or outlined circular arc annulus. Candidate cells come from the
+// annulus bounding box clamped to the grid; all distance and cross-product
+// math runs in i64 so large radii and angles cannot overflow or loop forever.
+pub fn stroke_arc(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], cx: i32, cy: i32, r_in: i32, r_out: i32, deg0: i32, deg1: i32, mat: u8, variant: u8, temp: i32) {
+    if !core_buffers_valid(cells_u8, cells_i32, fields_i32) { return }
+    let lo0: i32 = if r_in <= r_out { r_in } else { r_out }
+    let hi0: i32 = if r_in <= r_out { r_out } else { r_in }
+    if hi0 < 0 { return }
+    let rin: i64 = if lo0 < 0 { 0i64 } else { lo0.to_i64() }
+    let rout: i64 = hi0.to_i64()
+    let rin2: i64 = rin * rin
+    let rout2: i64 = rout * rout
+    let cx64: i64 = cx.to_i64()
+    let cy64: i64 = cy.to_i64()
+    let bx0: i64 = cx64 - rout
+    let bx1: i64 = cx64 + rout
+    let by0: i64 = cy64 - rout
+    let by1: i64 = cy64 + rout
+    if bx1 < 0i64 || bx0 > 511i64 || by1 < 0i64 || by0 > 319i64 { return }
+    let xa: i64 = if bx0 < 0i64 { 0i64 } else { bx0 }
+    let xb: i64 = if bx1 > 511i64 { 511i64 } else { bx1 }
+    let ya: i64 = if by0 < 0i64 { 0i64 } else { by0 }
+    let yb: i64 = if by1 > 319i64 { 319i64 } else { by1 }
+    if xa > xb || ya > yb { return }
+    let d0: i64 = deg0.to_i64()
+    let d1: i64 = deg1.to_i64()
+    let raw_span: i64 = d1 - d0
+    let full: bool = raw_span == 0i64 || raw_span >= 360i64 || raw_span <= -360i64
+    let span: i64 = if full { 360i64 } else if raw_span < 0i64 { raw_span + 360i64 } else { raw_span }
+    let ax: i64 = cos_q14(deg0).to_i64()
+    let ay: i64 = sin_q14(deg0).to_i64()
+    let bx: i64 = cos_q14(deg1).to_i64()
+    let by: i64 = sin_q14(deg1).to_i64()
+    for y in ya..=yb {
+        let dy: i64 = y - cy64
+        let dy2: i64 = dy * dy
+        for x in xa..=xb {
+            let dx: i64 = x - cx64
+            let d2: i64 = dx * dx + dy2
+            if d2 >= rin2 && d2 <= rout2 {
+                let keep: bool = if full {
+                    true
+                } else {
+                    let c0: i64 = ax * dy - ay * dx
+                    let c1: i64 = bx * dy - by * dx
+                    if span <= 180i64 {
+                        c0 >= 0i64 && c1 <= 0i64
+                    } else {
+                        c0 >= 0i64 || c1 <= 0i64
+                    }
+                }
+                if keep {
+                    put_cell_i32(mut cells_u8, mut cells_i32, mut fields_i32, x.to_i32(), y.to_i32(), mat, variant, temp)
+                }
+            }
+        }
+    }
+}
+
+// Clamped rectangle fill for arch legs. Caller guarantees ordered bounds.
+priv fn g1b_fill_rect(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], x0: i64, x1: i64, y0: i64, y1: i64, mat: u8, variant: u8, temp: i32) {
+    if x0 > x1 || y0 > y1 { return }
+    if x1 < 0i64 || x0 > 511i64 || y1 < 0i64 || y0 > 319i64 { return }
+    let xa: i64 = if x0 < 0i64 { 0i64 } else { x0 }
+    let xb: i64 = if x1 > 511i64 { 511i64 } else { x1 }
+    let ya: i64 = if y0 < 0i64 { 0i64 } else { y0 }
+    let yb: i64 = if y1 > 319i64 { 319i64 } else { y1 }
+    for y in ya..=yb {
+        for x in xa..=xb {
+            put_cell_i32(mut cells_u8, mut cells_i32, mut fields_i32, x.to_i32(), y.to_i32(), mat, variant, temp)
+        }
+    }
+}
+
+// Upper semicircular arch (180..360 degrees in screen coordinates) with two
+// downward legs of thickness (r_out - r_in + 1) starting at y = cy + 1.
+pub fn draw_arch(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], cx: i32, cy: i32, r_in: i32, r_out: i32, leg_h: i32, mat: u8, variant: u8, temp: i32) {
+    let lo0: i32 = if r_in <= r_out { r_in } else { r_out }
+    let hi0: i32 = if r_in <= r_out { r_out } else { r_in }
+    if hi0 < 0 { return }
+    let rin: i32 = if lo0 < 0 { 0 } else { lo0 }
+    let rout: i32 = hi0
+    stroke_arc(mut cells_u8, mut cells_i32, mut fields_i32, cx, cy, rin, rout, 180, 360, mat, variant, temp)
+    if leg_h <= 0 { return }
+    let cx64: i64 = cx.to_i64()
+    let cy64: i64 = cy.to_i64()
+    let rin64: i64 = rin.to_i64()
+    let rout64: i64 = rout.to_i64()
+    let leg_y0: i64 = cy64 + 1i64
+    let leg_y1: i64 = cy64 + leg_h.to_i64()
+    let left_x0: i64 = cx64 - rout64
+    let left_x1: i64 = cx64 - rin64
+    let right_x0: i64 = if rin == 0 { cx64 + 1i64 } else { cx64 + rin64 }
+    let right_x1: i64 = cx64 + rout64
+    g1b_fill_rect(mut cells_u8, mut cells_i32, mut fields_i32, left_x0, left_x1, leg_y0, leg_y1, mat, variant, temp)
+    g1b_fill_rect(mut cells_u8, mut cells_i32, mut fields_i32, right_x0, right_x1, leg_y0, leg_y1, mat, variant, temp)
+}
+
+// Disc stamp used by thick line rasterization. Radius r is derived from the
+// requested diameter using inclusive Euclidean distance dx*dx+dy*dy <= r*r:
+// thickness 1 -> r 0 (single cell), 3 -> r 1 (5-cell plus),
+// 5 -> r 2 (13-cell disc). Out-of-grid cells are skipped.
+priv fn stamp_disc(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], cx: i32, cy: i32, r: i32, mat: u8, variant: u8, temp: i32) {
+    let rr: i64 = r.to_i64() * r.to_i64()
+    let dy: i32 = 0 - r
+    while dy <= r {
+        let ddy: i64 = dy.to_i64()
+        let dx: i32 = 0 - r
+        while dx <= r {
+            let ddx: i64 = dx.to_i64()
+            let px: i32 = cx + dx
+            let py: i32 = cy + dy
+            if in_bounds(px, py) && ddx * ddx + ddy * ddy <= rr {
+                place_cell(mut cells_u8, mut cells_i32, mut fields_i32, px.to_u64(), py.to_u64(), mat, variant, temp)
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+}
+
+// Supercover Bresenham line. Every Bresenham cell is stamped with a disc of
+// the given diameter; each diagonal step also stamps the two corner cells so a
+// 45-degree line is 3 cells thick at thickness 1. Endpoints are clamped to a
+// small margin around the grid so extreme coordinates stay bounded in i32 and
+// terminate quickly.
+pub fn draw_line_thick(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], x0: i32, y0: i32, x1: i32, y1: i32, thickness: i32, mat: u8, variant: u8, temp: i32) {
+    let t: i32 = std.num.max(std.num.min(thickness, 512), 1)
+    let r: i32 = (t - 1) / 2
+    let ax: i32 = std.num.clamp(x0, -2, 514)
+    let ay: i32 = std.num.clamp(y0, -2, 322)
+    let bx: i32 = std.num.clamp(x1, -2, 514)
+    let by: i32 = std.num.clamp(y1, -2, 322)
+    let dx: i32 = if bx >= ax { bx - ax } else { ax - bx }
+    let dy: i32 = if by >= ay { by - ay } else { ay - by }
+    let sx: i32 = if ax < bx { 1 } else { -1 }
+    let sy: i32 = if ay < by { 1 } else { -1 }
+    let err: i32 = dx - dy
+    let cx: i32 = ax
+    let cy: i32 = ay
+    while (cx != bx || cy != by) {
+        stamp_disc(mut cells_u8, mut cells_i32, mut fields_i32, cx, cy, r, mat, variant, temp)
+        let e2: i32 = err + err
+        let moved_x: bool = false
+        let moved_y: bool = false
+        if e2 > (0 - dy) {
+            err -= dy
+            cx += sx
+            moved_x = true
+        }
+        if e2 < dx {
+            err += dx
+            cy += sy
+            moved_y = true
+        }
+        if moved_x && moved_y {
+            stamp_disc(mut cells_u8, mut cells_i32, mut fields_i32, cx - sx, cy, r, mat, variant, temp)
+            stamp_disc(mut cells_u8, mut cells_i32, mut fields_i32, cx, cy - sy, r, mat, variant, temp)
+        }
+    }
+    stamp_disc(mut cells_u8, mut cells_i32, mut fields_i32, cx, cy, r, mat, variant, temp)
+}
+
+pub fn draw_line(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], x0: i32, y0: i32, x1: i32, y1: i32, thickness: i32, mat: u8, variant: u8, temp: i32) {
+    draw_line_thick(mut cells_u8, mut cells_i32, mut fields_i32, x0, y0, x1, y1, thickness, mat, variant, temp)
+}
+
+// Inclusive edge-function triangle rasterizer in i64. Handles both windings;
+// collinear or degenerate triangles draw nothing. Bounding box is clamped to
+// the grid before iteration.
+pub fn fill_triangle(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], x0: i32, y0: i32, x1: i32, y1: i32, x2: i32, y2: i32, mat: u8, variant: u8, temp: i32) {
+    let x0i: i64 = x0.to_i64()
+    let y0i: i64 = y0.to_i64()
+    let x1i: i64 = x1.to_i64()
+    let y1i: i64 = y1.to_i64()
+    let x2i: i64 = x2.to_i64()
+    let y2i: i64 = y2.to_i64()
+    let area: i64 = (x1i - x0i) * (y2i - y0i) - (y1i - y0i) * (x2i - x0i)
+    if area == 0 {
+        return
+    }
+    let minx: i64 = std.num.min(std.num.min(x0i, x1i), x2i)
+    let maxx: i64 = std.num.max(std.num.max(x0i, x1i), x2i)
+    let miny: i64 = std.num.min(std.num.min(y0i, y1i), y2i)
+    let maxy: i64 = std.num.max(std.num.max(y0i, y1i), y2i)
+    let lox: i64 = std.num.max(minx, 0i64)
+    let hix: i64 = std.num.min(maxx, 511i64)
+    let loy: i64 = std.num.max(miny, 0i64)
+    let hiy: i64 = std.num.min(maxy, 319i64)
+    if lox > hix || loy > hiy {
+        return
+    }
+    let py: i64 = loy
+    while py <= hiy {
+        let px: i64 = lox
+        while px <= hix {
+            let w0: i64 = (x2i - x1i) * (py - y1i) - (y2i - y1i) * (px - x1i)
+            let w1: i64 = (x0i - x2i) * (py - y2i) - (y0i - y2i) * (px - x2i)
+            let w2: i64 = (x1i - x0i) * (py - y0i) - (y1i - y0i) * (px - x0i)
+            let inside: bool = if area > 0i64 {
+                w0 >= 0i64 && w1 >= 0i64 && w2 >= 0i64
+            } else {
+                w0 <= 0i64 && w1 <= 0i64 && w2 <= 0i64
+            }
+            if inside {
+                place_cell(mut cells_u8, mut cells_i32, mut fields_i32, px.to_u64(), py.to_u64(), mat, variant, temp)
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+// Fill a symmetric convex lens (intersection of two circles of radius r_curv)
+// centered on column cx, rows cy-hh..=cy+hh. The lens half-width at row dy is
+// isqrt(r_curv^2 - dy^2) - isqrt(r_curv^2 - hh^2), where hh = min(half_h,
+// r_curv) guarantees the inner square root argument is non-negative.
+// Only in-bounds cells are written. Cells are placed with temp_override 0 so
+// place_cell picks the default placement temperature.
+pub fn fill_convex_lens(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], cx: i32, cy: i32, half_h: i32, r_curv: i32, mat: u8, variant: u8) {
+    if half_h < 0 || r_curv <= 0 { return }
+    let hh: i32 = if half_h < r_curv { half_h } else { r_curv }
+    let r2: i64 = r_curv.to_i64() * r_curv.to_i64()
+    let hh2: i64 = hh.to_i64() * hh.to_i64()
+    let off: i64 = isqrt_u64((r2 - hh2).to_u64()).to_i64()
+    let cx64: i64 = cx.to_i64()
+    let cy64: i64 = cy.to_i64()
+    for dy in -hh..=hh {
+        let dy64: i64 = dy.to_i64()
+        let d2: i64 = r2 - dy64 * dy64
+        if d2 >= 0 {
+            let hw: i64 = isqrt_u64(d2.to_u64()).to_i64() - off
+            if hw >= 0 {
+                let y64: i64 = cy64 + dy64
+                if y64 >= 0 && y64 < 320 {
+                    let ra: i64 = cx64 - hw
+                    let rb: i64 = cx64 + hw
+                    let x0: i64 = if ra > 0 { ra } else { 0 }
+                    let x1: i64 = if rb < 511 { rb } else { 511 }
+                    if x0 <= x1 {
+                        let y: u64 = y64.to_u64()
+                        for x in x0..=x1 {
+                            place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x.to_u64(), y, mat, variant, 0i32)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Fill a parabolic mirror of focal length focal_len and half aperture
+// half_span along one of the four cardinal directions.
+// For each lateral offset w in -half_span..=half_span the parabola depth is
+// q = (w * w) / (4 * focal_len) (i64 integer division). A thickness-t slab
+// fills u in q-t+1..=q (t = max(thickness, 1)), so at w = 0, q = 0, t = 3
+// the cells are u = -2, -1, 0 (negative u is allowed).
+// Direction mapping from the local frame (u = along mirror normal, w =
+// lateral):
+//   dir 0 (E): (vx + u, vy + w)
+//   dir 1 (S): (vx + w, vy + u)
+//   dir 2 (W): (vx - u, vy + w)
+//   dir 3 (N): (vx + w, vy - u)
+// Any dir > 3 is invalid and the function returns without writing.
+// Only in-bounds cells are written. Both loops are clipped to the grid axis
+// window in i64 before iterating, so half_span = 100000 (or any i32 value)
+// and arbitrarily large thickness stay O(W*H) and never overflow.
+pub fn fill_parabolic_mirror(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], vx: i32, vy: i32, focal_len: i32, half_span: i32, dir: u8, thickness: i32, mat: u8) {
+    if focal_len <= 0 || half_span < 0 { return }
+    if dir > 3u8 { return }
+    let t: i64 = if thickness > 1 { thickness.to_i64() } else { 1i64 }
+    let f4: i64 = focal_len.to_i64() * 4i64
+    let hs: i64 = half_span.to_i64()
+    let vx64: i64 = vx.to_i64()
+    let vy64: i64 = vy.to_i64()
+    let wa: i64 = if dir == 0u8 || dir == 2u8 { -vy64 } else { -vx64 }
+    let wb: i64 = if dir == 0u8 || dir == 2u8 { 319i64 - vy64 } else { 511i64 - vx64 }
+    let w0: i64 = if wa > -hs { wa } else { -hs }
+    let w1: i64 = if wb < hs { wb } else { hs }
+    let ua: i64 = if dir == 0u8 { -vx64 } else if dir == 2u8 { vx64 - 511i64 } else if dir == 1u8 { -vy64 } else { vy64 - 319i64 }
+    let ub: i64 = if dir == 0u8 { 511i64 - vx64 } else if dir == 2u8 { vx64 } else if dir == 1u8 { 319i64 - vy64 } else { vy64 }
+    if w0 <= w1 {
+        for w in w0..=w1 {
+            let q: i64 = (w * w) / f4
+            let u0: i64 = q - t + 1i64
+            let u1: i64 = q
+            let a0: i64 = if u0 > ua { u0 } else { ua }
+            let a1: i64 = if u1 < ub { u1 } else { ub }
+            if a0 <= a1 {
+                for u in a0..=a1 {
+                    let ex: i64 = if dir == 2u8 { vx64 - u } else if dir == 1u8 || dir == 3u8 { vx64 + w } else { vx64 + u }
+                    let ey: i64 = if dir == 3u8 { vy64 - u } else if dir == 0u8 || dir == 2u8 { vy64 + w } else { vy64 + u }
+                    if ex >= 0 && ex < 512 && ey >= 0 && ey < 320 {
+                        place_cell(mut cells_u8, mut cells_i32, mut fields_i32, ex.to_u64(), ey.to_u64(), mat, 0u8, 0i32)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Fill the inclusive rect [x, x+w-1] x [y, y+h-1], clipped to the grid.
+// Non-positive extent or an invalid material id is a no-op. Each in-bounds
+// cell gets a fresh packet from place_cell, then life/charge/store overrides
+// (place_cell resets those lanes, so overrides must follow it). charge_raw is
+// the raw biased u8 byte: the decoded signed charge is charge_raw - 128.
+// Rect edges are computed in i64 so absurd x+w / y+h cannot overflow i32.
+// Cells outside the clipped rect are never touched.
+pub fn place_device(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    mat: u8,
+    variant: u8,
+    life: u8,
+    charge_raw: u8,
+    store: i32,
+    temp: i32,
+) {
+    if w <= 0i32 || h <= 0i32 { return }
+    if mat > MAT_DRAIN { return }
+    let xa: i64 = x.to_i64()
+    let xb: i64 = xa + w.to_i64() - 1i64
+    let ya: i64 = y.to_i64()
+    let yb: i64 = ya + h.to_i64() - 1i64
+    if xb < 0i64 || xa > 511i64 || yb < 0i64 || ya > 319i64 { return }
+    let cx0: i64 = geom_clamp_i64(xa, 0i64, 511i64)
+    let cx1: i64 = geom_clamp_i64(xb, 0i64, 511i64)
+    let cy0: i64 = geom_clamp_i64(ya, 0i64, 319i64)
+    let cy1: i64 = geom_clamp_i64(yb, 0i64, 319i64)
+    let charge: i32 = charge_raw.to_i32() - 128i32
+    let xx: u64 = cx0.to_u64()
+    let xlast: u64 = cx1.to_u64()
+    while xx <= xlast {
+        let yy: u64 = cy0.to_u64()
+        let ylast: u64 = cy1.to_u64()
+        while yy <= ylast {
+            place_cell(mut cells_u8, mut cells_i32, mut fields_i32, xx, yy, mat, variant, temp)
+            let idx: u64 = cell_idx(xx, yy)
+            set_life(mut cells_u8, idx, life)
+            set_charge(mut cells_u8, idx, charge)
+            set_store(mut cells_i32, idx, store)
+            yy = yy + 1u64
+        }
+        xx = xx + 1u64
+    }
+}
+
+// Laser emitter: mat MAT_LASER, variant packs (dir & 7) | ((color & 7) << 3)
+// | (64 if self_powered). life 0 and temp 0 are passed so place_cell applies
+// the material defaults (laser default life is 0 and default temperature is
+// the ambient header value). charge_raw is written after placement.
+pub fn place_laser(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    dir: u8,
+    color: u8,
+    self_powered: bool,
+    charge_raw: u8,
+    store: i32,
+) {
+    let d: u32 = (dir & 7u8).to_u32()
+    let c: u32 = ((color & 7u8).to_u32()) << 3u32
+    let p: u32 = if self_powered { 64u32 } else { 0u32 }
+    let variant: u8 = (d | c | p).to_u8()
+    let life: u8 = 0u8
+    let temp: i32 = 0i32
+    place_device(mut cells_u8, mut cells_i32, mut fields_i32, x, y, w, h, MAT_LASER, variant, life, charge_raw, store, temp)
+}
+
+// Spawner: mat MAT_SPAWNER, variant = spawned material id, life = spawn
+// interval ticks, neutral charge (CHARGE_ZERO raw byte 128), store 0.
+pub fn place_spawner(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    spawned_mat: u8,
+    interval: u8,
+    temp: i32,
+) {
+    let charge_raw: u8 = CHARGE_ZERO
+    let store: i32 = 0i32
+    place_device(mut cells_u8, mut cells_i32, mut fields_i32, x, y, w, h, MAT_SPAWNER, spawned_mat, interval, charge_raw, store, temp)
+}
+
+// Open-top, watertight rectangular beaker between inclusive corners
+// (x0,y0)-(x1,y1). Corners are normalized, clipped to the grid, and wall_t is
+// at least 1. Wall rows/columns:
+//   left   x in [x0, min(x1, x0+wall_t-1)]
+//   right  x in [max(x0, x1-wall_t+1), x1]
+//   bottom y in [max(y0, y1-wall_t+1), y1]
+// filled with wall_mat, variant 0 at wall_temp. The top edge stays open: only
+// the side columns and bottom rows become wall.
+// Interior fill (skipped entirely when fill_mat == MAT_AIR) covers
+//   x in [x0+wall_t, x1-wall_t] and y in [max(fill_top_y, y0), y1-wall_t].
+// If fill_top_y > y1-wall_t, or either interior range is empty, nothing is
+// filled. Walls are drawn first, then fill; the interior x/y ranges are
+// strictly inside the wall bands, so fill never overwrites a wall cell.
+// Geometry arithmetic runs in i64 so huge wall_t or corners cannot overflow.
+pub fn place_vessel(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    wall_t: i32,
+    wall_mat: u8,
+    fill_mat: u8,
+    fill_top_y: i32,
+    wall_temp: i32,
+    fill_temp: i32,
+) {
+    let ax: i64 = if x0 <= x1 { x0.to_i64() } else { x1.to_i64() }
+    let bx: i64 = if x0 <= x1 { x1.to_i64() } else { x0.to_i64() }
+    let ay: i64 = if y0 <= y1 { y0.to_i64() } else { y1.to_i64() }
+    let by: i64 = if y0 <= y1 { y1.to_i64() } else { y0.to_i64() }
+    if bx < 0i64 || ax > 511i64 || by < 0i64 || ay > 319i64 { return }
+    let cx0: i32 = geom_clamp_i64(ax, 0i64, 511i64).to_i32()
+    let cx1: i32 = geom_clamp_i64(bx, 0i64, 511i64).to_i32()
+    let cy0: i32 = geom_clamp_i64(ay, 0i64, 319i64).to_i32()
+    let cy1: i32 = geom_clamp_i64(by, 0i64, 319i64).to_i32()
+    let wt: i64 = if wall_t < 1i32 { 1i64 } else { wall_t.to_i64() }
+    let left_end: i32 = if cx0.to_i64() + wt - 1i64 > cx1.to_i64() { cx1 } else { (cx0.to_i64() + wt - 1i64).to_i32() }
+    let right_start: i32 = if cx1.to_i64() - wt + 1i64 < cx0.to_i64() { cx0 } else { (cx1.to_i64() - wt + 1i64).to_i32() }
+    let bottom_start: i32 = if cy1.to_i64() - wt + 1i64 < cy0.to_i64() { cy0 } else { (cy1.to_i64() - wt + 1i64).to_i32() }
+    let variant: u8 = 0u8
+    let lx: i32 = cx0
+    while lx <= left_end {
+        let ly: i32 = cy0
+        while ly <= cy1 {
+            let x64: u64 = lx.to_u64()
+            let y64: u64 = ly.to_u64()
+            place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x64, y64, wall_mat, variant, wall_temp)
+            ly = ly + 1
+        }
+        lx = lx + 1
+    }
+    let rx: i32 = right_start
+    while rx <= cx1 {
+        let ry: i32 = cy0
+        while ry <= cy1 {
+            let x64: u64 = rx.to_u64()
+            let y64: u64 = ry.to_u64()
+            place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x64, y64, wall_mat, variant, wall_temp)
+            ry = ry + 1
+        }
+        rx = rx + 1
+    }
+    let byy: i32 = bottom_start
+    while byy <= cy1 {
+        let bxx: i32 = cx0
+        while bxx <= cx1 {
+            let x64: u64 = bxx.to_u64()
+            let y64: u64 = byy.to_u64()
+            place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x64, y64, wall_mat, variant, wall_temp)
+            bxx = bxx + 1
+        }
+        byy = byy + 1
+    }
+    if fill_mat != MAT_AIR {
+        let ix0_64: i64 = cx0.to_i64() + wt
+        let ix1_64: i64 = cx1.to_i64() - wt
+        let iy_last_64: i64 = cy1.to_i64() - wt
+        if ix0_64 <= ix1_64 && iy_last_64 >= cy0.to_i64() && fill_top_y.to_i64() <= iy_last_64 {
+            let ix0: i32 = ix0_64.to_i32()
+            let ix1: i32 = ix1_64.to_i32()
+            let ftop: i32 = if fill_top_y < cy0 { cy0 } else { fill_top_y }
+            let iylast: i32 = iy_last_64.to_i32()
+            let fy: i32 = ftop
+            while fy <= iylast {
+                let fx: i32 = ix0
+                while fx <= ix1 {
+                    let x64: u64 = fx.to_u64()
+                    let y64: u64 = fy.to_u64()
+                    place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x64, y64, fill_mat, variant, fill_temp)
+                    fx = fx + 1
+                }
+                fy = fy + 1
+            }
+        }
+    }
+}
+
+    // Left wall columns.
+    // Right wall columns.
+    // Bottom wall rows.
+    // Interior fill, strictly inside the wall bands.
+// --- terrain ---
+// Terrain noise parameters. Knot spacing is 16 columns (power of two so the
+// segment index and fraction are plain division/modulo on non-negative x).
+// Amplitude is clamped to [0, GEOM_NOISE_AMP_MAX] before hash modulo so the
+// hash span 2*amp+1 cannot overflow even for huge caller amplitudes.
+priv const GEOM_NOISE_K: i64 = 16
+
+priv const GEOM_NOISE_AMP_MAX: i64 = 1024
+
+// Height offset in [-amp, amp] for knot index k. Hash input y is fixed at 1 so
+// only the knot index and salt vary. amp >= 0, span = 2*amp+1 > 0.
+priv fn geom_knot_offset(k: i32, salt: u32, amp: i64) -> i64 {
+    let hv: u32 = geom_hash_cell(k, 1i32, salt)
+    let span: i64 = amp * 2i64 + 1i64
+    let rem: i64 = hv.to_u64().to_i64() % span
+    rem - amp
+}
+
+// Deterministic smooth integer heightfield. Columns x0..x1 are normalized and
+// clipped to the grid; a range entirely outside the grid is a no-op. y_base
+// and y_bottom are normalized so y_base <= y_bottom, then clamped to 0..319.
+// amp is clamped to [0, 1024]. For each column:
+//   k0 = x / 16, frac = x % 16, k1 = k0 + 1
+//   o0 = knot_offset(k0), o1 = knot_offset(k1), offsets in [-amp, amp]
+//   off = o0 + ((o1 - o0) * frac) / 16   (i64, division truncating toward zero)
+//   top = clamp(y_base + off, y_base, y_bottom)
+// The column is filled from top through y_bottom inclusive with mat, variant,
+// temp. Because top is clamped into [y_base, y_bottom], every column has at
+// least one cell and every filled cell lies between the normalized bounds.
+// With amp = 0 the surface is flat at y_base. Adjacent columns move by at most
+// ceil(2*amp/16) rows, so amp <= 8 gives at most 1 row per column.
+pub fn fill_terrain_noise(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    x0: i32,
+    x1: i32,
+    y_base: i32,
+    y_bottom: i32,
+    amp: i32,
+    salt: u32,
+    mat: u8,
+    variant: u8,
+    temp: i32,
+) {
+    let ax: i32 = if x0 <= x1 { x0 } else { x1 }
+    let bx: i32 = if x0 <= x1 { x1 } else { x0 }
+    if bx < 0i32 || ax > 511i32 { return }
+    let cx0: i32 = std.num.clamp(ax, 0, 511)
+    let cx1: i32 = std.num.clamp(bx, 0, 511)
+    let ay: i32 = if y_base <= y_bottom { y_base } else { y_bottom }
+    let by: i32 = if y_base <= y_bottom { y_bottom } else { y_base }
+    let cy_base: i32 = std.num.clamp(ay, 0, 319)
+    let cy_bottom: i32 = std.num.clamp(by, 0, 319)
+    let amp_c: i64 = if amp < 0i32 { 0i64 } else if amp > 1024i32 { GEOM_NOISE_AMP_MAX } else { amp.to_i64() }
+    let lo: i64 = cy_base.to_i64()
+    let hi: i64 = cy_bottom.to_i64()
+    let x: i32 = cx0
+    while x <= cx1 {
+        let k0: i32 = x / 16
+        let frac: i64 = (x % 16).to_i64()
+        let o0: i64 = geom_knot_offset(k0, salt, amp_c)
+        let o1: i64 = geom_knot_offset(k0 + 1i32, salt, amp_c)
+        let off: i64 = o0 + ((o1 - o0) * frac) / GEOM_NOISE_K
+        let raw_top: i64 = lo + off
+        let top: i32 = geom_clamp_i64(raw_top, lo, hi).to_i32()
+        let yy: i32 = top
+        while yy <= cy_bottom {
+            let x64: u64 = x.to_u64()
+            let y64: u64 = yy.to_u64()
+            place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x64, y64, mat, variant, temp)
+            yy = yy + 1
+        }
+        x = x + 1
+    }
+}
+
+// Scatter cells over the inclusive rect with exact hash test
+// geom_hash_cell(x, y, salt) % 100 < density_pct. Corners are normalized and
+// clipped to the grid; a rect entirely outside is a no-op. density_pct >= 100
+// selects every cell, 0 selects none. Sparse cells keep default variant 0 and
+// the caller's temp override.
+pub fn scatter_rect(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    mat: u8,
+    density_pct: u32,
+    salt: u32,
+    temp: i32,
+) {
+    let ax: i32 = if x0 <= x1 { x0 } else { x1 }
+    let bx: i32 = if x0 <= x1 { x1 } else { x0 }
+    let ay: i32 = if y0 <= y1 { y0 } else { y1 }
+    let by: i32 = if y0 <= y1 { y1 } else { y0 }
+    if bx < 0i32 || ax > 511i32 || by < 0i32 || ay > 319i32 { return }
+    let cx0: i32 = std.num.clamp(ax, 0, 511)
+    let cx1: i32 = std.num.clamp(bx, 0, 511)
+    let cy0: i32 = std.num.clamp(ay, 0, 319)
+    let cy1: i32 = std.num.clamp(by, 0, 319)
+    let variant: u8 = 0u8
+    let yy: i32 = cy0
+    while yy <= cy1 {
+        let xx: i32 = cx0
+        while xx <= cx1 {
+            let h: u32 = geom_hash_cell(xx, yy, salt)
+            if h % 100u32 < density_pct {
+                let x64: u64 = xx.to_u64()
+                let y64: u64 = yy.to_u64()
+                place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x64, y64, mat, variant, temp)
+            }
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+}
+
+// Alias of scatter_rect for callers that name the material-scatter entry.
+pub fn scatter_mat(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    mat: u8,
+    density_pct: u32,
+    salt: u32,
+    temp: i32,
+) {
+    scatter_rect(mut cells_u8, mut cells_i32, mut fields_i32, x0, y0, x1, y1, mat, density_pct, salt, temp)
+}
+
+// Scatter inside an integer disc. Negative radius is a no-op. The bounding box
+// is computed and clipped in i64; a cell is selected when dx*dx + dy*dy <= r*r
+// and geom_hash_cell(x, y, salt) % 100 < density_pct. The squared-distance
+// test is split (dx2 <= r2 && dy2 <= r2 - dx2) so i64 cannot overflow at the
+// i32 coordinate and radius extremes.
+pub fn scatter_circle(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    cx: i32,
+    cy: i32,
+    r: i32,
+    mat: u8,
+    density_pct: u32,
+    salt: u32,
+    temp: i32,
+) {
+    if r < 0i32 { return }
+    let cx64: i64 = cx.to_i64()
+    let cy64: i64 = cy.to_i64()
+    let r64: i64 = r.to_i64()
+    let rx0: i64 = cx64 - r64
+    let rx1: i64 = cx64 + r64
+    let ry0: i64 = cy64 - r64
+    let ry1: i64 = cy64 + r64
+    if rx1 < 0i64 || rx0 > 511i64 || ry1 < 0i64 || ry0 > 319i64 { return }
+    let bx0: i32 = geom_clamp_i64(rx0, 0i64, 511i64).to_i32()
+    let bx1: i32 = geom_clamp_i64(rx1, 0i64, 511i64).to_i32()
+    let by0: i32 = geom_clamp_i64(ry0, 0i64, 319i64).to_i32()
+    let by1: i32 = geom_clamp_i64(ry1, 0i64, 319i64).to_i32()
+    let r2: i64 = r64 * r64
+    let variant: u8 = 0u8
+    let yy: i32 = by0
+    while yy <= by1 {
+        let dy: i64 = yy.to_i64() - cy64
+        let dy2: i64 = dy * dy
+        let xx: i32 = bx0
+        while xx <= bx1 {
+            let dx: i64 = xx.to_i64() - cx64
+            let dx2: i64 = dx * dx
+            if dx2 <= r2 && dy2 <= (r2 - dx2) {
+                let h: u32 = geom_hash_cell(xx, yy, salt)
+                if h % 100u32 < density_pct {
+                    let x64: u64 = xx.to_u64()
+                    let y64: u64 = yy.to_u64()
+                    place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x64, y64, mat, variant, temp)
+                }
+            }
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+}

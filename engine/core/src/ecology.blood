@@ -1,0 +1,829 @@
+namespace alchemy_core
+
+// Toxic contact is a read-only exposure, not a second reaction of the
+// poison. Newly produced poison becomes effective on the next tick.
+priv fn eco_step_cell(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, tick: u64, seed: u64) {
+    let m = u[i]
+    if t[i] > 3300 || t[i] < 2600 || rx_find(u, i, MAT_CHLORAMINE) < N || rx_find(u, i, MAT_ACID) < N || rx_find(u, i, MAT_ACID_VAPOR) < N {
+        let remains = if t[i] >= 4500 { MAT_ASH } else { MAT_SOIL }
+        rx_write(mut u, mut t, mut f, i, remains, 0)
+        rx_event(mut f, HDR_SND_BIO)
+        return
+    }
+    let block = rx_block(i)
+    let light = f[OFF_LIGHT_R + block].saturating_add(f[OFF_LIGHT_G + block]).saturating_add(f[OFF_LIGHT_B + block])
+    let roll = hash_cell(seed, tick, i % W, i / W, 0xEC01)
+    if m <= MAT_LEAF {
+        eco_plant(mut u, mut t, mut f, i, roll, light)
+    } else if m <= MAT_CORAL {
+        eco_colony(mut u, mut t, mut f, i, roll, light)
+    } else {
+        eco_consumer(mut u, mut t, mut f, i, roll, light)
+    }
+}
+
+// A stationary plant must survive the three skipped scheduler phases.
+// Only check for occupants when nothing else has kept the chunk awake.
+priv fn eco_occupied(u: [u8], start: u64) -> bool {
+    for row in 0..CHUNK {
+        let first = start + row * W
+        for i in first..first + CHUNK {
+            if u[i] >= MAT_SEED && u[i] <= MAT_FIREFLY { return true }
+        }
+    }
+    false
+}
+
+pub fn step_ecology(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], tick: u64, seed: u64) {
+    if !core_buffers_valid(cells_u8, cells_i32, fields_i32) { return }
+    for c in 0..CHN {
+        if fields_i32[OFF_CHUNK_ACTIVE + c] == 0 { continue }
+        let cx = c % CHW
+        let cy = c / CHW
+        let start = (cy * W + cx) * CHUNK
+        if ((cx + cy + (tick & 3)) & 3) != 0 {
+            if fields_i32[OFF_CHUNK_NEXT + c] == 0 && eco_occupied(cells_u8, start) {
+                fields_i32[OFF_CHUNK_NEXT + c] = 1
+            }
+            continue
+        }
+        for row in 0..CHUNK {
+            let first = start + row * W
+            for i in first..first + CHUNK {
+                let m = cells_u8[i]
+                if m < MAT_SEED || m > MAT_FIREFLY || !rx_free(cells_u8, i) { continue }
+                fields_i32[OFF_CHUNK_NEXT + c] = 1
+                eco_step_cell(mut cells_u8, mut cells_i32, mut fields_i32, i, tick, seed)
+            }
+        }
+    }
+}
+
+
+// Dividing an existing packet supplies both mass and stored moisture to a
+// new shoot. Its temperature comes from the parent, never an empty lane.
+priv fn eco_divide(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, j: u64, child: u8) {
+    let mass = u[OFF_MASS + i] / 2
+    let share = t[OFF_STORE + i] / 2
+    let temp = t[i]
+    u[OFF_MASS + i] -= mass
+    t[OFF_STORE + i] -= share + 1
+    rx_mark(mut u, mut f, i)
+    rx_write(mut u, mut t, mut f, j, child, temp)
+    u[OFF_MASS + j] = mass
+    t[OFF_STORE + j] = share
+    rx_event(mut f, HDR_SND_BIO)
+}
+
+priv fn eco_sap(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, j: u64) -> bool {
+    if !rx_free(u, j) || t[OFF_STORE + i] < 6 || t[OFF_STORE + j] >= 64 { return false }
+    let send = std.num.min(4i32, 64 - t[OFF_STORE + j])
+    t[OFF_STORE + i] -= send + 1
+    t[OFF_STORE + j] += send
+    rx_mark(mut u, mut f, i)
+    rx_mark(mut u, mut f, j)
+    rx_event(mut f, 0)
+    true
+}
+
+priv fn eco_root(mut u: [u8], mut t: [i32], mut f: [i32], i: u64) {
+    let up = rx_near(i, 0)
+    if up < N && (u[up] == MAT_STEM || u[up] == MAT_VINE) && eco_sap(mut u, mut t, mut f, i, up) { return }
+    if t[OFF_STORE + i] >= 128 { return }
+    for d in 0u64..4 {
+        let j = rx_near(i, d)
+        if !rx_free(u, j) { continue }
+        let donor = u[j]
+        if donor == MAT_SOIL && ((u[OFF_FLAGS + j] & FLAG_WET) != 0 || t[OFF_STORE + j] > 0) {
+            if t[OFF_STORE + j] > 0 {
+                let take = std.num.min(4i32, t[OFF_STORE + j])
+                t[OFF_STORE + j] -= take
+                t[OFF_STORE + i] += take
+            } else {
+                if t[OFF_ENTHALPY + j] < 5 { continue }
+                t[OFF_ENTHALPY + j] -= 5
+                t[OFF_STORE + i] += 4
+            }
+            u[OFF_FLAGS + j] = u[OFF_FLAGS + j] & 247
+            rx_mark(mut u, mut f, j)
+        } else if donor == MAT_WATER || donor == MAT_MUD {
+            let available = u[OFF_MASS + j]
+            let take = std.num.min(4u8, std.num.min(available, 255u8 - u[OFF_MASS + i]))
+            if take == 0 || t[OFF_ENTHALPY + j] <= take.to_i32() { continue }
+            t[OFF_ENTHALPY + j] -= take.to_i32() + 1
+            t[OFF_STORE + i] += take.to_i32()
+            u[OFF_MASS + i] += take
+            u[OFF_MASS + j] -= take
+            if take == available {
+                rx_write(mut u, mut t, mut f, j, MAT_AIR, 0)
+            } else if donor == MAT_MUD {
+                rx_write(mut u, mut t, mut f, j, MAT_SOIL, 0)
+            } else { rx_mark(mut u, mut f, j) }
+        } else { continue }
+        rx_mark(mut u, mut f, i)
+        rx_event(mut f, HDR_SND_WATER)
+        return
+    }
+}
+
+priv fn eco_plant(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32, light: i32) {
+    let m = u[i]
+    let up = rx_near(i, 0)
+    let mass = u[OFF_MASS + i]
+    let store = t[OFF_STORE + i]
+    if m == MAT_SEED {
+        let soil = rx_near(i, 2)
+        if soil == N || (u[soil] != MAT_SOIL && u[soil] != MAT_MUD) || !rx_free(u, up) { return }
+        if u[up] != MAT_AIR || mass < 4 || store < 2 { return }
+        if !eco_damp(u, i) && !eco_damp(u, soil) && t[OFF_STORE + soil] <= 0 { return }
+        rx_write(mut u, mut t, mut f, i, MAT_ROOT, 0)
+        t[OFF_STORE + i] = store
+        eco_divide(mut u, mut t, mut f, i, up, MAT_STEM)
+    } else if m == MAT_ROOT {
+        eco_root(mut u, mut t, mut f, i)
+    } else if m == MAT_STEM {
+        if light >= 3 && mass >= 2 && store >= 6 {
+            let side: u64 = if (roll & 1) == 0 { 1 } else { 3 }
+            for d in 0u64..2 {
+                let j = rx_near(i, if d == 0 { side } else { 4 - side })
+                if rx_free(u, j) && u[j] == MAT_AIR {
+                    eco_divide(mut u, mut t, mut f, i, j, MAT_LEAF)
+                    return
+                }
+            }
+            if rx_free(u, up) && u[up] == MAT_AIR {
+                eco_divide(mut u, mut t, mut f, i, up, MAT_STEM)
+                return
+            }
+        }
+        if up < N && u[up] == MAT_STEM && eco_sap(mut u, mut t, mut f, i, up) { return }
+        let leaf = rx_find(u, i, MAT_LEAF)
+        if eco_sap(mut u, mut t, mut f, i, leaf) { return }
+    } else if light < 7 || store <= 0 {
+        if u[OFF_LIFE + i] >= 7 {
+            rx_write(mut u, mut t, mut f, i, MAT_SOIL, 0)
+            rx_event(mut f, HDR_SND_BIO)
+        } else {
+            u[OFF_LIFE + i] += 1
+            rx_mark(mut u, mut f, i)
+        }
+    } else {
+        let b = rx_block(i)
+        u[OFF_LIFE + i] = 0
+        t[OFF_STORE + i] -= 1
+        if f[OFF_O2 + b] < 255 { f[OFF_O2 + b] += 1 }
+        let j = rx_find(u, i, MAT_AIR)
+        if j < N && mass >= 4 && store >= 8 && (roll & 3) == 0 {
+            let bud = if (roll & 12) == 0 { MAT_SEED } else { MAT_LEAF }
+            eco_divide(mut u, mut t, mut f, i, j, bud)
+        } else {
+            rx_mark(mut u, mut f, i)
+            rx_event(mut f, HDR_SND_BIO)
+        }
+    }
+}
+
+// --- living consumers: fungus, spore, termite, firefly ---
+// Ecology receives one unlocked living cell per call. Every commit conserves
+// mass: substrate mass is debited before biomass/spore/child mass is credited,
+// parent state is split for births, and movements swap whole cell lanes.
+
+priv fn eco_damp(u: [u8], i: u64) -> bool {
+    if (u[OFF_FLAGS + i] & FLAG_WET) != 0u8 { return true }
+    for d in 0u64..4u64 {
+        let n = rx_near(i, d)
+        if n < N {
+            let nm = u[OFF_MAT + n]
+            if nm == MAT_WATER || nm == MAT_MUD || nm == MAT_BRINE { return true }
+            if (u[OFF_FLAGS + n] & FLAG_WET) != 0u8 { return true }
+        }
+    }
+    false
+}
+
+priv fn eco_air_at(u: [u8], i: u64, d: u64) -> u64 {
+    let j = rx_near(i, d)
+    if rx_free(u, j) {
+        if u[OFF_MAT + j] == MAT_AIR { return j }
+    }
+    N
+}
+
+// Digestion transfers a bounded fraction of the food packet's energy.
+priv fn eco_digest(mut t: [i32], food: u64, wanted: i32) -> i32 {
+    let paid = std.num.clamp(t[OFF_ENTHALPY + food], 0, wanted + 1)
+    t[OFF_ENTHALPY + food] -= paid
+    std.num.max(0i32, paid - 1)
+}
+
+priv fn eco_consumer(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32, light: i32) {
+    if !rx_free(u, i) { return }
+    let m = u[OFF_MAT + i]
+
+    // Fungus: decompose wood/char/leaf/ash into soil and biomass, then release
+    // a spore from stockpiled biomass into adjacent air when possible.
+    if m == MAT_FUNGUS {
+        let f_mass = u[OFF_MASS + i].to_u64()
+        let changed = false
+        let w0 = rx_find(u, i, MAT_WOOD)
+        let w1 = if w0 < N { w0 } else { rx_find(u, i, MAT_CHAR) }
+        let w2 = if w1 < N { w1 } else { rx_find(u, i, MAT_LEAF) }
+        let target = if w2 < N { w2 } else { rx_find(u, i, MAT_ASH) }
+        if target < N {
+            let tmass = u[OFF_MASS + target].to_u64()
+            let headroom = 255u64 - f_mass
+            let want0 = tmass / 4u64
+            let want = if want0 > 0u64 { want0 } else if tmass > 0u64 { 1u64 } else { 0u64 }
+            let take0 = if want < headroom { want } else { headroom }
+            let take = if take0 < tmass { take0 } else { tmass }
+            rx_write(mut u, mut t, mut f, target, MAT_SOIL, 0i32)
+            u[OFF_MASS + target] = (tmass - take).to_u8()
+            u[OFF_MASS + i] = (f_mass + take).to_u8()
+            f_mass = f_mass + take
+            if take > 0u64 {
+                let l0 = u[OFF_LIFE + i].to_u64()
+                let l1 = l0 + take * 2u64
+                let lc = if l1 > 255u64 { 255u64 } else { l1 }
+                u[OFF_LIFE + i] = lc.to_u8()
+                let s0 = t[OFF_STORE + i]
+                let s1 = s0.saturating_add(eco_digest(mut t, target, (take * 4u64).to_i32()))
+                let sc = if s1 > 255i32 { 255i32 } else if s1 < 0i32 { 0i32 } else { s1 }
+                t[OFF_STORE + i] = sc
+            }
+            rx_mark(mut u, mut f, target)
+            rx_mark(mut u, mut f, i)
+            changed = true
+        }
+        if f_mass >= 8u64 && (target >= N || f_mass >= 32u64) {
+            let air = rx_find(u, i, MAT_AIR)
+            if air < N {
+                let spore_mass = f_mass / 2u64
+                if spore_mass > 0u64 {
+                    rx_write(mut u, mut t, mut f, air, MAT_SPORE, 0i32)
+                    u[OFF_MASS + air] = spore_mass.to_u8()
+                    u[OFF_LIFE + air] = 64u8
+                    u[OFF_MASS + i] = (f_mass - spore_mass).to_u8()
+                    rx_mark(mut u, mut f, air)
+                    rx_mark(mut u, mut f, i)
+                    changed = true
+                }
+            }
+        }
+        if changed { rx_event(mut f, HDR_SND_BIO) }
+        return
+    }
+
+    // Spore: germinate on damp, otherwise drift one cell with coarse airflow.
+    if m == MAT_SPORE {
+        if eco_damp(u, i) {
+            rx_write(mut u, mut t, mut f, i, MAT_FUNGUS, 0i32)
+            u[OFF_LIFE + i] = 64u8
+            let reserve = eco_digest(mut t, i, 32)
+            t[OFF_STORE + i] = reserve
+            rx_mark(mut u, mut f, i)
+            rx_event(mut f, HDR_SND_BIO)
+            return
+        }
+        let b = rx_block(i)
+        let vx = f[OFF_VEL_FX + b]
+        let vy = f[OFF_VEL_FY + b]
+        let ax = if vx < 0i32 { 0i32.saturating_sub(vx) } else { vx }
+        let ay = if vy < 0i32 { 0i32.saturating_sub(vy) } else { vy }
+        let dir = if ax == 0i32 && ay == 0i32 {
+            N
+        } else if ax >= ay {
+            if vx > 0i32 { 1u64 } else { 3u64 }
+        } else {
+            if vy > 0i32 { 2u64 } else { 0u64 }
+        }
+        if dir < 4u64 {
+            let target = rx_near(i, dir)
+            if rx_free(u, target) {
+                if u[OFF_MAT + target] == MAT_AIR {
+                    let x0 = i % W
+                    let y0 = i / W
+                    let x1 = target % W
+                    let y1 = target / W
+                    swap_cells(mut u, mut t, mut f, x0, y0, x1, y1)
+                    rx_mark(mut u, mut f, target)
+                    rx_mark(mut u, mut f, i)
+                    rx_event(mut f, HDR_SND_BIO)
+                    return
+                }
+            }
+        }
+        return
+    }
+
+    // Termite: reproduce from surplus, eat wood/stem/leaf, or crawl.
+    if m == MAT_TERMITE {
+        let life0 = u[OFF_LIFE + i].to_u64()
+        let mass0 = u[OFF_MASS + i].to_u64()
+        let store0 = t[OFF_STORE + i]
+        if store0 >= 128i32 && mass0 >= 16u64 {
+            let air = rx_find(u, i, MAT_AIR)
+            if air < N {
+                let give_mass = mass0 / 2u64
+                let give_life = life0 / 2u64
+                let give_store = if store0 > 0i32 { store0 / 2i32 } else { 0i32 }
+                if give_mass > 0u64 {
+                    rx_write(mut u, mut t, mut f, air, MAT_TERMITE, 0i32)
+                    u[OFF_MASS + air] = give_mass.to_u8()
+                    u[OFF_LIFE + air] = give_life.to_u8()
+                    t[OFF_STORE + air] = give_store
+                    u[OFF_MASS + i] = (mass0 - give_mass).to_u8()
+                    u[OFF_LIFE + i] = (life0 - give_life).to_u8()
+                    t[OFF_STORE + i] = store0 - give_store
+                    rx_mark(mut u, mut f, air)
+                    rx_mark(mut u, mut f, i)
+                    rx_event(mut f, HDR_SND_BIO)
+                    return
+                }
+            }
+        }
+        let f0 = rx_find(u, i, MAT_WOOD)
+        let f1 = if f0 < N { f0 } else { rx_find(u, i, MAT_STEM) }
+        let food = if f1 < N { f1 } else { rx_find(u, i, MAT_LEAF) }
+        if food < N {
+            let tmass = u[OFF_MASS + food].to_u64()
+            let headroom = 255u64 - mass0
+            let take = if tmass < headroom { tmass } else { headroom }
+            if take > 0u64 {
+                let leftover = tmass - take
+                if leftover == 0u64 {
+                    rx_write(mut u, mut t, mut f, food, MAT_AIR, 0i32)
+                } else {
+                    u[OFF_MASS + food] = leftover.to_u8()
+                    rx_mark(mut u, mut f, food)
+                }
+                u[OFF_MASS + i] = (mass0 + take).to_u8()
+                let l1 = life0 + take * 2u64
+                let lc = if l1 > 255u64 { 255u64 } else { l1 }
+                u[OFF_LIFE + i] = lc.to_u8()
+                let s1 = store0.saturating_add(eco_digest(mut t, food, (take * 6u64).to_i32()))
+                let sc = if s1 > 255i32 { 255i32 } else if s1 < 0i32 { 0i32 } else { s1 }
+                t[OFF_STORE + i] = sc
+                rx_mark(mut u, mut f, i)
+                rx_event(mut f, HDR_SND_BIO)
+                return
+            }
+        }
+        let to = eco_air_at(u, i, 2u64)
+        let d0 = (roll & 3u32).to_u64()
+        for k in 0u64..4u64 {
+            if to == N {
+                let d = (d0 + k) & 3u64
+                let cand = eco_air_at(u, i, d)
+                if cand < N { to = cand }
+            }
+        }
+        if to < N {
+            let x0 = i % W
+            let y0 = i / W
+            let x1 = to % W
+            let y1 = to / W
+            swap_cells(mut u, mut t, mut f, x0, y0, x1, y1)
+            rx_mark(mut u, mut f, to)
+            rx_mark(mut u, mut f, i)
+            rx_event(mut f, HDR_SND_BIO)
+        }
+        return
+    }
+
+    // Firefly: eat spore/algae/honey, pulse life and warm green light in
+    // dark/twilight (brighter pulse preferred in twilight), hover in low light.
+    if m == MAT_FIREFLY {
+        if light > 200i32 {
+            let lcur = u[OFF_LIFE + i].to_u64()
+            if lcur > 0u64 {
+                let lnew = if lcur > 8u64 { lcur - 8u64 } else { 0u64 }
+                u[OFF_LIFE + i] = lnew.to_u8()
+                rx_mark(mut u, mut f, i)
+                rx_event(mut f, HDR_SND_BIO)
+            }
+            return
+        }
+        let mass0 = u[OFF_MASS + i].to_u64()
+        let changed = false
+        let ate = false
+        let f0 = rx_find(u, i, MAT_SPORE)
+        let f1 = if f0 < N { f0 } else { rx_find(u, i, MAT_ALGAE) }
+        let food = if f1 < N { f1 } else { rx_find(u, i, MAT_HONEY) }
+        if food < N {
+            let tmass = u[OFF_MASS + food].to_u64()
+            let headroom = 255u64 - mass0
+            let take = if tmass < headroom { tmass } else { headroom }
+            if take > 0u64 {
+                let leftover = tmass - take
+                if leftover == 0u64 {
+                    rx_write(mut u, mut t, mut f, food, MAT_AIR, 0i32)
+                } else {
+                    u[OFF_MASS + food] = leftover.to_u8()
+                    rx_mark(mut u, mut f, food)
+                }
+                u[OFF_MASS + i] = (mass0 + take).to_u8()
+                let l0 = u[OFF_LIFE + i].to_u64()
+                let l1 = l0 + take * 2u64
+                let lc = if l1 > 255u64 { 255u64 } else { l1 }
+                u[OFF_LIFE + i] = lc.to_u8()
+                let s0 = t[OFF_STORE + i]
+                let s1 = s0.saturating_add(eco_digest(mut t, food, (take * 4u64).to_i32()))
+                let sc = if s1 > 255i32 { 255i32 } else if s1 < 0i32 { 0i32 } else { s1 }
+                t[OFF_STORE + i] = sc
+                rx_mark(mut u, mut f, i)
+                changed = true
+                ate = true
+            }
+        }
+        let store_now = t[OFF_STORE + i]
+        if store_now > 0i32 {
+            let twilight = light >= 48i32
+            let gain = if twilight { 32u64 } else { 16u64 }
+            let lcur = u[OFF_LIFE + i].to_u64()
+            let lnew = (lcur + gain) & 255u64
+            let lcap = if lnew > 255u64 { 255u64 } else { lnew }
+            u[OFF_LIFE + i] = lcap.to_u8()
+            t[OFF_STORE + i] = store_now - 1i32
+            let b = rx_block(i)
+            let add_r = 2 + lcap.to_i32() / 24
+            let add_g = 3 + lcap.to_i32() / 16
+            let add_b = 1i32
+            let r0 = f[OFF_LIGHT_R + b]
+            if r0 < 30i32 {
+                let rn = r0 + add_r
+                f[OFF_LIGHT_R + b] = if rn > 30i32 { 30i32 } else { rn }
+            }
+            let g0 = f[OFF_LIGHT_G + b]
+            if g0 < 120i32 {
+                let gn = g0 + add_g
+                f[OFF_LIGHT_G + b] = if gn > 120i32 { 120i32 } else { gn }
+            }
+            let b0 = f[OFF_LIGHT_B + b]
+            if b0 < 16i32 {
+                let bn = b0 + add_b
+                f[OFF_LIGHT_B + b] = if bn > 16i32 { 16i32 } else { bn }
+            }
+            rx_mark(mut u, mut f, i)
+            changed = true
+        } else {
+            let lcur = u[OFF_LIFE + i].to_u64()
+            if lcur > 0u64 {
+                let lnew = if lcur > 8u64 { lcur - 8u64 } else { 0u64 }
+                u[OFF_LIFE + i] = lnew.to_u8()
+                rx_mark(mut u, mut f, i)
+                changed = true
+            }
+        }
+        if !ate {
+            let to = eco_air_at(u, i, 0u64)
+            let d0 = (roll & 3u32).to_u64()
+            for k in 0u64..4u64 {
+                if to == N {
+                    let d = (d0 + k) & 3u64
+                    let cand = eco_air_at(u, i, d)
+                    if cand < N { to = cand }
+                }
+            }
+            if to < N {
+                let x0 = i % W
+                let y0 = i / W
+                let x1 = to % W
+                let y1 = to / W
+                swap_cells(mut u, mut t, mut f, x0, y0, x1, y1)
+                rx_mark(mut u, mut f, to)
+                rx_mark(mut u, mut f, i)
+                changed = true
+            }
+        }
+        if changed { rx_event(mut f, HDR_SND_BIO) }
+        return
+    }
+}
+
+// --- ECOLOGY COLONY: vine (89), moss (90), algae (91), coral (92) ---
+// Called only for living colony cells after eco_step_cell has already gated
+// heat (2600..3300 dK) and toxic contact. light is the coarse saturating sum
+// of R+G+B planes (0..765); roll is hash_cell(seed, tick, x, y, 0xEC01).
+// Every branch conserves packet mass, debits a real neighbour/store resource,
+// marks changed cells with rx_mark, and calls rx_event once per commit.
+
+// ---------------- VINE (MAT_VINE = 89, bio role 5) ----------------
+// Climbs stone/wood/brick/wall/glass or its own strand; wet vines drape down.
+// Apical growth splits parent mass: parent keeps 1, child gets the rest;
+// store is split parent 1 / child rest-1; life caps lineage depth.
+
+priv const VINE_MIN_MASS: u8 = 2
+priv const VINE_KEEP_MASS: u8 = 1
+priv const VINE_MAX_REACH: u8 = 64
+priv const VINE_CHANCE_BASE: u32 = 12
+priv const VINE_STORE_BONUS: u32 = 24
+priv const VINE_WET_BONUS: u32 = 16
+
+priv fn vine_climbable(m: u8) -> bool {
+    m == MAT_STONE || m == MAT_WOOD || m == MAT_BRICK || m == MAT_WALL || m == MAT_GLASS
+}
+
+priv fn vine_supported(u: [u8], i: u64) -> bool {
+    for d in 0u64..4 {
+        let j = rx_near(i, d)
+        if j < N {
+            let m = get_mat(u, j)
+            if vine_climbable(m) || m == MAT_VINE { return true }
+        }
+    }
+    false
+}
+
+priv fn vine_target_ok(u: [u8], j: u64) -> bool {
+    j < N && rx_free(u, j) && get_mat(u, j) == MAT_AIR
+}
+
+priv fn vine_pick(u: [u8], i: u64, supported: bool, wet: bool, roll: u32) -> u64 {
+    if wet && (!supported || (roll & 2) == 0) {
+        let down = rx_near(i, 2)
+        if vine_target_ok(u, down) { return down }
+    }
+    if supported {
+        let up = rx_near(i, 0)
+        if vine_target_ok(u, up) { return up }
+        let first = if (roll & 1u32) == 0u32 { 1u64 } else { 3u64 }
+        let second = if first == 1u64 { 3u64 } else { 1u64 }
+        let j1 = rx_near(i, first)
+        if vine_target_ok(u, j1) { return j1 }
+        let j2 = rx_near(i, second)
+        if vine_target_ok(u, j2) { return j2 }
+    }
+    N
+}
+
+priv fn vine_step(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32, light: i32) {
+    let p_mass = get_mass(u, i)
+    let p_life = get_life(u, i)
+    let p_store = get_store(t, i)
+    let p_flags = get_flags(u, i)
+    if p_mass < VINE_MIN_MASS || p_life >= VINE_MAX_REACH { return }
+    if (p_flags & FLAG_BURNING) != 0u8 { return }
+
+    let wet = eco_damp(u, i)
+    if !wet && p_store <= 0 { return }
+    let supported = vine_supported(u, i)
+
+    let lit: i32 = std.num.clamp(light, 0, 765)
+    let bright_bonus: u32 = (lit / 6).to_u32()
+    let store_bonus: u32 = if p_store > 0 { VINE_STORE_BONUS } else { 0u32 }
+    let wet_bonus: u32 = if wet { VINE_WET_BONUS } else { 0u32 }
+    let unit: u32 = VINE_CHANCE_BASE + bright_bonus + store_bonus + wet_bonus
+    let threshold: u32 = unit << 24u32
+    if roll >= threshold { return }
+
+    let j = vine_pick(u, i, supported, wet, roll)
+    if j >= N { return }
+
+    let j_flags = get_flags(u, j)
+    let j_mass = get_mass(u, j)
+    let grant: u8 = p_mass - VINE_KEEP_MASS
+    let mass_sum: u64 = grant.to_u64() + j_mass.to_u64()
+    let child_mass: u8 = if mass_sum > 255u64 { 255u8 } else { mass_sum.to_u8() }
+    let child_life: u8 = if p_life < 255u8 { p_life + 1u8 } else { 255u8 }
+    let child_store: i32 = if p_store >= 2 { p_store - 1 } else { 0 }
+    let parent_store: i32 = if p_store >= 2 { 1 } else { p_store }
+    let wet_bit: u8 = if wet { FLAG_WET } else { 0u8 }
+    let child_flags: u8 = (j_flags & (GRAIN_MASK | FLAG_MOVED)) | wet_bit | FLAG_REACTED
+    let parent_flags: u8 = p_flags | wet_bit
+
+    rx_write(mut u, mut t, mut f, j, MAT_VINE, 0)
+    set_mass(mut u, j, child_mass)
+    set_life(mut u, j, child_life)
+    set_store(mut t, j, child_store)
+    set_flags(mut u, j, child_flags)
+    set_mass(mut u, i, VINE_KEEP_MASS)
+    if parent_store != p_store { set_store(mut t, i, parent_store) }
+    if parent_flags != p_flags { set_flags(mut u, i, parent_flags) }
+    rx_mark(mut u, mut f, i)
+    rx_event(mut f, HDR_SND_BIO)
+}
+
+// ---------------- MOSS (MAT_MOSS = 90, bio role 6) ----------------
+// Spreads only in shade and dampness, converting a damp substrate packet to
+// moss (mass preserved by rx_write). Adjacent water/brine/mud wets the moss
+// and sets persistent FLAG_WET so the mat retains moisture after the source
+// leaves. life caps generation depth.
+
+priv const MOSS_LIGHT_MAX: i32 = 128
+priv const MOSS_GROW_PCT: u32 = 18
+priv const MOSS_MAX_REACH: u8 = 48
+
+priv fn moss_surface(m: u8) -> bool {
+    m == MAT_SOIL || m == MAT_MUD || m == MAT_CLAY || m == MAT_SAND || m == MAT_GRAVEL || m == MAT_STONE || m == MAT_WOOD || m == MAT_BRICK || m == MAT_CONCRETE
+}
+
+priv fn moss_target_ok(u: [u8], j: u64) -> bool {
+    if j >= N || !rx_free(u, j) { return false }
+    let m = get_mat(u, j)
+    if !moss_surface(m) { return false }
+    if get_mass(u, j) == 0u8 { return false }
+    if m == MAT_MUD { return true }
+    eco_damp(u, j)
+}
+
+priv fn moss_pick(u: [u8], i: u64, roll: u32) -> u64 {
+    let start = rand_range(roll >> 8u32, 4u32).to_u64()
+    for k in 0u64..4 {
+        let d = (start + k) & 3u64
+        let j = rx_near(i, d)
+        if moss_target_ok(u, j) { return j }
+    }
+    N
+}
+
+priv fn moss_step(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32, light: i32) {
+    let p_mass = get_mass(u, i)
+    let p_life = get_life(u, i)
+    let p_flags = get_flags(u, i)
+    if p_mass == 0u8 || light > MOSS_LIGHT_MAX || p_life >= MOSS_MAX_REACH { return }
+    if (p_flags & FLAG_BURNING) != 0u8 { return }
+    if !eco_damp(u, i) { return }
+
+    let wet_new = (p_flags & FLAG_WET) == 0u8
+    let wet_flags: u8 = p_flags | FLAG_WET
+    let spreading = rand_range(roll, 100u32) < MOSS_GROW_PCT
+    let j = if spreading { moss_pick(u, i, roll) } else { N }
+    if j >= N {
+        if wet_new {
+            set_flags(mut u, i, wet_flags)
+            rx_mark(mut u, mut f, i)
+        }
+        return
+    }
+
+    let j_flags = get_flags(u, j)
+    let child_life: u8 = if p_life < 255u8 { p_life + 1u8 } else { 255u8 }
+    let child_flags: u8 = (j_flags & (GRAIN_MASK | FLAG_MOVED)) | FLAG_WET | FLAG_REACTED
+
+    rx_write(mut u, mut t, mut f, j, MAT_MOSS, 0)
+    set_life(mut u, j, child_life)
+    set_flags(mut u, j, child_flags)
+    if wet_new { set_flags(mut u, i, wet_flags) }
+    rx_mark(mut u, mut f, i)
+    rx_event(mut f, HDR_SND_BIO)
+}
+
+// ---------------- ALGAE (MAT_ALGAE = 91, bio role 7) ----------------
+// Sunlit algae in water/brine: converts a neighbour CO2 packet into O2 and
+// credits the finite coarse O2 reservoir by 1 (capped at 160), or converts an
+// adjacent unlocked water/brine packet into algae. Mass is preserved in both
+// conversions; water and CO2 are the finite debits.
+
+priv const ALGAE_LIGHT_MIN: i32 = 96
+priv const ALGAE_O2_CAP: i32 = 160
+priv const ALGAE_GROW_PCT: u32 = 12
+priv const ALGAE_EMIT_PCT: u32 = 25
+priv const ALGAE_EMIT_SALT: u64 = 0x0A16AE01u64
+
+// First unlocked cardinal water/brine neighbor, or N when none/offboard.
+priv fn algae_water_near(u: [u8], i: u64) -> u64 {
+    let j = rx_find(u, i, MAT_WATER)
+    if j < N { return j }
+    rx_find(u, i, MAT_BRINE)
+}
+
+priv fn algae_step(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32, light: i32) {
+    if light < ALGAE_LIGHT_MIN || get_mass(u, i) == 0u8 { return }
+    let water = algae_water_near(u, i)
+    if water >= N || get_mass(u, water) == 0u8 { return }
+    let block = rx_block(i)
+    let o2 = f[OFF_O2 + block]
+    if o2 >= 0 && o2 < ALGAE_O2_CAP {
+        let co2 = rx_find(u, i, MAT_CARBON_DIOXIDE)
+        let emit_word = mix64(roll.to_u64() ^ ALGAE_EMIT_SALT).to_u32()
+        if co2 < N && rand_range(emit_word, 100u32) < ALGAE_EMIT_PCT {
+            let nxt_o2 = o2 + 1
+            f[OFF_O2 + block] = nxt_o2
+            rx_write(mut u, mut t, mut f, co2, MAT_OXYGEN, 0)
+            rx_mark(mut u, mut f, i)
+            rx_event(mut f, HDR_SND_BIO)
+            return
+        }
+    }
+    if rand_range(roll, 100u32) >= ALGAE_GROW_PCT { return }
+    if o2 >= 0 && o2 < ALGAE_O2_CAP { f[OFF_O2 + block] = o2 + 1 }
+    rx_write(mut u, mut t, mut f, water, MAT_ALGAE, 0)
+    rx_mark(mut u, mut f, i)
+    rx_event(mut f, HDR_SND_BIO)
+}
+
+// ---------------- CORAL (MAT_CORAL = 92, bio role 8) ----------------
+// Branching reef upward in sunlit brine. Converts a sunlit free adjacent
+// MAT_BRINE packet into coral in place (mass preserved). STORE is growth
+// energy (+2 per sunlit visit, capped 64, -8 per child), LIFE is remaining
+// lineage reach, VARIANT 0 trunk, 1 left shoot, 2 right shoot, 3 mature.
+
+priv const CORAL_LIGHT_MIN: i32 = 192
+priv const CORAL_GROW_COST: i32 = 8
+priv const CORAL_PHOTO_GAIN: i32 = 2
+priv const CORAL_STORE_MAX: i32 = 64
+priv const CORAL_BRANCH_PCT: u32 = 28
+priv const CORAL_REACH: u8 = 24
+priv const CORAL_MIN_BRINE_MASS: u8 = 4
+priv const CORAL_MATURE: u8 = 3
+
+priv fn coral_lit(f: [i32], k: u64) -> bool {
+    let b = rx_block(k)
+    let sum = f[OFF_LIGHT_R + b].saturating_add(f[OFF_LIGHT_G + b]).saturating_add(f[OFF_LIGHT_B + b])
+    sum >= CORAL_LIGHT_MIN
+}
+
+priv fn coral_brine_target(u: [u8], f: [i32], i: u64, d: u64) -> u64 {
+    let j = rx_near(i, d)
+    if j >= N { return N }
+    if !rx_free(u, j) { return N }
+    if get_mat(u, j) != MAT_BRINE { return N }
+    if get_mass(u, j) < CORAL_MIN_BRINE_MASS { return N }
+    if !coral_lit(f, j) { return N }
+    j
+}
+
+priv fn coral_birth(mut u: [u8], mut t: [i32], mut f: [i32], j: u64, variant: u8, life: u8) {
+    rx_write(mut u, mut t, mut f, j, MAT_CORAL, 0)
+    set_variant(mut u, j, variant)
+    set_life(mut u, j, life)
+}
+
+priv fn coral_step(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32, light: i32) {
+    let v = get_variant(u, i)
+    if v >= CORAL_MATURE { return }
+    if light < CORAL_LIGHT_MIN { return }
+    if get_mass(u, i) == 0u8 { return }
+
+    let life = get_life(u, i)
+    let store = get_store(t, i)
+    let base = if store < 0 { 0 } else if store > CORAL_STORE_MAX { CORAL_STORE_MAX } else { store }
+    let avail = if base >= CORAL_STORE_MAX { CORAL_STORE_MAX } else if base + CORAL_PHOTO_GAIN > CORAL_STORE_MAX { CORAL_STORE_MAX } else { base + CORAL_PHOTO_GAIN }
+    let child_life: u8 = if life == 0u8 { CORAL_REACH - 1u8 } else { life - 1u8 }
+    let terminal = child_life == 0u8
+    let branch_want = rand_range(roll, 100u32) < CORAL_BRANCH_PCT
+    let side_left = rand_range(roll >> 8u32, 2u32) == 0u32
+
+    let up = coral_brine_target(u, f, i, 0u64)
+    let left = coral_brine_target(u, f, i, 3u64)
+    let right = coral_brine_target(u, f, i, 1u64)
+
+    if v == 0u8 {
+        let main_ok = up < N && avail >= CORAL_GROW_COST
+        let spent_main: i32 = if main_ok { CORAL_GROW_COST } else { 0i32 }
+        let side = if side_left { left } else { right }
+        let side_v: u8 = if side_left { 1u8 } else { 2u8 }
+        let side_ok = branch_want && side < N && (avail - spent_main) >= CORAL_GROW_COST
+        let spent_side: i32 = if side_ok { CORAL_GROW_COST } else { 0i32 }
+        if main_ok || side_ok {
+            if main_ok {
+                let mv: u8 = if terminal { CORAL_MATURE } else { 0u8 }
+                coral_birth(mut u, mut t, mut f, up, mv, child_life)
+            }
+            if side_ok {
+                let sv: u8 = if terminal { CORAL_MATURE } else { side_v }
+                coral_birth(mut u, mut t, mut f, side, sv, child_life)
+            }
+            set_store(mut t, i, avail - spent_main - spent_side)
+            set_variant(mut u, i, CORAL_MATURE)
+            rx_mark(mut u, mut f, i)
+            rx_event(mut f, HDR_SND_BIO)
+            return
+        }
+        if avail != store {
+            set_store(mut t, i, avail)
+            rx_mark(mut u, mut f, i)
+        }
+        return
+    }
+
+    let lateral = if v == 1u8 { left } else { right }
+    let target = if lateral < N { lateral } else { up }
+    if target < N && avail >= CORAL_GROW_COST {
+        let cv: u8 = if terminal { CORAL_MATURE } else { 0u8 }
+        coral_birth(mut u, mut t, mut f, target, cv, child_life)
+        set_store(mut t, i, avail - CORAL_GROW_COST)
+        set_variant(mut u, i, CORAL_MATURE)
+        rx_mark(mut u, mut f, i)
+        rx_event(mut f, HDR_SND_BIO)
+        return
+    }
+    if avail != store {
+        set_store(mut t, i, avail)
+        rx_mark(mut u, mut f, i)
+    }
+}
+
+priv fn eco_colony(mut u: [u8], mut t: [i32], mut f: [i32], i: u64, roll: u32, light: i32) {
+    if i >= N { return }
+    let m: u8 = get_mat(u, i)
+    if m == MAT_VINE {
+        vine_step(mut u, mut t, mut f, i, roll, light)
+    } else if m == MAT_MOSS {
+        moss_step(mut u, mut t, mut f, i, roll, light)
+    } else if m == MAT_ALGAE {
+        algae_step(mut u, mut t, mut f, i, roll, light)
+    } else if m == MAT_CORAL {
+        coral_step(mut u, mut t, mut f, i, roll, light)
+    }
+}

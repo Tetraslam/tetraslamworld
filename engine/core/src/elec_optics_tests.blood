@@ -1,0 +1,679 @@
+namespace alchemy_core
+
+// Integration tests for the alchemy_core electricity and optics steps.
+// Closed circuits are wrapped in MAT_INSULATOR so an arc cannot leak out of
+// a test geometry; the arc tests leave an explicit air gap to ground.
+
+priv fn eo_idx(x: u64, y: u64) -> u64 {
+    y * W + x
+}
+
+priv fn eo_mat(cells_u8: [u8], x: u64, y: u64) -> u8 {
+    cells_u8[OFF_MAT + eo_idx(x, y)]
+}
+
+priv fn eo_charge(cells_u8: [u8], x: u64, y: u64) -> i32 {
+    get_charge(cells_u8, eo_idx(x, y))
+}
+
+priv fn eo_temp(cells_i32: [i32], x: u64, y: u64) -> i32 {
+    get_temp(cells_i32, eo_idx(x, y))
+}
+
+priv fn eo_store(cells_i32: [i32], x: u64, y: u64) -> i32 {
+    get_store(cells_i32, eo_idx(x, y))
+}
+
+priv fn eo_h(cells_i32: [i32], x: u64, y: u64) -> i32 {
+    get_enthalpy(cells_i32, eo_idx(x, y))
+}
+
+priv fn eo_mass(cells_u8: [u8], x: u64, y: u64) -> u8 {
+    get_mass(cells_u8, eo_idx(x, y))
+}
+
+priv fn eo_count(cells_u8: [u8], want: u8) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..N {
+        if cells_u8[OFF_MAT + i] == want {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+// Start in darkness to isolate injected light.
+priv fn eo_world() -> (Vec<u8>, Vec<i32>, Vec<i32>, Vec<i32>) {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    clear_world(mut c8v.view_of_mut(), mut c32v.view_of_mut(), mut fv.view_of_mut(), mut sv.view_of_mut(), 7u64)
+    fv[HDR_SUN_INTENSITY] = 0i32
+    (c8v, c32v, fv, sv)
+}
+
+// One-cell insulator casing around a horizontal circuit row. The chain
+// occupies x0..=x1 at row y; the casing seals every cardinal air neighbour.
+priv fn eo_shield(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    x0: u64,
+    x1: u64,
+    y: u64,
+) {
+    for x in x0..=x1 {
+        place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x, y - 1u64, MAT_INSULATOR, 0u8, 0i32)
+        place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x, y + 1u64, MAT_INSULATOR, 0u8, 0i32)
+    }
+    place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x0 - 1u64, y, MAT_INSULATOR, 0u8, 0i32)
+    place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x1 + 1u64, y, MAT_INSULATOR, 0u8, 0i32)
+}
+
+// Zero-allocation wrapper that exercises BOTH public update steps in the
+// contract order: optics clears the overlay, then electricity solves the
+// circuit and arcs.
+@budget(max_heap_allocs: 0)
+priv fn eo_budget_steps(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    mut scratch_i32: [i32],
+) -> i64 {
+    step_optics(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, 1u64, 7u64)
+    step_electricity(mut cells_u8, mut cells_i32, mut fields_i32, mut scratch_i32, 2u64, 7u64)
+    compute_total_mass(cells_u8)
+}
+
+test "eo_world returns a cleared dark arena with all chunks awake" {
+    let (c8, c32, f, s) = eo_world()
+    assert f[HDR_SUN_INTENSITY] == 0i32
+    assert f[HDR_GRAVITY_Y] == 1i32
+    assert f[HDR_AMBIENT_TEMP] == AMBIENT_TEMP
+    assert f[OFF_CHUNK_ACTIVE] == 1i32
+    assert f[OFF_CHUNK_NEXT] == 1i32
+    assert c8[OFF_MAT + eo_idx(100u64, 100u64)] == MAT_AIR
+    assert get_temp(c32, eo_idx(100u64, 100u64)) == AMBIENT_TEMP
+    assert get_store(c32, eo_idx(100u64, 100u64)) == 0i32
+    assert s[0] == 0i32 && s[OFF_TEMP_NEXT] == 0i32
+    assert compute_total_mass(c8) == 0i64
+}
+
+test "battery copper tungsten ground drains store and heats filament" {
+    let (c8, c32, f, s) = eo_world()
+    place_cell(mut c8, mut c32, mut f, 100u64, 100u64, MAT_BATTERY, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 101u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 102u64, 100u64, MAT_TUNGSTEN, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 103u64, 100u64, MAT_GROUND, 0u8, 0i32)
+    eo_shield(mut c8, mut c32, mut f, 100u64, 103u64, 100u64)
+
+    let mass_before = compute_total_mass(c8)
+    let store_before = eo_store(c32, 100u64, 100u64)
+    assert store_before == 20000i32
+
+    step_electricity(mut c8, mut c32, mut f, mut s, 1u64, 7u64)
+
+    assert compute_total_mass(c8) == mass_before
+    assert eo_mat(c8, 100u64, 100u64) == MAT_BATTERY
+    assert eo_mat(c8, 101u64, 100u64) == MAT_COPPER
+    assert eo_mat(c8, 102u64, 100u64) == MAT_TUNGSTEN
+    assert eo_mat(c8, 103u64, 100u64) == MAT_GROUND
+
+    assert eo_store(c32, 100u64, 100u64) < store_before
+    assert store_before - eo_store(c32, 100u64, 100u64) >= 2i32
+    assert store_before - eo_store(c32, 100u64, 100u64) <= 100i32
+    assert eo_charge(c8, 100u64, 100u64) == 122i32
+    assert eo_charge(c8, 103u64, 100u64) == 0i32
+    assert eo_charge(c8, 102u64, 100u64) > 0i32
+    assert eo_charge(c8, 101u64, 100u64) > 0i32
+
+    assert eo_temp(c32, 101u64, 100u64) > AMBIENT_TEMP
+    assert eo_temp(c32, 102u64, 100u64) > AMBIENT_TEMP
+    assert eo_temp(c32, 102u64, 100u64) > eo_temp(c32, 101u64, 100u64)
+    assert eo_temp(c32, 100u64, 100u64) == AMBIENT_TEMP
+    assert eo_temp(c32, 103u64, 100u64) == AMBIENT_TEMP
+    assert eo_h(c32, 102u64, 100u64) == mat_c_heat(MAT_TUNGSTEN).to_i32() * eo_temp(c32, 102u64, 100u64)
+    assert eo_h(c32, 101u64, 100u64) == mat_c_heat(MAT_COPPER).to_i32() * eo_temp(c32, 101u64, 100u64)
+}
+
+test "silicon diode variant 0 conducts forward current" {
+    let (c8, c32, f, s) = eo_world()
+    place_cell(mut c8, mut c32, mut f, 100u64, 100u64, MAT_BATTERY, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 101u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 102u64, 100u64, MAT_SILICON, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 103u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 104u64, 100u64, MAT_GROUND, 0u8, 0i32)
+    eo_shield(mut c8, mut c32, mut f, 100u64, 104u64, 100u64)
+
+    let mass_before = compute_total_mass(c8)
+    let store_before = eo_store(c32, 100u64, 100u64)
+    step_electricity(mut c8, mut c32, mut f, mut s, 1u64, 7u64)
+
+    assert compute_total_mass(c8) == mass_before
+    assert eo_mat(c8, 102u64, 100u64) == MAT_SILICON
+    assert get_variant(c8, eo_idx(102u64, 100u64)) == 0u8
+    assert eo_charge(c8, 100u64, 100u64) == 122i32
+    assert eo_charge(c8, 101u64, 100u64) > 0i32 && eo_charge(c8, 101u64, 100u64) < 122i32
+    assert eo_charge(c8, 102u64, 100u64) > 0i32
+    assert eo_charge(c8, 103u64, 100u64) > 0i32
+    assert eo_charge(c8, 104u64, 100u64) == 0i32
+    assert store_before - eo_store(c32, 100u64, 100u64) >= 10i32
+    assert eo_temp(c32, 102u64, 100u64) > AMBIENT_TEMP
+    assert eo_temp(c32, 103u64, 100u64) > AMBIENT_TEMP
+}
+
+test "silicon diode variant 2 blocks reverse current" {
+    let (c8, c32, f, s) = eo_world()
+    place_cell(mut c8, mut c32, mut f, 100u64, 100u64, MAT_BATTERY, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 101u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 102u64, 100u64, MAT_SILICON, 2u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 103u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 104u64, 100u64, MAT_GROUND, 0u8, 0i32)
+    eo_shield(mut c8, mut c32, mut f, 100u64, 104u64, 100u64)
+
+    let mass_before = compute_total_mass(c8)
+    let store_before = eo_store(c32, 100u64, 100u64)
+    step_electricity(mut c8, mut c32, mut f, mut s, 1u64, 7u64)
+
+    assert compute_total_mass(c8) == mass_before
+    assert eo_mat(c8, 102u64, 100u64) == MAT_SILICON
+    assert get_variant(c8, eo_idx(102u64, 100u64)) == 2u8
+    assert eo_charge(c8, 100u64, 100u64) == 122i32
+    assert eo_charge(c8, 101u64, 100u64) > 0i32
+    assert eo_charge(c8, 102u64, 100u64) == 0i32
+    assert eo_charge(c8, 103u64, 100u64) == 0i32
+    assert eo_charge(c8, 104u64, 100u64) == 0i32
+    // Only the idle drain and the battery-side edge leak are paid.
+    assert store_before - eo_store(c32, 100u64, 100u64) >= 1i32
+    assert store_before - eo_store(c32, 100u64, 100u64) <= 5i32
+    assert eo_temp(c32, 103u64, 100u64) == AMBIENT_TEMP
+    assert eo_temp(c32, 102u64, 100u64) >= AMBIENT_TEMP
+}
+
+test "cryo superconductor carries more current than warm" {
+    let (c8, c32, f, s) = eo_world()
+    // Cold branch at x=100..104; warm branch at x=106..110.
+    place_cell(mut c8, mut c32, mut f, 100u64, 100u64, MAT_BATTERY, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 101u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 102u64, 100u64, MAT_SUPERCONDUCTOR, 0u8, 700i32)
+    place_cell(mut c8, mut c32, mut f, 103u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 104u64, 100u64, MAT_GROUND, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 106u64, 100u64, MAT_BATTERY, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 107u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 108u64, 100u64, MAT_SUPERCONDUCTOR, 0u8, 2950i32)
+    place_cell(mut c8, mut c32, mut f, 109u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 110u64, 100u64, MAT_GROUND, 0u8, 0i32)
+    eo_shield(mut c8, mut c32, mut f, 100u64, 104u64, 100u64)
+    eo_shield(mut c8, mut c32, mut f, 106u64, 110u64, 100u64)
+
+    let store_cold_before = eo_store(c32, 100u64, 100u64)
+    let store_warm_before = eo_store(c32, 106u64, 100u64)
+    step_electricity(mut c8, mut c32, mut f, mut s, 1u64, 7u64)
+
+    assert eo_mat(c8, 102u64, 100u64) == MAT_SUPERCONDUCTOR
+    assert eo_mat(c8, 108u64, 100u64) == MAT_SUPERCONDUCTOR
+    assert get_variant(c8, eo_idx(102u64, 100u64)) == 0u8
+    assert get_variant(c8, eo_idx(108u64, 100u64)) == 0u8
+    // Below critical temperature the cell skips Joule heating entirely.
+    assert eo_temp(c32, 102u64, 100u64) == 700i32
+    assert eo_h(c32, 102u64, 100u64) == mat_c_heat(MAT_SUPERCONDUCTOR).to_i32() * 700i32
+    assert eo_temp(c32, 108u64, 100u64) > AMBIENT_TEMP
+    // Lower cold resistance delivers more potential to the ground-side load.
+    assert eo_charge(c8, 103u64, 100u64) > eo_charge(c8, 109u64, 100u64)
+    assert eo_charge(c8, 102u64, 100u64) > 0i32
+    assert eo_charge(c8, 108u64, 100u64) > 0i32
+    assert eo_charge(c8, 100u64, 100u64) == 122i32
+    assert eo_charge(c8, 106u64, 100u64) == 122i32
+    assert eo_store(c32, 100u64, 100u64) < store_cold_before
+    assert eo_store(c32, 106u64, 100u64) < store_warm_before
+    assert eo_store(c32, 100u64, 100u64) > 19000i32
+    assert eo_store(c32, 106u64, 100u64) > 19000i32
+}
+
+test "superconductor cryogenic boundary is strict at 1100" {
+    let (c8, c32, f, s) = eo_world()
+    place_cell(mut c8, mut c32, mut f, 100u64, 110u64, MAT_BATTERY, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 101u64, 110u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 102u64, 110u64, MAT_SUPERCONDUCTOR, 0u8, 1099i32)
+    place_cell(mut c8, mut c32, mut f, 103u64, 110u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 104u64, 110u64, MAT_GROUND, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 106u64, 110u64, MAT_BATTERY, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 107u64, 110u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 108u64, 110u64, MAT_SUPERCONDUCTOR, 0u8, 1100i32)
+    place_cell(mut c8, mut c32, mut f, 109u64, 110u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 110u64, 110u64, MAT_GROUND, 0u8, 0i32)
+    eo_shield(mut c8, mut c32, mut f, 100u64, 104u64, 110u64)
+    eo_shield(mut c8, mut c32, mut f, 106u64, 110u64, 110u64)
+
+    step_electricity(mut c8, mut c32, mut f, mut s, 1u64, 7u64)
+
+    assert eo_temp(c32, 102u64, 110u64) == 1099i32
+    assert eo_temp(c32, 108u64, 110u64) > 1100i32
+    assert eo_charge(c8, 103u64, 110u64) > eo_charge(c8, 109u64, 110u64)
+    assert eo_charge(c8, 102u64, 110u64) > 0i32
+    assert eo_charge(c8, 108u64, 110u64) > 0i32
+}
+
+test "electrolysis splits water into hydrogen and oxygen" {
+    let (c8, c32, f, s) = eo_world()
+    place_cell(mut c8, mut c32, mut f, 100u64, 100u64, MAT_BATTERY, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 101u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 102u64, 100u64, MAT_WATER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 103u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 104u64, 100u64, MAT_GROUND, 0u8, 0i32)
+    set_mass(mut c8, eo_idx(102u64, 100u64), 18u8)
+    // Seal the conductors but leave the water's north and south faces open
+    // for the two gas products.
+    for yy in 99u64..=101u64 {
+        if yy != 100u64 {
+            place_cell(mut c8, mut c32, mut f, 100u64, yy, MAT_INSULATOR, 0u8, 0i32)
+            place_cell(mut c8, mut c32, mut f, 101u64, yy, MAT_INSULATOR, 0u8, 0i32)
+            place_cell(mut c8, mut c32, mut f, 103u64, yy, MAT_INSULATOR, 0u8, 0i32)
+            place_cell(mut c8, mut c32, mut f, 104u64, yy, MAT_INSULATOR, 0u8, 0i32)
+        }
+    }
+    place_cell(mut c8, mut c32, mut f, 99u64, 100u64, MAT_INSULATOR, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 105u64, 100u64, MAT_INSULATOR, 0u8, 0i32)
+
+    let mass_before = compute_total_mass(c8)
+    let store_before = eo_store(c32, 100u64, 100u64)
+    assert eo_mat(c8, 102u64, 100u64) == MAT_WATER
+    assert eo_mass(c8, 102u64, 100u64) == 18u8
+
+    step_electricity(mut c8, mut c32, mut f, mut s, 1u64, 7u64)
+
+    assert eo_mat(c8, 102u64, 100u64) == MAT_AIR
+    assert eo_count(c8, MAT_WATER) == 0u64
+    assert eo_count(c8, MAT_HYDROGEN) == 1u64
+    assert eo_count(c8, MAT_OXYGEN) == 1u64
+    assert eo_mat(c8, 102u64, 99u64) == MAT_HYDROGEN
+    assert eo_mat(c8, 102u64, 101u64) == MAT_OXYGEN
+    assert eo_mass(c8, 102u64, 99u64) == 2u8
+    assert eo_mass(c8, 102u64, 101u64) == 16u8
+    assert eo_temp(c32, 102u64, 99u64) == eo_temp(c32, 102u64, 101u64)
+    assert compute_total_mass(c8) == mass_before
+    assert eo_store(c32, 100u64, 100u64) <= store_before - 18i32
+    assert eo_store(c32, 100u64, 100u64) > 0i32
+    assert f[HDR_SND_ELECTRIC] >= 1i32
+    assert eo_mat(c8, 100u64, 100u64) == MAT_BATTERY
+    assert eo_mat(c8, 104u64, 100u64) == MAT_GROUND
+    assert eo_mat(c8, 101u64, 100u64) == MAT_COPPER
+    assert eo_mat(c8, 103u64, 100u64) == MAT_COPPER
+}
+
+test "electrolysis blocks when battery power is exhausted" {
+    let (c8, c32, f, s) = eo_world()
+    place_cell(mut c8, mut c32, mut f, 100u64, 100u64, MAT_BATTERY, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 101u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 102u64, 100u64, MAT_WATER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 103u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 104u64, 100u64, MAT_GROUND, 0u8, 0i32)
+    set_mass(mut c8, eo_idx(102u64, 100u64), 18u8)
+    set_store(mut c32, eo_idx(100u64, 100u64), 0i32)
+    for yy in 99u64..=101u64 {
+        if yy != 100u64 {
+            place_cell(mut c8, mut c32, mut f, 100u64, yy, MAT_INSULATOR, 0u8, 0i32)
+            place_cell(mut c8, mut c32, mut f, 101u64, yy, MAT_INSULATOR, 0u8, 0i32)
+            place_cell(mut c8, mut c32, mut f, 103u64, yy, MAT_INSULATOR, 0u8, 0i32)
+            place_cell(mut c8, mut c32, mut f, 104u64, yy, MAT_INSULATOR, 0u8, 0i32)
+        }
+    }
+    place_cell(mut c8, mut c32, mut f, 99u64, 100u64, MAT_INSULATOR, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 105u64, 100u64, MAT_INSULATOR, 0u8, 0i32)
+
+    let mass_before = compute_total_mass(c8)
+    step_electricity(mut c8, mut c32, mut f, mut s, 1u64, 7u64)
+
+    assert eo_mat(c8, 102u64, 100u64) == MAT_WATER
+    assert eo_mass(c8, 102u64, 100u64) == 18u8
+    assert eo_count(c8, MAT_HYDROGEN) == 0u64
+    assert eo_count(c8, MAT_OXYGEN) == 0u64
+    assert eo_store(c32, 100u64, 100u64) == 0i32
+    assert compute_total_mass(c8) == mass_before
+    assert f[HDR_SND_ELECTRIC] == 0i32
+    assert eo_temp(c32, 102u64, 100u64) == AMBIENT_TEMP
+}
+
+test "electrolysis blocks when product space is missing" {
+    let (c8, c32, f, s) = eo_world()
+    place_cell(mut c8, mut c32, mut f, 100u64, 100u64, MAT_BATTERY, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 101u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 102u64, 100u64, MAT_WATER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 103u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 104u64, 100u64, MAT_GROUND, 0u8, 0i32)
+    set_mass(mut c8, eo_idx(102u64, 100u64), 18u8)
+    place_cell(mut c8, mut c32, mut f, 102u64, 99u64, MAT_STONE, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 102u64, 101u64, MAT_STONE, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 100u64, 99u64, MAT_INSULATOR, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 101u64, 99u64, MAT_INSULATOR, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 103u64, 99u64, MAT_INSULATOR, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 104u64, 99u64, MAT_INSULATOR, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 100u64, 101u64, MAT_INSULATOR, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 101u64, 101u64, MAT_INSULATOR, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 103u64, 101u64, MAT_INSULATOR, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 104u64, 101u64, MAT_INSULATOR, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 99u64, 100u64, MAT_INSULATOR, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 105u64, 100u64, MAT_INSULATOR, 0u8, 0i32)
+
+    let mass_before = compute_total_mass(c8)
+    let store_before = eo_store(c32, 100u64, 100u64)
+    step_electricity(mut c8, mut c32, mut f, mut s, 1u64, 7u64)
+
+    assert eo_mat(c8, 102u64, 100u64) == MAT_WATER
+    assert eo_mass(c8, 102u64, 100u64) == 18u8
+    assert eo_count(c8, MAT_HYDROGEN) == 0u64
+    assert eo_count(c8, MAT_OXYGEN) == 0u64
+    assert eo_count(c8, MAT_STONE) == 2u64
+    assert compute_total_mass(c8) == mass_before
+    assert f[HDR_SND_ELECTRIC] == 0i32
+    assert store_before - eo_store(c32, 100u64, 100u64) < 18i32
+}
+
+test "lightning arc crosses an eight pixel air gap to ground" {
+    let (c8, c32, f, s) = eo_world()
+    // Eight air cells sit between the battery and the ground electrode.
+    place_cell(mut c8, mut c32, mut f, 100u64, 100u64, MAT_BATTERY, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 109u64, 100u64, MAT_GROUND, 0u8, 0i32)
+
+    let store_before = eo_store(c32, 100u64, 100u64)
+    let mass_before = compute_total_mass(c8)
+    // Contract order: optics clears the overlay, then electricity arcs.
+    step_optics(mut c8, mut c32, mut f, mut s, 1u64, 42u64)
+    step_electricity(mut c8, mut c32, mut f, mut s, 1u64, 42u64)
+
+    assert f[HDR_ARCS_FIRED] == 1i32
+    assert f[HDR_SND_ELECTRIC] >= 1i32
+    assert eo_store(c32, 100u64, 100u64) < store_before
+    assert store_before - eo_store(c32, 100u64, 100u64) >= 1i32
+    assert store_before - eo_store(c32, 100u64, 100u64) <= 16i32
+
+    // Both electrodes heat, and at least one gap cell heats too.
+    assert eo_temp(c32, 100u64, 100u64) > AMBIENT_TEMP
+    assert eo_temp(c32, 109u64, 100u64) > AMBIENT_TEMP
+    assert eo_h(c32, 100u64, 100u64) == mat_c_heat(MAT_BATTERY).to_i32() * eo_temp(c32, 100u64, 100u64)
+    assert eo_h(c32, 109u64, 100u64) == mat_c_heat(MAT_GROUND).to_i32() * eo_temp(c32, 109u64, 100u64)
+    let heated: u64 = 0u64
+    for x in 101u64..109u64 {
+        if eo_temp(c32, x, 100u64) > AMBIENT_TEMP {
+            heated = heated + 1u64
+        }
+        assert eo_mat(c8, x, 100u64) == MAT_AIR
+    }
+    assert heated > 0u64
+
+    // No material erasure, no charge on the ground pin, overlay painted.
+    assert compute_total_mass(c8) == mass_before
+    assert eo_mat(c8, 100u64, 100u64) == MAT_BATTERY
+    assert eo_mat(c8, 109u64, 100u64) == MAT_GROUND
+    assert eo_charge(c8, 100u64, 100u64) == 122i32
+    assert eo_charge(c8, 109u64, 100u64) == 0i32
+    assert s[OFF_OPT_OVERLAY + eo_idx(109u64, 100u64)] != 0i32
+}
+
+test "lightning arc does not reach beyond its radius" {
+    let (c8, c32, f, s) = eo_world()
+    // Twenty air cells: the gap is beyond the radius-14 search.
+    place_cell(mut c8, mut c32, mut f, 100u64, 100u64, MAT_BATTERY, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 121u64, 100u64, MAT_GROUND, 0u8, 0i32)
+
+    let mass_before = compute_total_mass(c8)
+    step_electricity(mut c8, mut c32, mut f, mut s, 1u64, 42u64)
+
+    assert f[HDR_ARCS_FIRED] == 0i32
+    assert f[HDR_SND_ELECTRIC] == 0i32
+    assert eo_store(c32, 100u64, 100u64) == 20000i32
+    assert eo_temp(c32, 100u64, 100u64) == AMBIENT_TEMP
+    assert eo_temp(c32, 121u64, 100u64) == AMBIENT_TEMP
+    assert eo_charge(c8, 121u64, 100u64) == 0i32
+    assert s[OFF_OPT_OVERLAY + eo_idx(121u64, 100u64)] == 0i32
+    assert compute_total_mass(c8) == mass_before
+    assert eo_mat(c8, 100u64, 100u64) == MAT_BATTERY
+    assert eo_mat(c8, 121u64, 100u64) == MAT_GROUND
+}
+
+test "electricity and optics steps allocate zero heap under @budget" {
+    let (c8, c32, f, s) = eo_world()
+    place_cell(mut c8, mut c32, mut f, 100u64, 100u64, MAT_BATTERY, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 101u64, 100u64, MAT_COPPER, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 102u64, 100u64, MAT_TUNGSTEN, 0u8, 0i32)
+    place_cell(mut c8, mut c32, mut f, 103u64, 100u64, MAT_GROUND, 0u8, 0i32)
+    eo_shield(mut c8, mut c32, mut f, 100u64, 103u64, 100u64)
+    // Self-powered east white laser so step_optics actually traces a beam.
+    place_cell(mut c8, mut c32, mut f, 60u64, 60u64, MAT_LASER, 64u8, 0i32)
+
+    let store_before = eo_store(c32, 100u64, 100u64)
+    place_cell(mut c8, mut c32, mut f, 80, 60, MAT_PRISM, 0, 0)
+    place_cell(mut c8, mut c32, mut f, 120, 90, MAT_LIGHTNING, 0, 0)
+    place_cell(mut c8, mut c32, mut f, 129, 90, MAT_GROUND, 0, 0)
+    let before = std.perf.heap_allocs()
+    let mass = eo_budget_steps(mut c8, mut c32, mut f, mut s)
+    let after = std.perf.heap_allocs()
+
+    assert after == before
+    assert f[HDR_ARCS_FIRED] == 1 && f[HDR_RAYS_TRACED] == 4
+    assert mass == compute_total_mass(c8)
+    assert mass > 0i64
+    // Electricity ran: store dropped and the filament heated.
+    assert eo_store(c32, 100u64, 100u64) < store_before
+    assert eo_temp(c32, 102u64, 100u64) > AMBIENT_TEMP
+    // Optics ran: laser traced and painted the row.
+    assert f[HDR_RAYS_TRACED] >= 1i32
+    assert f[HDR_SND_LASER] >= 1i32
+    assert s[60u64 * W + 70u64] != 0i32
+}
+
+test "optics saturates channels without carry and preserves thermal scratch" {
+    let s = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    s[OFF_TEMP_NEXT] = 41
+    photon_add(mut s, N - 1, 255, 32, 64)
+    photon_add(mut s, N - 1, 15, 32, 200)
+    assert s[N - 1] == 0xff40ff
+    assert s[OFF_TEMP_NEXT] == 41
+}
+
+test "Snell refraction and internal reflection preserve the incident side" {
+    let (x, y, reflected) = photon_bend(724, 724, 1024, 0, 100, 150, false)
+    assert !reflected && x > 724 && y >= 481 && y <= 484
+    let (rx, ry, tir) = photon_bend(724, 724, 1024, 0, 150, 100, false)
+    assert tir && rx < 0 && ry > 0
+}
+
+test "photons cannot wrap rows or overrun the global crossing budget" {
+    let (c, t, f, s) = eo_world()
+    for y in 0..61u64 { place_cell(mut c, mut t, mut f, 0, y, MAT_LASER, 64, 0) }
+    place_cell(mut c, mut t, mut f, W - 1, 100, MAT_LASER, 64, 0)
+    step_optics(mut c, mut t, mut f, mut s, 1, 12)
+    assert f[HDR_RAYS_TRACED] == 50
+    assert s[49 * W + 480] == 0xffffff && s[49 * W + 481] == 0
+    assert s[50 * W + 1] == 0
+    std.slice.fill(mut c[..N], MAT_AIR)
+    place_cell(mut c, mut t, mut f, W - 1, 100, MAT_LASER, 64, 0)
+    step_optics(mut c, mut t, mut f, mut s, 2, 12)
+    assert f[HDR_RAYS_TRACED] == 1 && s[101 * W] == 0 && s[1] == 0
+}
+
+test "cathedral aperture crosses the diagonal fold and excites the phosphor screen" {
+    let (c, t, f, s) = eo_world()
+    for x in 87u64..98 {
+        for y in 24u64..40 { place_cell(mut c, mut t, mut f, x, y, MAT_LASER, 66, 0) }
+    }
+    for x in 76u64..109 {
+        for y in (x - 15)..=(x - 13) { place_cell(mut c, mut t, mut f, x, y, MAT_MIRROR, 0, 0) }
+    }
+    for y in 77u64..=113 {
+        let lo = 230 - (y - 77) * 25 / 36
+        let hi = 230 + (y - 77) * 19 / 40
+        for x in lo..=hi { place_cell(mut c, mut t, mut f, x, y, MAT_PRISM, 0, 0) }
+    }
+    for y in 100u64..268 { place_cell(mut c, mut t, mut f, 284, y, MAT_PHOSPHOR, 0, 0) }
+    step_optics(mut c, mut t, mut f, mut s, 0, 19)
+    assert f[HDR_SND_LASER] == 11 && f[HDR_RAYS_TRACED] > 11
+    assert t[30 * W + 92] == AMBIENT_TEMP
+    let lit = 0i32
+    for y in 100u64..268 {
+        if t[OFF_STORE + y * W + 284] > 0 { lit += 1 }
+    }
+    assert lit > 0
+}
+
+test "birefringence divides filtered flux without creating energy" {
+    let (c, t, f, s) = eo_world()
+    place_cell(mut c, mut t, mut f, 2, 30, MAT_LASER, 64, 0)
+    place_cell(mut c, mut t, mut f, 10, 30, MAT_FILTER, 1, 0)
+    for y in 15u64..46 { place_cell(mut c, mut t, mut f, 20, y, MAT_CRYSTAL, 0, 0) }
+    for y in 0..H { place_cell(mut c, mut t, mut f, 80, y, MAT_WALL, 0, 0) }
+    step_optics(mut c, mut t, mut f, mut s, 1, 77)
+    assert f[HDR_RAYS_TRACED] == 2
+    let green = 0i32
+    let spots = 0i32
+    for y in 0..H {
+        let pixel = s[y * W + 80]
+        if pixel != 0 {
+            assert (pixel & 255) < 17 && (pixel >> 16) < 17
+            green += (pixel >> 8) & 255
+            spots += 1
+        }
+    }
+    assert spots == 2 && green == 255
+}
+
+test "lens directs parallel beams toward its aperture axis" {
+    let (c, t, f, s) = eo_world()
+    place_cell(mut c, mut t, mut f, 10, 40, MAT_LASER, 64, 0)
+    place_cell(mut c, mut t, mut f, 10, 60, MAT_LASER, 64, 0)
+    for y in 30u64..=70 {
+        for x in 20u64..=23 { place_cell(mut c, mut t, mut f, x, y, MAT_LENS, 0, 0) }
+    }
+    step_optics(mut c, mut t, mut f, mut s, 2, 9)
+    let near_axis = 0i32
+    for y in 47u64..=53 {
+        if s[y * W + 48] != 0 { near_axis += 1 }
+    }
+    assert near_axis > 0 && s[40 * W + 48] == 0 && s[60 * W + 48] == 0
+}
+
+test "sun columns shadow opaque roofs and decay by one quarter in darkness" {
+    let (c, t, f, s) = eo_world()
+    f[HDR_SUN_INTENSITY] = 100
+    for y in 8u64..12 {
+        for x in 4u64..8 { place_cell(mut c, mut t, mut f, x, y, MAT_WALL, 0, 0) }
+    }
+    step_optics(mut c, mut t, mut f, mut s, 0, 1)
+    let bright = f[OFF_LIGHT_R + 5 * CW]
+    assert bright > 0 && bright <= 4095
+    assert f[OFF_LIGHT_R + 5 * CW + 1] < bright
+    f[HDR_SUN_INTENSITY] = 0
+    step_optics(mut c, mut t, mut f, mut s, 1, 1)
+    assert f[OFF_LIGHT_R + 5 * CW] == bright * 3 / 4
+}
+
+
+test "light pipe confines oblique rays by total internal reflection" {
+    let (c, t, f, s) = eo_world()
+    place_cell(mut c, mut t, mut f, 9, 50, MAT_LASER, 65, 0)
+    for y in 43u64..=59 {
+        for x in 10u64..=110 { place_cell(mut c, mut t, mut f, x, y, MAT_LIGHT_PIPE, 0, 0) }
+    }
+    step_optics(mut c, mut t, mut f, mut s, 2, 9)
+    let reached = false
+    for y in 43u64..=59 {
+        if s[y * W + 105] == 0xffffff { reached = true }
+    }
+    assert reached
+    for x in 12u64..=108 { assert s[42 * W + x] == 0 && s[60 * W + x] == 0 }
+}
+
+test "thin diagonal mirrors reflect an east beam in both directions" {
+    let (c, t, f, s) = eo_world()
+    for k in 0u64..11 {
+        place_cell(mut c, mut t, mut f, 20 + k, 45 + k, MAT_MIRROR, 0, 0)
+        place_cell(mut c, mut t, mut f, 50 + k, 45 - k, MAT_MIRROR, 0, 0)
+    }
+    place_cell(mut c, mut t, mut f, 10, 50, MAT_LASER, 64, 0)
+    place_cell(mut c, mut t, mut f, 40, 40, MAT_LASER, 64, 0)
+    step_optics(mut c, mut t, mut f, mut s, 1, 12)
+    assert f[HDR_RAYS_TRACED] == 2
+    assert s[50 * W + 25] == 0xffffff && s[50 * W + 26] == 0
+    assert s[100 * W + 25] == 0xfafafa && s[55] == 0xfafafa
+    assert t[50 * W + 25] > AMBIENT_TEMP
+}
+
+test "prism wedge separates a white beam into ordered blue green red bands" {
+    let (c, t, f, s) = eo_world()
+    place_cell(mut c, mut t, mut f, 10, 60, MAT_LASER, 64, 0)
+    for y in 0..32u64 {
+        for x in 0..(16 - y / 2) { place_cell(mut c, mut t, mut f, 24 + x, 50 + y, MAT_PRISM, 0, 0) }
+    }
+    step_optics(mut c, mut t, mut f, mut s, 1, 7)
+    assert f[HDR_RAYS_TRACED] == 4 && s[60 * W + 23] == 0xffffff
+    let red = 0u64
+    let green = 0u64
+    let blue = 0u64
+    for y in 0..H {
+        let color = s[y * W + 120]
+        if color == 0x0000ff { red = y }
+        if color == 0x00ff00 { green = y }
+        if color == 0xff0000 { blue = y }
+    }
+    assert blue > 0 && blue < green && green < red
+}
+
+test "laser absorption heats sand and ignites wood without heating the shadow" {
+    let (c, t, f, s) = eo_world()
+    for y in 5u64..7 { place_cell(mut c, mut t, mut f, 3, y, MAT_LASER, 64, 0) }
+    place_cell(mut c, mut t, mut f, 30, 5, MAT_SAND, 0, 0)
+    place_cell(mut c, mut t, mut f, 30, 6, MAT_WOOD, 0, 0)
+    place_cell(mut c, mut t, mut f, 31, 6, MAT_WOOD, 0, 0)
+    for tick in 0u64..4 { step_optics(mut c, mut t, mut f, mut s, tick, 12) }
+    let sand = 5 * W + 30
+    assert t[sand] > AMBIENT_TEMP && t[OFF_ENTHALPY + sand] == t[sand] * mat_c_heat(MAT_SAND).to_i32()
+    assert (c[OFF_FLAGS + 6 * W + 30] & FLAG_BURNING) != 0
+    assert t[6 * W + 31] == AMBIENT_TEMP && s[6 * W + 31] == 0
+}
+
+test "solar voltage and phosphor afterglow survive beam absorption" {
+    let (c, t, f, s) = eo_world()
+    place_cell(mut c, mut t, mut f, 10, 40, MAT_LASER, 64, 0)
+    place_cell(mut c, mut t, mut f, 10, 80, MAT_LASER, 64, 0)
+    place_cell(mut c, mut t, mut f, 50, 40, MAT_SOLAR_CELL, 0, 0)
+    place_cell(mut c, mut t, mut f, 50, 80, MAT_PHOSPHOR, 0, 0)
+    step_optics(mut c, mut t, mut f, mut s, 0, 4)
+    let solar = 40 * W + 50
+    let phosphor = 80 * W + 50
+    assert get_charge(c, solar) == 112 && t[OFF_STORE + solar] > 0
+    let before = t[OFF_STORE + phosphor]
+    place_cell(mut c, mut t, mut f, 10, 80, MAT_AIR, 0, 0)
+    std.slice.fill(mut f[OFF_LIGHT_R..OFF_O2], 0)
+    step_optics(mut c, mut t, mut f, mut s, 1, 4)
+    assert t[OFF_STORE + phosphor] > 0 && t[OFF_STORE + phosphor] < before
+    assert s[phosphor] == 0 && f[OFF_LIGHT_G + 20 * CW + 12] > 0
+}
+
+test "capacitor charges under bias and discharges when unplugged" {
+    let (c, t, f, s) = eo_world()
+    let k = 12 * W + 22
+    place_cell(mut c, mut t, mut f, 21, 12, MAT_BATTERY, 0, 0)
+    place_cell(mut c, mut t, mut f, 22, 12, MAT_CAPACITOR, 0, 0)
+    for tick in 0u64..8 { step_electricity(mut c, mut t, mut f, mut s, tick, 3) }
+    let stored = t[OFF_STORE + k]
+    assert get_charge(c, k) > 0 && stored > 0
+    place_cell(mut c, mut t, mut f, 21, 12, MAT_GROUND, 0, 0)
+    step_electricity(mut c, mut t, mut f, mut s, 9, 3)
+    assert t[OFF_STORE + k] > 0 && t[OFF_STORE + k] < stored
+}
+
+test "breakdown is bounded, preserves the overlay and cannot jump an insulator" {
+    let (c, t, f, s) = eo_world()
+    for n in 0u64..20 {
+        let x = n * 24 + 2
+        place_cell(mut c, mut t, mut f, x, 10, MAT_LIGHTNING, 0, 0)
+        place_cell(mut c, mut t, mut f, x + 9, 10, MAT_GROUND, 0, 0)
+    }
+    place_cell(mut c, mut t, mut f, 6, 10, MAT_INSULATOR, 0, 0)
+    s[10 * W + 30] = 0xff
+    step_electricity(mut c, mut t, mut f, mut s, 0, 3)
+    assert f[HDR_ARCS_FIRED] == 15 && f[HDR_SND_ELECTRIC] == 15
+    assert s[10 * W + 6] == 0 && t[10 * W + 6] == AMBIENT_TEMP
+    assert (s[10 * W + 30] & 255) == 255 && (s[10 * W + 30] >> 16) == 255
+}

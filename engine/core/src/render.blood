@@ -1,0 +1,279 @@
+namespace alchemy_core
+
+// Linear dK samples, 800..8000 K. RGB is additive radiance, A is bloom.
+// Red rolls off above white while green and blue keep luminance increasing.
+priv const INCANDESCENCE: [u32; 64] = [
+    0x50000126, 0x5d00043f, 0x69000859, 0x76000b72, 0x8b01148b, 0x9f011ea4, 0xb40227bd, 0xb80333c7,
+    0xbc0440d0, 0xc0054cda, 0xc40658e4, 0xc60960e6, 0xc80c69e8, 0xca0f71ea, 0xcc127aec, 0xcd1582ee,
+    0xcf188af0, 0xd11b93f2, 0xd31e9bf4, 0xd4249ff4, 0xd52aa3f5, 0xd630a7f6, 0xd836abf6, 0xd93caff6,
+    0xda42b4f7, 0xdb48b8f8, 0xdc4ebcf8, 0xde54c0f8, 0xdf5ac4f9, 0xe060c8fa, 0xe166ccfa, 0xe26bcefa,
+    0xe370cffa, 0xe476d0fa, 0xe57bd2fa, 0xe680d4fa, 0xe785d5fa, 0xe88ad6fa, 0xe990d8fa, 0xea95dafb,
+    0xeb9adbfb, 0xec9fdcfb, 0xeda4defb, 0xeea9e0fb, 0xefafe1fb, 0xf0b4e2fb, 0xf1b9e4fb, 0xf2bde5f9,
+    0xf3c1e6f8, 0xf3c5e7f6, 0xf4c9e8f4, 0xf5cee9f2, 0xf6d2eaf1, 0xf7d6ebef, 0xf8daeced, 0xf8deeeec,
+    0xf9e2efea, 0xfae6f0e8, 0xfbeaf1e7, 0xfceff2e5, 0xfdf3f3e3, 0xfdf7f4e1, 0xfefbf5e0, 0xfffff6de,
+]
+
+// Inferno-inspired false colour. More indices near ambient for low heat gradients.
+priv const INFRARED: [u32; 256] = [
+    0x004b0f0e, 0x004b0f0f, 0x004b1010, 0x004b1011, 0x004b1112, 0x004b1113, 0x004b1214, 0x004b1215,
+    0x004b1316, 0x004b1317, 0x004b1418, 0x004c1419, 0x004c141a, 0x004c151b, 0x004c151c, 0x004c161d,
+    0x004c161e, 0x004c171f, 0x004c1720, 0x004c1821, 0x004c1822, 0x004c1923, 0x004c1924, 0x004b1924,
+    0x004a1a25, 0x00491a26, 0x00481a26, 0x00481b26, 0x00471b27, 0x00461b28, 0x00451c28, 0x00441c28,
+    0x00431c29, 0x00421d2a, 0x00411d2a, 0x00401e2a, 0x00401e2b, 0x003f1e2c, 0x003e1f2c, 0x003d1f2c,
+    0x003c1f2d, 0x003b202e, 0x003a202e, 0x0039202e, 0x0039212f, 0x00382130, 0x00372130, 0x00362230,
+    0x00352231, 0x00362233, 0x00372235, 0x00382137, 0x003a2139, 0x003b213b, 0x003c203e, 0x003d2040,
+    0x003e2042, 0x003f2044, 0x00402046, 0x00411f48, 0x00421f4a, 0x00441f4c, 0x00451e4e, 0x00461e50,
+    0x00471e52, 0x00481e54, 0x00491e56, 0x004a1d59, 0x004c1d5b, 0x004d1d5d, 0x004e1c5f, 0x004f1c61,
+    0x00501c63, 0x004f1c65, 0x004f1d68, 0x004e1d6a, 0x004e1d6c, 0x004d1e6f, 0x004d1e71, 0x004c1e73,
+    0x004c1e76, 0x004b1f78, 0x004a1f7a, 0x004a1f7c, 0x0049207f, 0x00492081, 0x00482083, 0x00482186,
+    0x00472188, 0x0046218a, 0x0046228d, 0x0045228f, 0x00452291, 0x00442394, 0x00442396, 0x00432398,
+    0x0042249a, 0x0042249d, 0x0041249f, 0x004124a1, 0x004025a4, 0x004025a6, 0x003f25a8, 0x003f26ab,
+    0x003e26ad, 0x003d27af, 0x003c28b0, 0x003b29b2, 0x003a2ab3, 0x00392bb5, 0x00392cb6, 0x00382db8,
+    0x00372eb9, 0x00362fbb, 0x003530bc, 0x003431be, 0x003332c0, 0x003233c1, 0x003134c3, 0x003035c4,
+    0x003037c6, 0x002f38c7, 0x002e39c9, 0x002d3aca, 0x002c3bcc, 0x002b3cce, 0x002a3dcf, 0x00293ed1,
+    0x00283fd2, 0x002740d4, 0x002741d5, 0x002642d7, 0x002543d8, 0x002444da, 0x002345db, 0x002246dd,
+    0x002248de, 0x00224ade, 0x00224cdf, 0x00224ee0, 0x002150e1, 0x002152e1, 0x002153e2, 0x002155e3,
+    0x002157e3, 0x002159e4, 0x00215be5, 0x00215de5, 0x00205fe6, 0x002061e7, 0x002063e8, 0x002065e8,
+    0x002067e9, 0x002069ea, 0x00206bea, 0x00206deb, 0x001f6eec, 0x001f70ed, 0x001f72ed, 0x001f74ee,
+    0x001f76ef, 0x001f78ef, 0x001f7af0, 0x001f7cf1, 0x001e7ef2, 0x001e80f2, 0x001e82f3, 0x001e84f4,
+    0x001e86f4, 0x001e88f5, 0x001e89f6, 0x001e8bf6, 0x001d8df7, 0x001d8ff8, 0x001d91f9, 0x001d93f9,
+    0x001d95fa, 0x001e97fa, 0x001f98fa, 0x00219afa, 0x00229cfa, 0x00239dfa, 0x00249ffa, 0x0025a1fa,
+    0x0027a2fa, 0x0028a4fb, 0x0029a6fb, 0x002aa7fb, 0x002ba9fb, 0x002dabfb, 0x002eacfb, 0x002faefb,
+    0x0030b0fb, 0x0032b2fb, 0x0033b3fb, 0x0034b5fb, 0x0035b7fb, 0x0036b8fb, 0x0038bafb, 0x0039bcfb,
+    0x003abdfb, 0x003bbffb, 0x003cc1fc, 0x003ec2fc, 0x003fc4fc, 0x0040c6fc, 0x0041c7fc, 0x0042c9fc,
+    0x0044cbfc, 0x0045ccfc, 0x0046cefc, 0x0049cffc, 0x004bd1fc, 0x004ed2fc, 0x0050d3fc, 0x0053d4fc,
+    0x0056d6fc, 0x0058d7fb, 0x005bd8fb, 0x005ed9fb, 0x0060dbfb, 0x0063dcfb, 0x0065ddfb, 0x0068defb,
+    0x006be0fb, 0x006de1fb, 0x0070e2fb, 0x0072e4fb, 0x0075e5fb, 0x0078e6fb, 0x007ae7fa, 0x007de9fa,
+    0x0080eafa, 0x0082ebfa, 0x0085ecfa, 0x0087eefa, 0x008aeffa, 0x008ef0fa, 0x0092f0fb, 0x0096f1fb,
+    0x009bf2fb, 0x009ff2fb, 0x00a3f3fc, 0x00a7f3fc, 0x00abf4fc, 0x00aff5fc, 0x00b4f5fd, 0x00b8f6fd,
+    0x00bcf7fd, 0x00c0f7fd, 0x00c4f8fe, 0x00c8f8fe, 0x00cdf9fe, 0x00d1fafe, 0x00d5faff, 0x00d9fbff,
+]
+
+@inline
+priv fn display_byte(v: i32) -> u32 { std.num.clamp(v, 0, 255).to_u32() }
+
+@inline
+priv fn pixel(r: i32, g: i32, b: i32, emission: i32) -> u32 {
+    display_byte(r) | (display_byte(g) << 8) | (display_byte(b) << 16) | (display_byte(emission) << 24)
+}
+
+@inline
+priv fn red(p: u32) -> i32 { (p & 255).to_i32() }
+@inline
+priv fn green(p: u32) -> i32 { ((p >> 8) & 255).to_i32() }
+@inline
+priv fn blue(p: u32) -> i32 { ((p >> 16) & 255).to_i32() }
+
+priv fn blackbody(t: i32) -> u32 {
+    if t <= 7500 { return 0 }
+    let index = (std.num.clamp(t, 8000, MAX_TEMP) - 8000) * 63 + 36000
+    INCANDESCENCE[(index / 72000).to_u64()]
+}
+
+// Reinterpret four packed words via a fixed byte block. Neither colour overflow
+// nor a saturated blue lane can carry into the next channel or emission mask.
+@inline
+priv fn composite(base: [u32; 4], rays: [u32; 4], mut dst: [u32], at: u64) {
+    let bytes: [u8; 16] = [0; 16]
+    std.simd.u32x4.store(std.simd.u32x4.from_array(base), mut bytes, 0)
+    let surface = std.simd.u8x16.load(bytes, 0)
+    std.simd.u32x4.store(std.simd.u32x4.from_array(rays), mut bytes, 0)
+    let lit = std.simd.u8x16.sat_add(surface, std.simd.u8x16.load(bytes, 0))
+    std.simd.u8x16.store(lit, mut bytes, 0)
+    std.simd.u32x4.store_slice(std.simd.u32x4.load(bytes, 0), mut dst, at)
+}
+
+// Bilinear interpolation with replicated last row and column. Inputs are
+// bounded at the arena boundary, including for externally supplied snapshots.
+@inline
+priv fn sample_field(f: [i32], plane: u64, x: u64, y: u64) -> i32 {
+    let col = x / COARSE
+    let row = y / COARSE
+    let i = plane + row * CW + col
+    let dx: u64 = if col + 1 < CW { 1 } else { 0 }
+    let dy: u64 = if row + 1 < CH { CW } else { 0 }
+    let u = (x % COARSE).to_i32()
+    let v = (y % COARSE).to_i32()
+    let top = std.num.clamp(f[i], -8192, 8191) * (4 - u) + std.num.clamp(f[i + dx], -8192, 8191) * u
+    let bottom = std.num.clamp(f[i + dy], -8192, 8191) * (4 - u) + std.num.clamp(f[i + dy + dx], -8192, 8191) * u
+    (top * (4 - v) + bottom * v + 8) >> 4
+}
+
+priv fn irradiance(f: [i32], x: u64, y: u64) -> u32 {
+    pixel(sample_field(f, OFF_LIGHT_R, x, y) >> 4, sample_field(f, OFF_LIGHT_G, x, y) >> 4, sample_field(f, OFF_LIGHT_B, x, y) >> 4, 0)
+}
+
+priv fn silhouette(c: [u8], i: u64, m: u8) -> bool {
+    i < W || i >= N - W || i % W == 0 || i % W == W - 1 ||
+        get_mat(c, i - 1) != m || get_mat(c, i + 1) != m || get_mat(c, i - W) != m || get_mat(c, i + W) != m
+}
+
+priv fn pulse(tick: i32, phase: i32) -> i32 {
+    let t = ((tick & 127) + phase) & 127
+    if t < 64 { t } else { 127 - t }
+}
+
+priv fn natural_pixel(c: [u8], i: u64, m: u8, t: i32, light: u32, tick: i32, bg: u32) -> u32 {
+    if m == MAT_AIR || m > MAT_DRAIN {
+        return pixel(red(bg) + red(light) / 8, green(bg) + green(light) / 8, blue(bg) + blue(light) / 8, 0)
+    }
+    let base = mat_rgb_abgr(m)
+    let flags = get_flags(c, i)
+    let grain = ((flags & GRAIN_MASK) >> 4).to_i32() - 8
+    let r = red(base) + grain + red(light) / 6
+    let g = green(base) + grain + green(light) / 6
+    let b = blue(base) + grain + blue(light) / 6
+    let a = mat_emissive(m).to_i32()
+    let wave = pulse(tick, (i % W).to_i32() * 5 + (i / W).to_i32() * 7)
+    if mat_state(m) == STATE_LIQUID || (m >= MAT_GLASS && m <= MAT_DIAMOND) {
+        let glint = wave / 4 - 8
+        r += glint + red(light) / 4
+        g += glint + green(light) / 4
+        b += glint + blue(light) / 4
+        if red(light) + green(light) + blue(light) > 340 && wave > 48 {
+            a = std.num.max(a, if m == MAT_PRISM { 195 } else { 108 })
+        }
+    }
+    if m == MAT_FIREFLY || m == MAT_PHOSPHOR {
+        let p = pulse(tick, get_variant(c, i).to_i32() + grain * 3)
+        a = 85 + p
+        r += p / 2
+        g += p
+        b += p / 4
+    }
+    if (flags & FLAG_BURNING) != 0 {
+        r += 90
+        g += 38
+        a = std.num.max(a, 210)
+    }
+    let q = get_charge(c, i)
+    if (q > 30 || q < -30) && is_conductor(m) {
+        g += wave
+        b += 40 + wave
+        a = std.num.max(a, 90 + wave / 2)
+    }
+    if t > 7500 {
+        let hot = blackbody(t)
+        // Fade reflected light as emission dominates, preserving blue-white highlights.
+        let reflect = 255 - (hot >> 24).to_i32()
+        r = red(hot) + r * reflect / 255
+        g = green(hot) + g * reflect / 255
+        b = blue(hot) + b * reflect / 255
+        a = std.num.max(a, (hot >> 24).to_i32())
+    }
+    pixel(r, g, b, a)
+}
+
+priv fn thermal_pixel(c: [u8], temps: [i32], i: u64, m: u8, t: i32) -> u32 {
+    let k = std.num.clamp(t, 700, 35000)
+    let index = if k <= 2950 { (k - 700) * 48 / 2250 }
+        else if k <= 6000 { 48 + (k - 2950) * 56 / 3050 }
+        else if k <= 14000 { 104 + (k - 6000) * 72 / 8000 }
+        else { 176 + (k - 14000) * 79 / 21000 }
+    let p = INFRARED[index.to_u64()]
+    let detail: i32 = if m != MAT_AIR && silhouette(c, i, m) { 10 } else { 0 }
+    // Only mark the warm side of a crossing, never a flat band of uniform heat.
+    let level = k / 1000 * 1000
+    if (i >= W && get_temp(temps, i - W) < level) || (i % W != 0 && get_temp(temps, i - 1) < level) { detail += 15 }
+    pixel(red(p) + detail, green(p) + detail, blue(p) + detail, 0)
+}
+
+priv fn flow_pixel(c: [u8], f: [i32], i: u64, x: u64, y: u64, tick: i32) -> u32 {
+    let pressure = sample_field(f, OFF_PRESSURE, x, y)
+    let vx = sample_field(f, OFF_VEL_FX, x, y) + 8 * get_vx(c, i)
+    let vy = sample_field(f, OFF_VEL_FY, x, y) + 8 * get_vy(c, i)
+    let speed = std.num.max(vx, -vx) + std.num.max(vy, -vy)
+    let detail: i32 = if get_mat(c, i) == MAT_AIR { 0 } else { 11 }
+    if speed > 0 {
+        // Cross product places streamlines; dot product advects dashes along them.
+        let cross = (x.to_i32() * vy - y.to_i32() * vx) / speed
+        let along = (x.to_i32() * vx + y.to_i32() * vy) / speed
+        detail += std.num.min(speed / 32, 15)
+        if (cross & 7) == 0 && ((along - tick) & 15) < 9 { detail += 30 + std.num.min(speed / 8, 50) }
+    }
+    let d = std.num.max(pressure, -pressure)
+    let gain = d * 288 / (d + 1024)
+    if pressure < 0 { return pixel(39 + detail - gain / 10, 52 + detail + gain / 2, 62 + detail + gain * 3 / 5, 0) }
+    pixel(39 + detail + gain * 4 / 5, 52 + detail + gain / 2, 62 + detail + gain / 8, 0)
+}
+
+priv fn optics_pixel(c: [u8], i: u64, m: u8, light: u32) -> u32 {
+    let base: u32 = if m == MAT_AIR { 0x000c0b08 } else { 0x001d1913 }
+    if m >= MAT_GLASS && m <= MAT_LIGHT_PIPE {
+        base = if silhouette(c, i, m) { 0x00e7d69d } else { 0x004a3923 }
+        if m == MAT_LASER { base = 0xdc4860ff }
+        if m == MAT_PHOSPHOR { base = 0x8c90e8a8 }
+    }
+    let a = (base >> 24).to_i32()
+    if red(light) + green(light) + blue(light) > 300 { a = std.num.max(a, 115) }
+    pixel(red(base) + red(light), green(base) + green(light), blue(base) + blue(light), a)
+}
+
+priv fn electric_pixel(c: [u8], i: u64, m: u8, t: i32) -> u32 {
+    if m == MAT_LIGHTNING || m == MAT_PLASMA || m == MAT_SPARK { return 0xfffffad4 }
+    let q = get_charge(c, i)
+    let metal = mat_conductance(m).to_i32()
+    let floor: i32 = if m == MAT_AIR { 15 } else { 23 + metal / 5 }
+    // Temperature and charge approximate Joule heating without a current plane.
+    if metal > 0 && (q > 32 || q < -32) && t > 4500 { return pixel(255, 88 + t / 300, 29, 195) }
+    if q < 0 { return pixel(floor, floor + 14 - q / 2, floor + 6 - q * 2, 0) }
+    pixel(floor + 2 * q, floor + 14 + q * 3 / 2, floor + 6 + std.num.max(0, q - 95) * 6, 0)
+}
+
+priv fn ecology_pixel(c: [u8], temps: [i32], f: [i32], i: u64, m: u8, x: u64, y: u64, tick: i32) -> u32 {
+    let oxygen = std.num.clamp(sample_field(f, OFF_O2, x, y), 0, 255)
+    if m == MAT_AIR { return pixel(11, 23 + oxygen / 16, 21 + oxygen / 24, 0) }
+    let p = mat_rgb_abgr(m)
+    if !is_living(m) {
+        let luma = (red(p) + 2 * green(p) + blue(p)) / 14
+        if m == MAT_WATER || m == MAT_BRINE { return pixel(22, 64, 77, 0) }
+        return pixel(luma + 12, luma + 17, luma + 14, 0)
+    }
+    let light = irradiance(f, x, y)
+    let moisture = std.num.clamp(get_store(temps, i), 0, 255)
+    let vitality = 128 + moisture / 3 + oxygen / 4 + (red(light) + green(light) + blue(light)) / 10 + get_life(c, i).to_i32() / 5
+    let chlorophyll: i32 = if m >= MAT_STEM && m <= MAT_ALGAE { 45 } else { 0 }
+    let a: i32 = if m == MAT_FIREFLY { 85 + pulse(tick, get_variant(c, i).to_i32()) } else { 0 }
+    pixel(red(p) * vitality / 200 + a / 3, (green(p) + chlorophyll) * vitality / 200 + a / 2, blue(p) * vitality / 210, a)
+}
+
+/// Four adjacent pixels share a coarse block. Inputs stay read-only; an invalid
+/// arena or lens returns zero before touching the destination. A is bloom, not opacity.
+pub fn render_frame(cells_u8: [u8], cells_i32: [i32], fields_i32: [i32], scratch_i32: [i32], mut rgba: [u32], lens: u32, dark_mode: u32) -> u32 {
+    if lens > 5 || rgba.len() != RGBA_LEN || !buffers_valid(cells_u8, cells_i32, fields_i32, scratch_i32) { return 0 }
+    let tick = fields_i32[HDR_TICK] & 127
+    let base: [u32; 4] = [0; 4]
+    let rays: [u32; 4] = [0; 4]
+    for y in 0..H {
+        let depth = (y / 64).to_i32()
+        let bg = if dark_mode == 0 { pixel(24 - depth, 30 - depth, 30 - depth, 0) }
+            else { pixel(18 - depth, 23 - depth, 25 - depth, 0) }
+        for block in 0..CW {
+            let start = y * W + block * 4
+            for lane in 0..4u64 {
+                let i = start + lane
+                let x = block * 4 + lane
+                let m = get_mat(cells_u8, i)
+                let t = get_temp(cells_i32, i)
+                base[lane] = match lens {
+                    0 => natural_pixel(cells_u8, i, m, t, irradiance(fields_i32, x, y), tick, bg),
+                    1 => thermal_pixel(cells_u8, cells_i32, i, m, t),
+                    2 => flow_pixel(cells_u8, fields_i32, i, x, y, tick),
+                    3 => optics_pixel(cells_u8, i, m, irradiance(fields_i32, x, y)),
+                    4 => electric_pixel(cells_u8, i, m, t),
+                    _ => ecology_pixel(cells_u8, cells_i32, fields_i32, i, m, x, y, tick),
+                }
+                if lens == 0 || lens == 3 || lens == 4 {
+                    let beam = scratch_i32[OFF_OPT_OVERLAY + i].to_u32() & 0x00ffffff
+                    rays[lane] = if beam == 0 { 0 } else if lens == 4 {
+                        // Arc trails are blue-white; suppress monochromatic laser rays.
+                        if blue(beam) > red(beam) && green(beam) > 0 { 0xfffcefae } else { 0 }
+                    } else { beam | 0xe6000000 }
+                }
+            }
+            if lens == 0 || lens == 3 || lens == 4 { composite(base, rays, mut rgba, start) }
+            else { std.simd.u32x4.store_slice(std.simd.u32x4.from_array(base), mut rgba, start) }
+        }
+    }
+    1
+}

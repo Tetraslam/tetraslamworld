@@ -1,0 +1,89 @@
+namespace alchemy_core
+
+@budget(max_heap_allocs: 0)
+priv fn budget_render(c: [u8], t: [i32], f: [i32], s: [i32], mut rgba: [u32], lens: u32) -> u32 {
+    render_frame(c, t, f, s, mut rgba, lens, 1)
+}
+
+test "six distinct deterministic full frames, zero heap and selective bloom" {
+    let cv = Vec.zeroed_u8(CELLS_U8_LEN)
+    let tv = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let av = Vec.filled(RGBA_LEN, 0u32)
+    let bv = Vec.filled(RGBA_LEN, 0u32)
+    let c = cv.view_of_mut()
+    let t = tv.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+    let a = av.view_of_mut()
+    let b = bv.view_of_mut()
+    clear_world(mut c, mut t, mut f, mut s, 42)
+    for i in 1..121u64 { set_mat(mut c, i, i.to_u8()) }
+    set_temp(mut t, MAT_TUNGSTEN.to_u64(), 18000)
+    set_charge(mut c, MAT_COPPER.to_u64(), 81)
+    set_vel(mut c, MAT_WATER.to_u64(), -3, 2)
+    f[OFF_PRESSURE + 2] = -3020
+    f[OFF_LIGHT_G + 10] = 2304
+    s[OFF_OPT_OVERLAY + N - 1] = 0x00ff01ff
+    let signatures: [u32; 6] = [0; 6]
+    for lens in 0..6u64 {
+        std.slice.fill(mut a, 0)
+        std.slice.fill(mut b, 0xffffffff)
+        assert budget_render(c, t, f, s, mut a, lens.to_u32()) == 1
+        assert budget_render(c, t, f, s, mut b, lens.to_u32()) == 1
+        for i in 0..N { assert a[i] == b[i] }
+        assert (a[0] & 0xffffff) != 0
+        assert a[0] != a[MAT_STONE.to_u64()]
+        for prior in 0..lens { assert a[0] != signatures[prior] }
+        signatures[lens] = a[0]
+        if lens == 0 {
+            assert a[0] == 0x00191712
+            assert a[MAT_STONE.to_u64()] >> 24 == 0
+            assert a[MAT_FIRE.to_u64()] >> 24 > 150
+            assert a[MAT_LASER.to_u64()] >> 24 > 150
+            assert a[MAT_TUNGSTEN.to_u64()] >> 24 > 150
+            assert a[MAT_FIREFLY.to_u64()] >> 24 >= 80
+            assert a[MAT_PHOSPHOR.to_u64()] >> 24 <= 150
+            assert a[N - 1] == 0xe6ff14ff
+        }
+        if lens == 3 { assert a[N - 1] == 0xe6ff0cff }
+    }
+    assert render_frame(c, t, f, s, mut a, 0, 0) == 1
+    assert a[0] != signatures[0] && a[0] == 0x001e1e18
+    assert render_frame(c, t, f, s, mut a, 6, 1) == 0
+    assert render_frame(c, t, f, s, mut a[..N - 1], 0, 1) == 0
+    assert render_frame(c, t, f, s[..N], mut a, 0, 1) == 0
+    assert a[0] == 0x001e1e18
+}
+
+test "blackbody luminance and emission increase from 800 to 8000 K" {
+    let previous: i32 = 0
+    let emission: u32 = 0
+    for j in 0..64u64 {
+        let p = blackbody(8000 + (j.to_i32() * 72000 + 31) / 63)
+        let luminance = red(p) * 54 + green(p) * 183 + blue(p) * 19
+        assert luminance > previous && (p >> 24) >= emission
+        previous = luminance
+        emission = p >> 24
+    }
+    assert blackbody(7500) == 0 && emission == 255
+}
+
+test "SIMD beam addition saturates individual bytes without cross-lane carry" {
+    let result: [u32; 4] = [0; 4]
+    composite([0x001020f0, 0x80ff8040, 0x0000ffff, 0xff123456], [0xe6000020, 0xe6018000, 0xe6000101, 0], mut result, 0)
+    assert result[0] == 0xe61020ff && result[1] == 0xffffff40
+    assert result[2] == 0xe600ffff && result[3] == 0xff123456
+}
+
+test "coarse irradiance interpolates without wrapping at vessel walls" {
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let f = fv.view_of_mut()
+    f[OFF_LIGHT_R + 1] = 2048
+    f[OFF_LIGHT_R + CW] = 1024
+    f[OFF_LIGHT_R + CN - 1] = 4095
+    assert red(irradiance(f, 2, 2)) == 48
+    assert red(irradiance(f, W - 1, 0)) == 0
+    assert irradiance(f, W - 1, H - 1) == 255
+}

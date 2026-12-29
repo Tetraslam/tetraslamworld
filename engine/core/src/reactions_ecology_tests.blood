@@ -1,0 +1,984 @@
+namespace alchemy_core
+
+@budget(max_heap_allocs: 0)
+priv fn rx_budget_steps(mut u: [u8], mut t: [i32], mut f: [i32]) -> i32 {
+    step_reactions(mut u, mut t, mut f, 0, 71)
+    step_ecology(mut u, mut t, mut f, 0, 71)
+    f[HDR_REACTIONS_TICK]
+}
+
+test "reaction and ecology commits use zero heap and wake across a chunk seam" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    place_cell(mut u, mut t, mut f, 15, 1, MAT_LAVA, 0, 15500)
+    place_cell(mut u, mut t, mut f, 16, 1, MAT_WATER, 0, 2950)
+    place_cell(mut u, mut t, mut f, 15, 2, MAT_WATER, 0, 2950)
+    place_cell(mut u, mut t, mut f, 0, 0, MAT_MOSS, 0, 5000)
+    place_cell(mut u, mut t, mut f, 4, 4, MAT_NITROGLYCERIN, 0, 5000)
+    place_cell(mut u, mut t, mut f, 9, 9, MAT_SEED, 0, 2950)
+    place_cell(mut u, mut t, mut f, 9, 10, MAT_MUD, 0, 2950)
+    place_cell(mut u, mut t, mut f, 4, 12, MAT_ACID, 0, 2950)
+    place_cell(mut u, mut t, mut f, 5, 12, MAT_IRON, 0, 2950)
+    std.slice.fill(mut f[OFF_CHUNK_NEXT..OFF_PRESSURE], 0)
+    assert rx_budget_steps(mut u, mut t, mut f) == 5
+    assert u[9 * W + 9] == MAT_ROOT && u[8 * W + 9] == MAT_STEM
+    assert u[12 * W + 5] == MAT_SLURRY && f[HDR_SND_EXPLOSION] == 1
+    assert u[0] == MAT_ASH && u[W + 15] == MAT_OBSIDIAN
+    assert u[W + 16] == MAT_STEAM && u[2 * W + 15] == MAT_WATER
+    assert f[OFF_CHUNK_NEXT + 1] == 1 && f[HDR_SND_STEAM] > 0
+    assert !rx_free(u, W + 15) && !rx_free(u, W + 16)
+}
+
+test "finite transmutation strictly decreases closed packet potential then halts" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    let center = 5 * W + 5
+    place_cell(mut u, mut t, mut f, 5, 5, MAT_PHILOSOPHERS_STONE, 0, 2950)
+    t[OFF_STORE + center] = 3
+    for d in 0u64..4 {
+        let j = rx_near(center, d)
+        place_cell(mut u, mut t, mut f, j % W, j / W, MAT_LEAD, 0, 2950)
+    }
+    let previous: i64 = 0
+    for tick in 0u64..10 {
+        let energy: i64 = 0
+        let mass: i32 = 0
+        let gold: u64 = 0
+        for d in 0u64..5 {
+            let j = if d == 4 { center } else { rx_near(center, d) }
+            energy += t[OFF_ENTHALPY + j].to_i64() + t[OFF_STORE + j].to_i64()
+            mass += u[OFF_MASS + j].to_i32()
+            if u[j] == MAT_GOLD { gold += 1 }
+            u[OFF_FLAGS + j] = u[OFF_FLAGS + j] & GRAIN_MASK
+        }
+        assert mass == 120 && gold == std.num.min(tick, 3u64)
+        if tick > 0 && tick <= 3 { assert energy < previous }
+        if tick > 3 { assert energy == previous && u[center] == MAT_STONE }
+        previous = energy
+        step_reactions(mut u, mut t, mut f, tick, 9)
+        assert f[HDR_REACTIONS_TICK] == (if tick < 3 { 1 } else { 0 })
+    }
+}
+
+test "pressure from a new blast is only eligible next tick" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, 0, 0, MAT_NITROGLYCERIN, 0, 2950)
+    place_cell(mut u, mut t, mut f, 3, 3, MAT_NITROGLYCERIN, 0, 2950)
+    set_vel(mut u, 0, 0, -25)
+    step_reactions(mut u, mut t, mut f, 0, 0)
+    assert f[OFF_PRESSURE] >= 96 && u[0] != MAT_NITROGLYCERIN
+    assert u[3 * W + 3] == MAT_NITROGLYCERIN
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 1, 0)
+    assert u[3 * W + 3] != MAT_NITROGLYCERIN
+}
+
+test "bounded neighbors and malformed buffers are inert" {
+    let u: [u8; 1] = [MAT_SEED]
+    let t: [i32; 1] = [3120]
+    let f: [i32; 1] = [111]
+    step_reactions(mut u, mut t, mut f, 0, 0)
+    step_ecology(mut u, mut t, mut f, 0, 0)
+    assert u[0] == MAT_SEED && t[0] == 3120 && f[0] == 111
+    assert rx_near(0, 0) == N && rx_near(0, 3) == N
+    assert rx_near(W - 1, 1) == N && rx_near(W, 3) == N
+    assert rx_near(N - 1, 2) == N && rx_near(N - 1, 1) == N
+    assert rx_near(N - 1, 0) == N - 1 - W
+    assert rx_block(N - 1) == CN - 1
+}
+
+test "staggered organisms retain sleeping chunks until their turn" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, CHUNK, 0, MAT_VINE, 0, 5100)
+    std.slice.fill(mut f[OFF_CHUNK_NEXT..OFF_PRESSURE], 0)
+    for tick in 0u64..3 {
+        step_ecology(mut u, mut t, mut f, tick, 71)
+        assert u[CHUNK] == MAT_VINE && f[HDR_SND_BIO] == 0
+        assert advance_chunk_masks(mut f) == 1
+    }
+    step_ecology(mut u, mut t, mut f, 3, 71)
+    assert u[CHUNK] == MAT_ASH && f[HDR_SND_BIO] == 1
+}
+
+test "cryogenic contacts work in either orientation and retain frozen oil and mercury identity" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    let inputs: [u8; 4] = [MAT_WATER, MAT_MERCURY, MAT_OIL, MAT_LAVA]
+    let outputs: [u8; 4] = [MAT_ICE, MAT_MERCURY, MAT_OIL, MAT_OBSIDIAN]
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    for k in 0u64..8 {
+        let x = k * 4
+        place_cell(mut u, mut t, mut f, x + (k & 1), 0, inputs[k / 2], 0, 0)
+        place_cell(mut u, mut t, mut f, x + 1 - (k & 1), 0, MAT_LIQUID_NITROGEN, 0, 700)
+    }
+    step_reactions(mut u, mut t, mut f, 12, 7)
+    for k in 0u64..8 {
+        let i = k * 4 + (k & 1)
+        assert u[i] == outputs[k / 2] && u[i ^ 1] == MAT_NITROGEN
+        if u[i] == MAT_MERCURY { assert t[i] < 2340 }
+        if u[i] == MAT_OIL { assert t[i] < 2450 }
+    }
+}
+
+test "kiln transformations and glass hysteresis retain packet mass" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, 0, 0, MAT_SAND, 0, 18000)
+    place_cell(mut u, mut t, mut f, 4, 0, MAT_CLAY, 0, 10500)
+    place_cell(mut u, mut t, mut f, 8, 0, MAT_RESIN, 0, 5900)
+    place_cell(mut u, mut t, mut f, 12, 0, MAT_SUGAR, 0, 5100)
+    step_reactions(mut u, mut t, mut f, 0, 12)
+    assert u[0] == MAT_MOLTEN_GLASS && u[4] == MAT_BRICK
+    assert u[8] == MAT_RUBBER && u[12] == MAT_CHAR
+    assert f[HDR_SND_GLASS] > 0 && compute_total_mass(u) == 96
+    clear_step_flags(mut u)
+    t[0] = 16000
+    step_reactions(mut u, mut t, mut f, 1, 12)
+    assert u[0] == MAT_GLASS && u[OFF_MASS] == STD_MASS
+}
+
+test "coarse oxygen is finite and dark combustion cannot self prime" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, 1, 0, MAT_OIL, 0, 7000)
+    step_reactions(mut u, mut t, mut f, 0, 8)
+    assert u[1] == MAT_OIL && f[OFF_O2] == 0
+    clear_step_flags(mut u)
+    f[OFF_O2] = 80
+    step_reactions(mut u, mut t, mut f, 1, 8)
+    assert f[OFF_O2] >= 0 && f[OFF_O2] < 80 && f[HDR_SND_FIRE] > 0
+}
+
+test "amalgam recovery releases only the paid solute" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, 0, 0, MAT_MERCURY, 0, 2950)
+    place_cell(mut u, mut t, mut f, 1, 0, MAT_TIN, 0, 2950)
+    t[OFF_STORE] = 3
+    step_reactions(mut u, mut t, mut f, 0, 9)
+    assert u[OFF_VARIANT] == MAT_TIN && u[OFF_MASS] == 32
+    assert t[OFF_STORE] == 0 && u[OFF_MASS + 1] == 16
+    clear_step_flags(mut u)
+    t[0] = 4000
+    step_reactions(mut u, mut t, mut f, 1, 9)
+    assert u[OFF_VARIANT] == 0 && u[OFF_MASS] == 24
+    assert u[W] == MAT_TIN && u[OFF_MASS + W] == 8
+    clear_step_flags(mut u)
+    t[0] = 2950
+    step_reactions(mut u, mut t, mut f, 2, 9)
+    assert f[HDR_REACTIONS_TICK] == 0 && compute_total_mass(u) == 48
+}
+
+test "a cold vapor condenses once and remains stable in the dead band" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, 0, 0, MAT_ACID_VAPOR, 0, 3859)
+    place_cell(mut u, mut t, mut f, 3, 0, MAT_ACID, 0, 3901)
+    step_reactions(mut u, mut t, mut f, 0, 0)
+    assert u[0] == MAT_ACID && u[3] == MAT_ACID_VAPOR
+    assert f[HDR_SND_ACID] == 2
+    clear_step_flags(mut u)
+    t[0] = 3900
+    t[3] = 3860
+    step_reactions(mut u, mut t, mut f, 1, 0)
+    assert u[0] == MAT_ACID && u[3] == MAT_ACID_VAPOR
+    assert f[HDR_REACTIONS_TICK] == 0
+}
+
+test "preclaimed cells block chemistry and ecology through the entire tick" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, 1, 1, MAT_LAVA, 0, 15500)
+    place_cell(mut u, mut t, mut f, 1, 2, MAT_WATER, 0, 2950)
+    place_cell(mut u, mut t, mut f, 3, 3, MAT_FIREFLY, 0, 4900)
+    set_flags(mut u, W * 2 + 1, FLAG_REACTED)
+    set_flags(mut u, W * 3 + 3, FLAG_REACTED)
+    step_reactions(mut u, mut t, mut f, 0, 1)
+    step_ecology(mut u, mut t, mut f, 0, 1)
+    assert f[HDR_REACTIONS_TICK] == 0
+    assert u[W + 1] == MAT_LAVA && u[W * 2 + 1] == MAT_WATER
+    assert u[W * 3 + 3] == MAT_FIREFLY
+}
+
+test "blocked brine retains solute and water until a vent opens" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, 0, 0, MAT_BRINE, 0, 4000)
+    place_cell(mut u, mut t, mut f, 1, 0, MAT_WALL, 0, 2950)
+    place_cell(mut u, mut t, mut f, 0, 1, MAT_WALL, 0, 2950)
+    step_reactions(mut u, mut t, mut f, 0, 71)
+    assert u[0] == MAT_BRINE && u[OFF_MASS] == 24
+    place_cell(mut u, mut t, mut f, 1, 0, MAT_AIR, 0, 2950)
+    step_reactions(mut u, mut t, mut f, 1, 71)
+    assert u[0] == MAT_SALT && u[1] == MAT_STEAM
+    assert u[OFF_MASS] == 6 && u[OFF_MASS + 1] == 18
+}
+
+test "firework rises then bursts into multiple spark colors at the apex" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_GRAVITY_Y] = 1
+    place_cell(mut u, mut t, mut f, 7, 13, MAT_FIREWORK, 0, 6000)
+    step_reactions(mut u, mut t, mut f, 0, 6)
+    assert get_vy(u, 13 * W + 7) < 0 && f[HDR_SND_EXPLOSION] == 0
+    for tick in 1u64..5 {
+        clear_step_flags(mut u)
+        step_reactions(mut u, mut t, mut f, tick, 6)
+    }
+    assert f[HDR_SND_EXPLOSION] == 1 && u[3 * W + 7] == MAT_SMOKE
+    let colors: u32 = 0
+    for y in 2u64..5 {
+        for x in 6u64..9 {
+            let i = y * W + x
+            if u[i] == MAT_SPARK { colors = colors | (1u32 << u[OFF_VARIANT + i].to_u32()) }
+        }
+    }
+    assert colors == 7 && compute_total_mass(u) == 24
+}
+
+test "flash powder and a sealed gunpowder packet react without an air slot" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, 0, 0, MAT_GUNPOWDER, 0, 6000)
+    place_cell(mut u, mut t, mut f, 1, 0, MAT_WALL, 0, 2950)
+    place_cell(mut u, mut t, mut f, 0, 1, MAT_WALL, 0, 2950)
+    place_cell(mut u, mut t, mut f, 10, 0, MAT_FLASH_POWDER, 0, 4500)
+    step_reactions(mut u, mut t, mut f, 0, 6)
+    assert f[OFF_PRESSURE] > 192 && u[0] == MAT_SMOKE
+    assert u[10] == MAT_SMOKE && f[OFF_LIGHT_R + 2] == 255
+    assert f[OFF_LIGHT_G + 2] == 255 && f[OFF_LIGHT_B + 2] == 255
+}
+
+test "zinc is spent before the iron and rust binds aluminum" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, 0, 0, MAT_ZINC, 0, 2950)
+    place_cell(mut u, mut t, mut f, 1, 0, MAT_IRON, 0, 2950)
+    place_cell(mut u, mut t, mut f, 2, 0, MAT_BRINE, 0, 2950)
+    place_cell(mut u, mut t, mut f, 1, 1, MAT_ALUMINUM, 0, 2950)
+    step_reactions(mut u, mut t, mut f, 0, 3)
+    assert u[0] == MAT_SLAG && u[1] == MAT_IRON
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 1, 3)
+    assert u[1] == MAT_RUST && u[W + 1] == MAT_ALUMINUM
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 2, 3)
+    assert u[1] == MAT_THERMITE && u[OFF_MASS + 1] == 48
+}
+
+test "damp shade supports moss while sunlit water grows algae and coral" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, 0, 0, MAT_MOSS, 0, 2950)
+    place_cell(mut u, mut t, mut f, 1, 0, MAT_MUD, 0, 2950)
+    place_cell(mut u, mut t, mut f, 5, 0, MAT_ALGAE, 0, 2950)
+    place_cell(mut u, mut t, mut f, 6, 0, MAT_WATER, 0, 2950)
+    place_cell(mut u, mut t, mut f, 9, 1, MAT_CORAL, 0, 2950)
+    place_cell(mut u, mut t, mut f, 9, 0, MAT_BRINE, 0, 2950)
+    f[OFF_LIGHT_G + 1] = 255
+    f[OFF_LIGHT_B + 2] = 255
+    for tick in 0u64..128 {
+        step_ecology(mut u, mut t, mut f, tick * 4, 9)
+        for row in 0u64..2 {
+            for x in 0u64..12 {
+                let j = OFF_FLAGS + row * W + x
+                u[j] = u[j] & 252
+            }
+        }
+    }
+    assert u[1] == MAT_MOSS && (u[OFF_FLAGS] & FLAG_WET) != 0
+    assert u[6] == MAT_ALGAE && f[OFF_O2 + 1] > 0
+    assert u[9] == MAT_CORAL && compute_total_mass(u) == 144
+}
+
+test "a spore rides the coarse flow and germinates near wet soil" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, 0, 0, MAT_SPORE, 0, 2950)
+    place_cell(mut u, mut t, mut f, 2, 0, MAT_MUD, 0, 2950)
+    place_cell(mut u, mut t, mut f, 1, 1, MAT_WOOD, 0, 2950)
+    f[OFF_VEL_FX] = 64
+    step_ecology(mut u, mut t, mut f, 0, 6)
+    assert u[1] == MAT_SPORE && u[0] == MAT_AIR
+    clear_step_flags(mut u)
+    step_ecology(mut u, mut t, mut f, 4, 6)
+    assert u[1] == MAT_FUNGUS
+    clear_step_flags(mut u)
+    step_ecology(mut u, mut t, mut f, 8, 6)
+    assert u[W + 1] == MAT_SOIL && compute_total_mass(u) == 72
+}
+
+test "fresh fire cannot ignite another packet in the same sweep" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, 0, 0, MAT_SPARK, 0, 12000)
+    place_cell(mut u, mut t, mut f, 1, 0, MAT_OIL, 0, 2950)
+    place_cell(mut u, mut t, mut f, 2, 0, MAT_OIL, 0, 2950)
+    f[OFF_O2] = 8
+    step_reactions(mut u, mut t, mut f, 0, 1)
+    assert u[1] == MAT_FIRE && u[2] == MAT_OIL
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 1, 1)
+    assert u[2] == MAT_FIRE
+}
+
+test "hydrogen requires an explicit oxygen packet and consumes it once" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, 0, 0, MAT_SPARK, 0, 12000)
+    place_cell(mut u, mut t, mut f, 1, 0, MAT_HYDROGEN, 0, 2950)
+    f[OFF_O2] = 80
+    step_reactions(mut u, mut t, mut f, 0, 2)
+    assert u[1] == MAT_HYDROGEN && f[OFF_PRESSURE] == 0
+    clear_step_flags(mut u)
+    place_cell(mut u, mut t, mut f, 2, 0, MAT_OXYGEN, 0, 2950)
+    step_reactions(mut u, mut t, mut f, 1, 2)
+    assert u[1] == MAT_STEAM && u[2] == MAT_STEAM
+    assert f[OFF_PRESSURE] > 0 && f[HDR_SND_EXPLOSION] == 1 && f[OFF_O2] == 80
+}
+
+test "corrosion matrix distinguishes resistant surfaces from metals and carbonates" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    let targets: [u8; 16] = [MAT_IRON, MAT_ZINC, MAT_ALUMINUM, MAT_COPPER,
+        MAT_LIMESTONE, MAT_STONE, MAT_WOOD, MAT_SOIL, MAT_RUST,
+        MAT_GOLD, MAT_GLASS, MAT_DIAMOND, MAT_WALL, MAT_INSULATOR, MAT_LEAD, MAT_SILVER]
+    for k in 0u64..16 {
+        place_cell(mut u, mut t, mut f, 3 * k, 0, targets[k], 0, 2950)
+        place_cell(mut u, mut t, mut f, 3 * k + 1, 0, MAT_ACID_VAPOR, 0, 4200)
+    }
+    step_reactions(mut u, mut t, mut f, 0, 6)
+    for k in 0u64..16 {
+        let i = 3 * k
+        if k < 9 {
+            let gas = if k < 4 { MAT_HYDROGEN } else { MAT_CARBON_DIOXIDE }
+            assert u[i] == MAT_SLURRY && u[i + 1] == gas && t[i] > 2950
+        } else {
+            assert u[i] == targets[k] && u[i + 1] == MAT_ACID_VAPOR
+        }
+    }
+    assert f[HDR_REACTIONS_TICK] == 9 && f[HDR_SND_ACID] == 9
+}
+
+test "root uptake and pumping transfer finite water into a supported vine" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    place_cell(mut u, mut t, mut f, 1, 2, MAT_ROOT, 0, 2950)
+    place_cell(mut u, mut t, mut f, 2, 2, MAT_WATER, 0, 2950)
+    place_cell(mut u, mut t, mut f, 1, 1, MAT_VINE, 0, 2950)
+    place_cell(mut u, mut t, mut f, 0, 1, MAT_BRICK, 0, 2950)
+    t[OFF_STORE + 2 * W + 1] = 2
+    t[OFF_STORE + W + 1] = 0
+    step_ecology(mut u, mut t, mut f, 0, 6)
+    assert u[OFF_MASS + 2 * W + 2] == 20 && t[OFF_STORE + 2 * W + 1] == 6
+    clear_step_flags(mut u)
+    step_ecology(mut u, mut t, mut f, 4, 6)
+    assert t[OFF_STORE + W + 1] == 4 && t[OFF_STORE + 2 * W + 1] == 1
+    clear_step_flags(mut u)
+    vine_step(mut u, mut t, mut f, W + 1, 0, 240)
+    assert u[1] == MAT_VINE && compute_total_mass(u) == 96
+}
+
+test "mixed material box retains packet mass across both passes and chunk seams" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    f[HDR_GRAVITY_Y] = 1
+    std.slice.fill(mut f[OFF_O2..], 80)
+    std.slice.fill(mut f[OFF_LIGHT_R..OFF_LIGHT_G], 210)
+    for y in 0u64..24 {
+        for x in 0u64..32 {
+            let m = rand_range(hash_cell(17, 0, x, y, 77), 121).to_u8()
+            place_cell(mut u, mut t, mut f, x, y, m, 0, 0)
+        }
+    }
+    let before = compute_total_mass(u)
+    for tick in 0u64..32 {
+        clear_step_flags(mut u)
+        step_reactions(mut u, mut t, mut f, tick, 17)
+        step_ecology(mut u, mut t, mut f, tick, 17)
+        assert compute_total_mass(u) == before
+    }
+}
+
+test "lava and water flash to obsidian or fall back to stone with steam" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let base = 5 * W
+    place_cell(mut u, mut t, mut f, 4, 5, MAT_WATER, 0, 2950)
+    place_cell(mut u, mut t, mut f, 5, 5, MAT_LAVA, 0, 15500)
+    step_reactions(mut u, mut t, mut f, 0, 7)
+    assert u[base + 5] == MAT_OBSIDIAN && u[base + 4] == MAT_STEAM
+    assert u[OFF_MASS + base + 5] == 24u8 && u[OFF_MASS + base + 4] == 24u8
+    assert f[HDR_SND_STEAM] == 1 && f[HDR_REACTIONS_TICK] == 1
+    assert compute_total_mass(u) == 48
+    clear_step_flags(mut u)
+    place_cell(mut u, mut t, mut f, 10, 5, MAT_LAVA, 0, 15500)
+    place_cell(mut u, mut t, mut f, 11, 5, MAT_WATER, 0, 3600)
+    step_reactions(mut u, mut t, mut f, 1, 7)
+    assert u[base + 10] == MAT_STONE && u[base + 11] == MAT_STEAM
+    assert f[HDR_SND_STEAM] == 2
+    assert compute_total_mass(u) == 96
+}
+
+test "acid corrodes iron into slurry and hydrogen in both orientations" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let base = 4 * W
+    place_cell(mut u, mut t, mut f, 4, 4, MAT_ACID, 0, 2950)
+    place_cell(mut u, mut t, mut f, 5, 4, MAT_IRON, 0, 2950)
+    place_cell(mut u, mut t, mut f, 7, 4, MAT_IRON, 0, 2950)
+    place_cell(mut u, mut t, mut f, 8, 4, MAT_ACID, 0, 2950)
+    step_reactions(mut u, mut t, mut f, 0, 11)
+    assert f[HDR_REACTIONS_TICK] == 2 && f[HDR_SND_ACID] == 2
+    assert u[base + 4] == MAT_HYDROGEN && u[base + 5] == MAT_SLURRY
+    assert u[base + 7] == MAT_SLURRY && u[base + 8] == MAT_HYDROGEN
+    assert u[OFF_MASS + base + 4] == 24u8 && u[OFF_MASS + base + 5] == 24u8
+    assert u[OFF_MASS + base + 7] == 24u8 && u[OFF_MASS + base + 8] == 24u8
+    assert t[OFF_TEMP + base + 4] > 2950i32 && t[OFF_TEMP + base + 5] > 2950i32
+    assert compute_total_mass(u) == 96
+}
+
+test "acid leaves gold glass diamond and wall unchanged" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let base = 4 * W
+    let targets: [u8; 4] = [MAT_GOLD, MAT_GLASS, MAT_DIAMOND, MAT_WALL]
+    let xs: [u64; 4] = [2u64, 5u64, 8u64, 11u64]
+    for k in 0u64..4 {
+        place_cell(mut u, mut t, mut f, xs[k], 4, MAT_ACID, 0, 2950)
+        place_cell(mut u, mut t, mut f, xs[k] + 1, 4, targets[k], 0, 2950)
+    }
+    step_reactions(mut u, mut t, mut f, 0, 3)
+    for k in 0u64..4 {
+        assert u[base + xs[k]] == MAT_ACID
+        assert u[base + xs[k] + 1] == targets[k]
+        assert u[OFF_MASS + base + xs[k]] == 24u8
+        assert u[OFF_MASS + base + xs[k] + 1] == 24u8
+    }
+    assert f[HDR_REACTIONS_TICK] == 0 && f[HDR_SND_ACID] == 0
+    assert compute_total_mass(u) == 192
+}
+
+test "acid and base neutralize into one heated brine packet" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let acid = 4 * W + 4
+    let base = 4 * W + 5
+    place_cell(mut u, mut t, mut f, 4, 4, MAT_ACID, 0, 2950)
+    place_cell(mut u, mut t, mut f, 5, 4, MAT_BASE, 0, 2950)
+    step_reactions(mut u, mut t, mut f, 0, 5)
+    assert u[acid] == MAT_BRINE && u[base] == MAT_AIR
+    assert u[OFF_MASS + acid] == 48u8 && u[OFF_MASS + base] == 0u8
+    assert t[OFF_TEMP + acid] > 2950i32
+    assert f[HDR_REACTIONS_TICK] == 1 && f[HDR_SND_ACID] == 1
+    assert compute_total_mass(u) == 48
+}
+
+test "alkahest spends finite life dissolving mutable matter" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let a = 4 * W + 4
+    let right = 4 * W + 5
+    let down = 5 * W + 4
+    let stone = 4 * W + 3
+    place_cell(mut u, mut t, mut f, 4, 4, MAT_ALKAHEST, 0, 2950)
+    place_cell(mut u, mut t, mut f, 5, 4, MAT_VINE, 0, 2950)
+    place_cell(mut u, mut t, mut f, 4, 5, MAT_WOOD, 0, 2950)
+    u[OFF_LIFE + a] = 2u8
+    step_reactions(mut u, mut t, mut f, 0, 19)
+    assert u[a] == MAT_ALKAHEST && u[OFF_LIFE + a] == 1u8
+    assert u[right] == MAT_SLURRY && u[down] == MAT_WOOD && u[OFF_MASS + right] == 24u8
+    assert f[HDR_SND_ACID] == 1 && f[HDR_REACTIONS_TICK] == 1
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 1, 19)
+    assert u[a] == MAT_ALKAHEST && u[OFF_LIFE + a] == 0u8
+    assert u[right] == MAT_SLURRY && u[down] == MAT_SLURRY && u[OFF_MASS + down] == 24u8
+    assert f[HDR_SND_ACID] == 2 && f[HDR_REACTIONS_TICK] == 1
+    clear_step_flags(mut u)
+    place_cell(mut u, mut t, mut f, 3, 4, MAT_STONE, 0, 2950)
+    step_reactions(mut u, mut t, mut f, 2, 19)
+    assert u[stone] == MAT_STONE && u[a] == MAT_ALKAHEST && u[OFF_LIFE + a] == 0u8
+    assert f[HDR_REACTIONS_TICK] == 0 && f[HDR_SND_ACID] == 2
+    assert compute_total_mass(u) == 96
+}
+
+test "philosopher stone spends charges into iron and stone gold" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let ps = 4 * W + 4
+    let iron = 4 * W + 3
+    let stone = 5 * W + 4
+    place_cell(mut u, mut t, mut f, 4, 4, MAT_PHILOSOPHERS_STONE, 0, 2950)
+    place_cell(mut u, mut t, mut f, 3, 4, MAT_IRON, 0, 2950)
+    place_cell(mut u, mut t, mut f, 4, 5, MAT_STONE, 0, 2950)
+    t[OFF_STORE + ps] = 2
+    step_reactions(mut u, mut t, mut f, 0, 23)
+    assert u[iron] == MAT_GOLD && u[OFF_MASS + iron] == 24u8
+    assert u[ps] == MAT_PHILOSOPHERS_STONE && t[OFF_STORE + ps] == 1
+    assert u[stone] == MAT_STONE
+    assert f[HDR_REACTIONS_TICK] == 1 && f[HDR_SND_GLASS] == 1
+    assert compute_total_mass(u) == 72
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 1, 23)
+    assert u[stone] == MAT_GOLD && u[OFF_MASS + stone] == 24u8
+    assert u[ps] == MAT_STONE && t[OFF_STORE + ps] == 0
+    assert f[HDR_REACTIONS_TICK] == 1 && f[HDR_SND_GLASS] == 2
+    assert compute_total_mass(u) == 72
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 2, 23)
+    assert u[ps] == MAT_STONE && u[iron] == MAT_GOLD && u[stone] == MAT_GOLD
+    assert f[HDR_REACTIONS_TICK] == 0 && f[HDR_SND_GLASS] == 2
+    assert compute_total_mass(u) == 72
+}
+
+test "thermite ignition splits into molten iron and slag" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let hot = 4 * W + 4
+    let slag = 3 * W + 4
+    place_cell(mut u, mut t, mut f, 4, 4, MAT_THERMITE, 0, 2950)
+    place_cell(mut u, mut t, mut f, 3, 4, MAT_SPARK, 0, 12000)
+    step_reactions(mut u, mut t, mut f, 0, 12)
+    assert u[hot] == MAT_MOLTEN_METAL && u[OFF_VARIANT + hot] == MAT_IRON
+    assert u[OFF_MASS + hot] == 12u8
+    assert u[slag] == MAT_SLAG && u[OFF_MASS + slag] == 12u8
+    assert f[HDR_SND_FIRE] == 1 && f[HDR_REACTIONS_TICK] == 1
+    assert compute_total_mass(u) == 24
+}
+
+test "burning fuse arms and detonates dynamite then burns out" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let fuse = 4 * W + 4
+    let dyn = 4 * W + 5
+    place_cell(mut u, mut t, mut f, 4, 4, MAT_FUSE, 0, 4200)
+    place_cell(mut u, mut t, mut f, 5, 4, MAT_DYNAMITE, 0, 2950)
+    step_reactions(mut u, mut t, mut f, 0, 13)
+    assert u[fuse] == MAT_FUSE && u[dyn] == MAT_DYNAMITE
+    assert (u[OFF_FLAGS + fuse] & FLAG_BURNING) != 0
+    assert (u[OFF_FLAGS + dyn] & FLAG_BURNING) == 0
+    assert u[OFF_LIFE + fuse] == 4u8 && u[OFF_LIFE + dyn] == 0u8
+    assert f[HDR_REACTIONS_TICK] == 1 && f[HDR_SND_FIRE] == 1 && f[HDR_SND_EXPLOSION] == 0
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 1, 13)
+    assert u[OFF_LIFE + fuse] == 3u8 && u[dyn] == MAT_DYNAMITE && f[HDR_REACTIONS_TICK] == 0
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 2, 13)
+    assert u[OFF_LIFE + fuse] == 2u8 && u[dyn] == MAT_DYNAMITE && f[HDR_REACTIONS_TICK] == 0
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 3, 13)
+    assert u[OFF_LIFE + fuse] == 1u8 && u[dyn] == MAT_DYNAMITE && f[HDR_REACTIONS_TICK] == 0
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 4, 13)
+    assert u[fuse] == MAT_SMOKE && u[OFF_MASS + fuse] == 12u8
+    assert u[3 * W + 4] == MAT_ASH && u[OFF_MASS + 3 * W + 4] == 8u8
+    assert u[5 * W + 4] == MAT_CHAR && u[OFF_MASS + 5 * W + 4] == 4u8
+    assert u[dyn] == MAT_DYNAMITE && (u[OFF_FLAGS + dyn] & FLAG_BURNING) != 0
+    assert u[OFF_LIFE + dyn] == 3u8
+    assert f[HDR_SND_FIRE] == 2 && f[HDR_SND_EXPLOSION] == 0 && f[HDR_REACTIONS_TICK] == 1
+    assert compute_total_mass(u) == 48
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 5, 13)
+    assert u[OFF_LIFE + dyn] == 2u8 && u[dyn] == MAT_DYNAMITE && f[HDR_REACTIONS_TICK] == 0
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 6, 13)
+    assert u[OFF_LIFE + dyn] == 1u8 && u[dyn] == MAT_DYNAMITE && f[HDR_REACTIONS_TICK] == 0
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 7, 13)
+    assert u[dyn] == MAT_SMOKE && u[OFF_MASS + dyn] == 12u8
+    assert u[3 * W + 5] == MAT_FIRE && u[OFF_MASS + 3 * W + 5] == 12u8
+    assert u[4 * W + 6] == MAT_SPARK && u[OFF_MASS + 4 * W + 6] == 0u8
+    assert get_vx(u, 4 * W + 6) > 0
+    assert f[HDR_SND_EXPLOSION] == 1 && f[HDR_REACTIONS_TICK] == 1
+    assert f[OFF_PRESSURE + 129u64] >= 96
+    assert compute_total_mass(u) == 48
+}
+
+test "nitroglycerin detonates on shock pressure only on the next tick" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let n0 = 4 * W + 4
+    let n1 = 4 * W + 10
+    place_cell(mut u, mut t, mut f, 4, 4, MAT_NITROGLYCERIN, 0, 2950)
+    place_cell(mut u, mut t, mut f, 10, 4, MAT_NITROGLYCERIN, 0, 2950)
+    set_vel(mut u, n0, 0, -25)
+    step_reactions(mut u, mut t, mut f, 0, 17)
+    assert u[n0] == MAT_SMOKE && u[OFF_MASS + n0] == 12u8
+    assert u[3 * W + 4] == MAT_FIRE && u[OFF_MASS + 3 * W + 4] == 12u8
+    assert u[4 * W + 5] == MAT_SPARK && u[OFF_MASS + 4 * W + 5] == 0u8
+    assert get_vx(u, 4 * W + 5) > 0
+    assert u[n1] == MAT_NITROGLYCERIN
+    assert f[OFF_PRESSURE + 130u64] >= 96
+    assert f[HDR_SND_EXPLOSION] == 1 && f[HDR_REACTIONS_TICK] == 1
+    assert compute_total_mass(u) == 48
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 1, 17)
+    assert u[n1] == MAT_SMOKE && u[OFF_MASS + n1] == 12u8
+    assert u[3 * W + 10] == MAT_FIRE && u[OFF_MASS + 3 * W + 10] == 12u8
+    assert u[4 * W + 11] == MAT_SPARK && u[OFF_MASS + 4 * W + 11] == 0u8
+    assert get_vx(u, 4 * W + 11) > 0
+    assert f[HDR_SND_EXPLOSION] == 2 && f[HDR_REACTIONS_TICK] == 1
+    assert f[OFF_PRESSURE + 130u64] >= 384
+    assert compute_total_mass(u) == 48
+}
+
+test "salt dissolves into water as brine and excess salt remains" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let base = 4 * W
+    place_cell(mut u, mut t, mut f, 4, 4, MAT_WATER, 0, 2950)
+    place_cell(mut u, mut t, mut f, 5, 4, MAT_SALT, 0, 2950)
+    place_cell(mut u, mut t, mut f, 8, 4, MAT_WATER, 0, 2950)
+    place_cell(mut u, mut t, mut f, 9, 4, MAT_SALT, 0, 2950)
+    u[OFF_MASS + base + 5] = 6u8
+    step_reactions(mut u, mut t, mut f, 0, 29)
+    assert u[base + 4] == MAT_BRINE && u[OFF_MASS + base + 4] == 30u8
+    assert u[OFF_VARIANT + base + 4] == 6u8
+    assert u[base + 5] == MAT_AIR && u[OFF_MASS + base + 5] == 0u8
+    assert u[base + 8] == MAT_BRINE && u[OFF_MASS + base + 8] == 36u8
+    assert u[OFF_VARIANT + base + 8] == 12u8
+    assert u[base + 9] == MAT_SALT && u[OFF_MASS + base + 9] == 12u8
+    assert f[HDR_SND_WATER] == 2 && f[HDR_REACTIONS_TICK] == 2
+    assert compute_total_mass(u) == 78
+}
+
+test "cement hydrates then cures to concrete with steam or age" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let base = 4 * W
+    let c0 = base + 4
+    let w0 = base + 5
+    let c1 = base + 8
+    let w1 = base + 9
+    place_cell(mut u, mut t, mut f, 4, 4, MAT_CEMENT, 0, 2950)
+    place_cell(mut u, mut t, mut f, 5, 4, MAT_WATER, 0, 2950)
+    place_cell(mut u, mut t, mut f, 8, 4, MAT_CEMENT, 0, 2950)
+    place_cell(mut u, mut t, mut f, 9, 4, MAT_WATER, 0, 2950)
+    step_reactions(mut u, mut t, mut f, 0, 31)
+    assert u[c0] == MAT_CEMENT && u[OFF_MASS + c0] == 36u8 && u[OFF_VARIANT + c0] == 12u8
+    assert (u[OFF_FLAGS + c0] & FLAG_WET) != 0
+    assert u[w0] == MAT_WATER && u[OFF_MASS + w0] == 12u8
+    assert u[c1] == MAT_CEMENT && u[OFF_MASS + c1] == 36u8 && u[OFF_VARIANT + c1] == 12u8
+    assert u[w1] == MAT_WATER && u[OFF_MASS + w1] == 12u8
+    assert f[HDR_SND_WATER] == 2 && f[HDR_REACTIONS_TICK] == 2
+    assert compute_total_mass(u) == 96
+    clear_step_flags(mut u)
+    t[OFF_TEMP + c0] = 4300
+    step_reactions(mut u, mut t, mut f, 1, 31)
+    assert u[c0] == MAT_CONCRETE && u[OFF_MASS + c0] == 30u8
+    assert (u[OFF_FLAGS + c0] & FLAG_WET) == 0
+    assert u[3 * W + 4] == MAT_STEAM && u[OFF_MASS + 3 * W + 4] == 6u8
+    assert u[c1] == MAT_CEMENT && u[OFF_LIFE + c1] == 1u8
+    assert f[HDR_SND_STEAM] == 1
+    assert compute_total_mass(u) == 96
+    for tick in 2u64..16u64 {
+        clear_step_flags(mut u)
+        step_reactions(mut u, mut t, mut f, tick, 31)
+    }
+    assert u[c1] == MAT_CONCRETE && u[OFF_MASS + c1] == 30u8
+    assert u[3 * W + 8] == MAT_STEAM && u[OFF_MASS + 3 * W + 8] == 6u8
+    assert u[w1] == MAT_WATER && u[OFF_MASS + w1] == 12u8
+    assert f[HDR_SND_STEAM] == 2
+    assert compute_total_mass(u) == 96
+}
+
+test "catalyst decomposes peroxide into water and oxygen while staying intact" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let p0 = 4 * W + 4
+    let cat = 4 * W + 5
+    let p1 = 4 * W + 8
+    let oxygen = 3 * W + 4
+    place_cell(mut u, mut t, mut f, 4, 4, MAT_PEROXIDE, 0, 2950)
+    place_cell(mut u, mut t, mut f, 5, 4, MAT_CATALYST, 0, 2950)
+    place_cell(mut u, mut t, mut f, 8, 4, MAT_PEROXIDE, 0, 2950)
+    let initial = compute_total_mass(u)
+    step_reactions(mut u, mut t, mut f, 0, 37)
+    assert u[p0] == MAT_WATER && u[OFF_MASS + p0] == 16u8
+    assert u[oxygen] == MAT_OXYGEN && u[OFF_MASS + oxygen] == 8u8
+    assert u[cat] == MAT_CATALYST && u[OFF_MASS + cat] == 24u8
+    assert u[p1] == MAT_PEROXIDE && u[OFF_MASS + p1] == 24u8
+    assert get_vy(u, oxygen) < 0
+    assert f[HDR_SND_STEAM] == 1 && f[HDR_REACTIONS_TICK] == 1
+    assert compute_total_mass(u) == initial
+    clear_step_flags(mut u)
+    step_reactions(mut u, mut t, mut f, 1, 37)
+    assert u[p0] == MAT_WATER && u[cat] == MAT_CATALYST && u[p1] == MAT_PEROXIDE
+    assert f[HDR_REACTIONS_TICK] == 0
+    assert compute_total_mass(u) == initial
+}
+
+test "seed on wet soil grows root stem and leaf under bright light" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    for yy in 128u64..136u64 {
+        for xx in 16u64..24u64 {
+            let b = rx_block(yy * W + xx)
+            f[OFF_LIGHT_R + b] = 255i32
+            f[OFF_LIGHT_G + b] = 255i32
+            f[OFF_LIGHT_B + b] = 255i32
+        }
+    }
+    let seed = 132 * W + 18
+    let soil = 133 * W + 18
+    let stem = 131 * W + 18
+    let block_leaf = rx_block(131 * W + 18)
+    let block_root = rx_block(seed)
+    place_cell(mut u, mut t, mut f, 18, 132, MAT_SEED, 0, 2950)
+    place_cell(mut u, mut t, mut f, 18, 133, MAT_SOIL, 0, 2950)
+    place_cell(mut u, mut t, mut f, 17, 132, MAT_WATER, 0, 2950)
+    u[OFF_FLAGS + soil] = u[OFF_FLAGS + soil] | FLAG_WET
+    u[OFF_VARIANT + soil] = 8u8
+    f[OFF_O2 + block_leaf] = 80i32
+    f[OFF_O2 + block_root] = 80i32
+    step_ecology(mut u, mut t, mut f, 7, 71)
+    assert u[seed] == MAT_ROOT && u[stem] == MAT_STEM
+    assert u[OFF_MASS + seed] == 12u8 && u[OFF_MASS + stem] == 12u8
+    assert compute_total_mass(u) == 72
+    clear_step_flags(mut u)
+    step_ecology(mut u, mut t, mut f, 15, 71)
+    assert u[seed] == MAT_ROOT && u[stem] == MAT_STEM
+    assert u[131 * W + 17] == MAT_LEAF || u[131 * W + 19] == MAT_LEAF
+    assert compute_total_mass(u) == 72
+    clear_step_flags(mut u)
+    step_ecology(mut u, mut t, mut f, 23, 71)
+    assert u[131 * W + 17] == MAT_LEAF || u[131 * W + 19] == MAT_LEAF
+    assert f[OFF_O2 + block_leaf] > 80i32
+    assert compute_total_mass(u) == 72
+}
+
+test "termite eats adjacent wood and grows from its mass" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let termite = 132 * W + 18
+    let wood = 132 * W + 19
+    place_cell(mut u, mut t, mut f, 18, 132, MAT_TERMITE, 0, 2950)
+    place_cell(mut u, mut t, mut f, 19, 132, MAT_WOOD, 0, 2950)
+    u[OFF_MASS + termite] = 12u8
+    let initial = compute_total_mass(u)
+    step_ecology(mut u, mut t, mut f, 7, 71)
+    assert u[termite] == MAT_TERMITE && u[OFF_MASS + termite] == 36u8
+    assert u[wood] == MAT_AIR && u[OFF_MASS + wood] == 0u8
+    assert f[HDR_SND_BIO] == 1 && f[HDR_REACTIONS_TICK] == 1
+    assert compute_total_mass(u) == initial
+}
+
+test "firefly pulses in darkness and suppresses its light in brightness" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let idx = 132 * W + 18
+    let blk = rx_block(idx)
+    place_cell(mut u, mut t, mut f, 18, 132, MAT_FIREFLY, 0, 2950)
+    place_cell(mut u, mut t, mut f, 18, 131, MAT_WALL, 0, 2950)
+    place_cell(mut u, mut t, mut f, 19, 132, MAT_WALL, 0, 2950)
+    place_cell(mut u, mut t, mut f, 18, 133, MAT_WALL, 0, 2950)
+    place_cell(mut u, mut t, mut f, 17, 132, MAT_WALL, 0, 2950)
+    u[OFF_MASS + idx] = 20u8
+    t[OFF_STORE + idx] = 4i32
+    let initial = compute_total_mass(u)
+    step_ecology(mut u, mut t, mut f, 7, 71)
+    assert u[idx] == MAT_FIREFLY
+    assert t[OFF_STORE + idx] == 3i32
+    assert u[OFF_LIFE + idx] == 16u8
+    assert f[OFF_LIGHT_R + blk] > 0i32
+    assert f[OFF_LIGHT_G + blk] > f[OFF_LIGHT_R + blk]
+    assert f[HDR_SND_BIO] == 1
+    clear_step_flags(mut u)
+    f[OFF_LIGHT_R + blk] = 200i32
+    f[OFF_LIGHT_G + blk] = 200i32
+    f[OFF_LIGHT_B + blk] = 200i32
+    step_ecology(mut u, mut t, mut f, 15, 71)
+    assert u[idx] == MAT_FIREFLY && u[OFF_LIFE + idx] == 8u8
+    assert t[OFF_STORE + idx] == 3i32
+    assert f[OFF_LIGHT_R + blk] == 200i32
+    assert f[OFF_LIGHT_G + blk] == 200i32
+    assert f[OFF_LIGHT_B + blk] == 200i32
+    assert f[HDR_SND_BIO] == 2
+    assert compute_total_mass(u) == initial
+}
+
+test "chloramine contact kills living tissue while distant seed survives" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ints = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let u = bytes.view_of_mut()
+    let t = ints.view_of_mut()
+    let f = fields.view_of_mut()
+    f[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    let vine = 132 * W + 18
+    let toxin = 132 * W + 19
+    let seed = 134 * W + 22
+    place_cell(mut u, mut t, mut f, 18, 132, MAT_VINE, 0, 2950)
+    place_cell(mut u, mut t, mut f, 19, 132, MAT_CHLORAMINE, 0, 2950)
+    place_cell(mut u, mut t, mut f, 22, 134, MAT_SEED, 0, 2950)
+    let initial = compute_total_mass(u)
+    step_ecology(mut u, mut t, mut f, 7, 71)
+    assert u[vine] == MAT_SOIL && u[OFF_MASS + vine] == 24u8
+    assert u[toxin] == MAT_CHLORAMINE && u[OFF_MASS + toxin] == 24u8
+    assert u[seed] == MAT_SEED
+    assert f[HDR_SND_BIO] == 1 && f[HDR_REACTIONS_TICK] == 1
+    assert compute_total_mass(u) == initial
+}
