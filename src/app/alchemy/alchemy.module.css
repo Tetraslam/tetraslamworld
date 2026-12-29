@@ -8,12 +8,9 @@
    shell
    ---------------------------------------------------------------------------- */
 
-/* Attribute selectors stand in for :global(...) because the repo's biome CSS
-   parser runs without cssModules enabled. page.tsx and loading.tsx also place
-   the literal class `alchemyPage` on the wrapper so [class~="alchemyPage"]
-   always matches regardless of the hashed CSS-module token. */
-div[class~="site-content"]
-> div:not([class~="home-page"])[class~="alchemyPage"] {
+/* Triple-class specificity (0,3,0) cleanly overrides .site-content > div:not(.home-page)
+   (0,2,1) while remaining 100% pure for Turbopack CSS Modules and Biome. */
+.alchemyPage.alchemyPage.alchemyPage {
   width: min(100%, 1152px);
   margin-inline: auto;
   padding: 16px 24px 32px;
