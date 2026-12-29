@@ -1,0 +1,6 @@
+namespace alchemy_cli
+
+pub fn main() -> u8 {
+    let _v = alchemy_core.ENGINE_VERSION
+    0
+}

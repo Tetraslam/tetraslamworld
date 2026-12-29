@@ -1,0 +1,1853 @@
+namespace alchemy_core
+
+// Foundation tests for the alchemy_core arena: coordinate bijections, world
+// initialization, cell placement, lane-preserving swaps, mass accounting,
+// checksum determinism/sensitivity, and zero-heap hot entry points.
+test "fixed geometry and arena lengths" {
+    assert N == W * H && CHN == CHW * CHH && CN == CW * CH
+    assert CHUNK * CHW == W && CHUNK * CHH == H
+    assert COARSE * CW == W && COARSE * CH == H
+    assert CELLS_U8_LEN == N * 8 && CELLS_I32_LEN == N * 3
+    assert SCRATCH_I32_LEN == N * 2 && FIELDS_I32_LEN == 256 + CHN * 2 + CN * 7
+    assert OFF_CHARGE + N == CELLS_U8_LEN && OFF_STORE + N == CELLS_I32_LEN
+    assert OFF_O2 + CN == FIELDS_I32_LEN
+}
+
+test "coordinate maps invert every row-major index" {
+    assert !in_bounds(-1, 0) && !in_bounds(0, -1)
+    assert in_bounds(511, 319) && !in_bounds(512, 319) && !in_bounds(511, 320)
+    for i in 0..N { assert cell_idx(i % W, i / W) == i }
+    for i in 0..CHN { assert chunk_idx(i % CHW, i / CHW) == i }
+    for i in 0..CN { assert coarse_idx(i % CW, i / CW) == i }
+}
+
+test "clear_world fills contract defaults and is deterministic by seed" {
+    let c8v = Vec.filled<u8>(CELLS_U8_LEN, 0xAAu8)
+    let c32v = Vec.filled(CELLS_I32_LEN, -777i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 12345i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 42i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    let seed: u64 = 0x0123456789abcdefu64
+    clear_world(mut c8, mut c32, mut f, mut s, seed)
+
+    // cells_u8: MAT/VARIANT/LIFE/FLAGS/MASS zero, velocities/charge biased.
+    for i in 0..OFF_VEL_X {
+        assert c8[i] == 0u8
+    }
+    for i in OFF_VEL_X..OFF_CHARGE {
+        assert c8[i] == VEL_ZERO
+    }
+    for i in OFF_CHARGE..CELLS_U8_LEN {
+        assert c8[i] == CHARGE_ZERO
+    }
+
+    // cells_i32: TEMP ambient, ENTHALPY = c_heat(AIR) * AMBIENT, STORE zero.
+    for i in 0..OFF_ENTHALPY {
+        assert c32[i] == AMBIENT_TEMP
+    }
+    for i in OFF_ENTHALPY..OFF_STORE {
+        assert c32[i] == 47200i32
+    }
+    for i in OFF_STORE..CELLS_I32_LEN {
+        assert c32[i] == 0i32
+    }
+
+    // scratch_i32 fully zeroed.
+    for i in 0..SCRATCH_I32_LEN {
+        assert s[i] == 0i32
+    }
+
+    // Header: seed and rng seeded from the same value, fixed initial knobs.
+    assert f[HDR_TICK] == 0i32
+    assert f[HDR_SEED_LO] == seed.to_u32().to_i32()
+    assert f[HDR_SEED_HI] == (seed >> 32u64).to_u32().to_i32()
+    assert f[HDR_RNG_LO] == seed.to_u32().to_i32()
+    assert f[HDR_RNG_HI] == (seed >> 32u64).to_u32().to_i32()
+    assert f[HDR_ACTIVE_CHUNKS] == 640i32
+    assert f[HDR_ACTIVE_CELLS] == 163840i32
+    assert f[HDR_AMBIENT_TEMP] == AMBIENT_TEMP
+    assert f[HDR_GRAVITY_Y] == 1i32
+    assert f[HDR_SUN_INTENSITY] == 128i32
+    assert f[HDR_TOTAL_MASS_LO] == 0i32
+    assert f[HDR_TOTAL_MASS_HI] == 0i32
+    assert f[HDR_TOTAL_ENERGY_LO] == 0i32
+    assert f[HDR_TOTAL_ENERGY_HI] == 0i32
+    assert f[HDR_CHECKSUM_LO] == 0i32
+    assert f[HDR_CHECKSUM_HI] == 0i32
+    assert f[HDR_PRESET_ID] == 0i32
+    assert f[HDR_REACTIONS_TICK] == 0i32
+    assert f[HDR_RAYS_TRACED] == 0i32
+    assert f[HDR_ARCS_FIRED] == 0i32
+    assert f[HDR_STEP_US] == 0i32
+    assert f[HDR_VERSION] == 1i32
+    for slot in 32..256u64 {
+        assert f[slot] == 0i32
+    }
+    for slot in HDR_SND_SAND..=HDR_SND_GLASS {
+        assert f[slot] == 0i32
+    }
+
+    // Chunk masks all awake; pressure/flow/light zero; coarse O2 finite 80.
+    for c in 0..CHN {
+        assert f[OFF_CHUNK_ACTIVE + c] == 1i32
+        assert f[OFF_CHUNK_NEXT + c] == 1i32
+    }
+    for i in OFF_PRESSURE..OFF_O2 {
+        assert f[i] == 0i32
+    }
+    for i in OFF_O2..FIELDS_I32_LEN {
+        assert f[i] == 80i32
+    }
+
+    // Deterministic: same seed twice yields the same canonical checksum.
+    let h0 = alchemy_checksum(c8, c32, f)
+    assert h0 != 0u64
+    clear_world(mut c8, mut c32, mut f, mut s, seed)
+    assert alchemy_checksum(c8, c32, f) == h0
+
+    // Different seed changes only the seed-dependent header and checksum.
+    let seed2: u64 = 0xfedcba9876543210u64
+    clear_world(mut c8, mut c32, mut f, mut s, seed2)
+    assert f[HDR_SEED_LO] == seed2.to_u32().to_i32()
+    assert f[HDR_SEED_HI] == (seed2 >> 32u64).to_u32().to_i32()
+    assert alchemy_checksum(c8, c32, f) != h0
+
+    clear_world(mut c8, mut c32, mut f, mut s, seed)
+    assert alchemy_checksum(c8, c32, f) == h0
+}
+
+test "malformed buffers are rejected without writes" {
+    let s8: [u8; 8] = [0u8; 8]
+    let s32: [i32; 8] = [0i32; 8]
+    let sn: [i32; 8] = [0i32; 8]
+    let sm: [i32; 8] = [0i32; 8]
+    clear_world(mut s8, mut s32, mut sn, mut sm, 7u64)
+    place_cell(mut s8, mut s32, mut sn, 0u64, 0u64, 1u8, 0u8, 1000i32)
+    swap_cells(mut s8, mut s32, mut sn, 0u64, 0u64, 1u64, 0u64)
+    for i in 0..8u64 {
+        assert s8[i] == 0u8
+        assert s32[i] == 0i32
+        assert sn[i] == 0i32
+        assert sm[i] == 0i32
+    }
+    assert compute_total_mass(s8) == 0i64
+    assert alchemy_checksum(s8, s32, sn) == 0u64
+    assert alchemy_brush(mut s8, mut s32, mut sn, 0i32, 0i32, 0i32, 0i32, 1i32, 1u32, 0u32) == 0u32
+}
+
+// place_cell
+
+test "place_cell writes one exact packet and wakes its chunk neighborhood" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    let seed: u64 = 0x0123456789abcdefu64
+    clear_world(mut c8, mut c32, mut f, mut s, seed)
+
+    // Clear chunk masks so placement's wake is observable in isolation.
+    for c in 0..CHN {
+        f[OFF_CHUNK_ACTIVE + c] = 0i32
+        f[OFF_CHUNK_NEXT + c] = 0i32
+    }
+
+    let x: u64 = 10u64
+    let y: u64 = 20u64
+    place_cell(mut c8, mut c32, mut f, x, y, MAT_SAND, 7u8, 4000i32)
+    let idx = cell_idx(x, y)
+
+    assert c8[OFF_MAT + idx] == MAT_SAND
+    assert c8[OFF_VARIANT + idx] == 7u8
+    assert c8[OFF_LIFE + idx] == 0u8
+    let expected_grain = hash_cell(seed, 0u64, x, y, MAT_SAND.to_u64()).to_u8() & GRAIN_MASK
+    assert c8[OFF_FLAGS + idx] == expected_grain
+    assert (c8[OFF_FLAGS + idx] & FLAG_MOVED) == 0u8
+    assert c8[OFF_MASS + idx] == STD_MASS
+    assert c8[OFF_VEL_X + idx] == VEL_ZERO
+    assert c8[OFF_VEL_Y + idx] == VEL_ZERO
+    assert c8[OFF_CHARGE + idx] == CHARGE_ZERO
+    assert c32[OFF_TEMP + idx] == 4000i32
+    assert c32[OFF_ENTHALPY + idx] == mat_c_heat(MAT_SAND).to_i32() * 4000i32
+    assert c32[OFF_STORE + idx] == 0i32
+
+    // Neighbor cell is untouched (apart from nothing; place only writes one).
+    let nidx = cell_idx(11u64, 20u64)
+    assert c8[OFF_MAT + nidx] == MAT_AIR
+    assert c8[OFF_FLAGS + nidx] == 0u8
+    assert c8[OFF_MASS + nidx] == 0u8
+    assert c32[OFF_TEMP + nidx] == AMBIENT_TEMP
+    assert c32[OFF_ENTHALPY + nidx] == 47200i32
+    assert c32[OFF_STORE + nidx] == 0i32
+
+    // Wake marks the 3x3 chunk neighborhood of (10,20): cx 0, cy 1.
+    for c in 0..CHN {
+        let cx = c % CHW
+        let cy = c / CHW
+        let awake = cx <= 1u64 && cy <= 2u64
+        let want: i32 = if awake { 1i32 } else { 0i32 }
+        assert f[OFF_CHUNK_ACTIVE + c] == want
+        assert f[OFF_CHUNK_NEXT + c] == want
+    }
+    assert f[OFF_PRESSURE] == 0i32
+    assert f[OFF_O2] == 80i32
+}
+
+test "place_cell material defaults, clamping, life, store, and variants" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    clear_world(mut c8, mut c32, mut f, mut s, 42u64)
+
+    // Default temperature picks material placement temp; LAVA is 15500 dK.
+    place_cell(mut c8, mut c32, mut f, 0u64, 0u64, MAT_LAVA, 0u8, 0i32)
+    let i_lava = cell_idx(0u64, 0u64)
+    assert c32[OFF_TEMP + i_lava] == 15500i32
+    assert c32[OFF_ENTHALPY + i_lava] == mat_c_heat(MAT_LAVA).to_i32() * 15500i32
+    assert c8[OFF_MASS + i_lava] == STD_MASS
+
+    // Energy-state material: zero packet mass, placement life 36 for FIRE.
+    place_cell(mut c8, mut c32, mut f, 1u64, 0u64, MAT_FIRE, 0u8, 0i32)
+    let i_fire = cell_idx(1u64, 0u64)
+    assert c8[OFF_MASS + i_fire] == 0u8
+    assert c8[OFF_LIFE + i_fire] == 36u8
+    assert c32[OFF_TEMP + i_fire] == 14000i32
+    assert c32[OFF_STORE + i_fire] == 0i32
+
+    // Air: zero mass, zero flags even though grain is computed.
+    place_cell(mut c8, mut c32, mut f, 2u64, 0u64, MAT_AIR, 0u8, 0i32)
+    let i_air = cell_idx(2u64, 0u64)
+    assert c8[OFF_MASS + i_air] == 0u8
+    assert c8[OFF_FLAGS + i_air] == 0u8
+    assert c32[OFF_TEMP + i_air] == AMBIENT_TEMP
+    assert c32[OFF_ENTHALPY + i_air] == 47200i32
+
+    // Store defaults: battery 20000, seed (living) 64, wood flammable 14000.
+    place_cell(mut c8, mut c32, mut f, 3u64, 0u64, MAT_BATTERY, 0u8, 0i32)
+    assert c32[OFF_STORE + cell_idx(3u64, 0u64)] == 20000i32
+    place_cell(mut c8, mut c32, mut f, 4u64, 0u64, MAT_SEED, 0u8, 0i32)
+    assert c32[OFF_STORE + cell_idx(4u64, 0u64)] == 64i32
+    place_cell(mut c8, mut c32, mut f, 5u64, 0u64, MAT_WOOD, 0u8, 0i32)
+    assert c32[OFF_STORE + cell_idx(5u64, 0u64)] == 14000i32
+    place_cell(mut c8, mut c32, mut f, 6u64, 0u64, MAT_PHILOSOPHERS_STONE, 0u8, 0i32)
+    assert c32[OFF_STORE + cell_idx(6u64, 0u64)] == 120i32
+
+    // Molten metal variant 0 resolves to iron; nonzero variant is preserved.
+    place_cell(mut c8, mut c32, mut f, 7u64, 0u64, MAT_MOLTEN_METAL, 0u8, 0i32)
+    let i_mm0 = cell_idx(7u64, 0u64)
+    assert c8[OFF_VARIANT + i_mm0] == MAT_IRON
+    assert c32[OFF_TEMP + i_mm0] == 19000i32
+    assert c8[OFF_LIFE + i_mm0] == 0u8
+    place_cell(mut c8, mut c32, mut f, 8u64, 0u64, MAT_MOLTEN_METAL, 9u8, 0i32)
+    assert c8[OFF_VARIANT + cell_idx(8u64, 0u64)] == 9u8
+
+    // Snow placement temp 2650; water uses ambient.
+    place_cell(mut c8, mut c32, mut f, 9u64, 0u64, MAT_SNOW, 0u8, 0i32)
+    assert c32[OFF_TEMP + cell_idx(9u64, 0u64)] == 2650i32
+    place_cell(mut c8, mut c32, mut f, 10u64, 0u64, MAT_WATER, 0u8, 0i32)
+    assert c32[OFF_TEMP + cell_idx(10u64, 0u64)] == AMBIENT_TEMP
+
+    // Temp override clamps to [MIN_TEMP, MAX_TEMP]; nonpositive selects default.
+    place_cell(mut c8, mut c32, mut f, 11u64, 0u64, MAT_SAND, 0u8, 1i32)
+    let i_low = cell_idx(11u64, 0u64)
+    assert c32[OFF_TEMP + i_low] == MIN_TEMP
+    assert c32[OFF_ENTHALPY + i_low] == mat_c_heat(MAT_SAND).to_i32() * MIN_TEMP
+    place_cell(mut c8, mut c32, mut f, 12u64, 0u64, MAT_SAND, 0u8, 99999i32)
+    let i_high = cell_idx(12u64, 0u64)
+    assert c32[OFF_TEMP + i_high] == MAX_TEMP
+    assert c32[OFF_ENTHALPY + i_high] == mat_c_heat(MAT_SAND).to_i32() * MAX_TEMP
+    place_cell(mut c8, mut c32, mut f, 13u64, 0u64, MAT_SAND, 0u8, -5i32)
+    assert c32[OFF_TEMP + cell_idx(13u64, 0u64)] == AMBIENT_TEMP
+
+    // Corner validates bounds.
+    place_cell(mut c8, mut c32, mut f, 511u64, 319u64, MAT_GOLD, 0u8, 5000i32)
+    assert c8[OFF_MAT + cell_idx(511u64, 319u64)] == MAT_GOLD
+}
+
+test "place_cell rejects out-of-range coordinates and material ids" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    clear_world(mut c8, mut c32, mut f, mut s, 99u64)
+    let h0 = alchemy_checksum(c8, c32, f)
+
+    place_cell(mut c8, mut c32, mut f, 512u64, 0u64, MAT_SAND, 0u8, 4000i32)
+    assert alchemy_checksum(c8, c32, f) == h0
+    place_cell(mut c8, mut c32, mut f, 0u64, 320u64, MAT_SAND, 0u8, 4000i32)
+    assert alchemy_checksum(c8, c32, f) == h0
+    place_cell(mut c8, mut c32, mut f, 512u64, 320u64, MAT_SAND, 0u8, 4000i32)
+    assert alchemy_checksum(c8, c32, f) == h0
+    place_cell(mut c8, mut c32, mut f, 0u64, 0u64, MAT_DRAIN + 1u8, 0u8, 4000i32)
+    assert alchemy_checksum(c8, c32, f) == h0
+    place_cell(mut c8, mut c32, mut f, 0u64, 0u64, 255u8, 0u8, 4000i32)
+    assert alchemy_checksum(c8, c32, f) == h0
+}
+
+// swap_cells
+
+test "swap_cells exchanges every lane, conserves mass, wakes both chunks" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    clear_world(mut c8, mut c32, mut f, mut s, 0x0f0f0f0f0f0f0f0fu64)
+    place_cell(mut c8, mut c32, mut f, 3u64, 4u64, MAT_SAND, 5u8, 4000i32)
+    place_cell(mut c8, mut c32, mut f, 100u64, 50u64, MAT_WATER, 9u8, 3000i32)
+
+    // Reset chunk masks so swap wake is observable in isolation.
+    for c in 0..CHN {
+        f[OFF_CHUNK_ACTIVE + c] = 0i32
+        f[OFF_CHUNK_NEXT + c] = 0i32
+    }
+
+    let a = cell_idx(3u64, 4u64)
+    let b = cell_idx(100u64, 50u64)
+    let cidx = cell_idx(200u64, 200u64)
+
+    let a8: [u8; 8] = [
+        c8[OFF_MAT + a], c8[OFF_VARIANT + a], c8[OFF_LIFE + a], c8[OFF_FLAGS + a],
+        c8[OFF_MASS + a], c8[OFF_VEL_X + a], c8[OFF_VEL_Y + a], c8[OFF_CHARGE + a],
+    ]
+    let b8: [u8; 8] = [
+        c8[OFF_MAT + b], c8[OFF_VARIANT + b], c8[OFF_LIFE + b], c8[OFF_FLAGS + b],
+        c8[OFF_MASS + b], c8[OFF_VEL_X + b], c8[OFF_VEL_Y + b], c8[OFF_CHARGE + b],
+    ]
+    let a32: [i32; 3] = [c32[OFF_TEMP + a], c32[OFF_ENTHALPY + a], c32[OFF_STORE + a]]
+    let b32: [i32; 3] = [c32[OFF_TEMP + b], c32[OFF_ENTHALPY + b], c32[OFF_STORE + b]]
+
+    let m0 = compute_total_mass(c8)
+    assert m0 == 48i64
+
+    swap_cells(mut c8, mut c32, mut f, 3u64, 4u64, 100u64, 50u64)
+
+    for p in 0..8u64 {
+        let off = p * N
+        if p != 3u64 {
+            assert c8[off + a] == b8[p]
+            assert c8[off + b] == a8[p]
+        }
+    }
+    assert c8[OFF_FLAGS + a] == (b8[3] | FLAG_MOVED)
+    assert c8[OFF_FLAGS + b] == (a8[3] | FLAG_MOVED)
+    for p in 0..3u64 {
+        let off = p * N
+        assert c32[off + a] == b32[p]
+        assert c32[off + b] == a32[p]
+    }
+
+    // An unrelated cleared cell is untouched.
+    assert c8[OFF_MAT + cidx] == MAT_AIR
+    assert c8[OFF_FLAGS + cidx] == 0u8
+    assert c8[OFF_MASS + cidx] == 0u8
+    assert c8[OFF_VEL_X + cidx] == VEL_ZERO
+    assert c8[OFF_CHARGE + cidx] == CHARGE_ZERO
+    assert c32[OFF_TEMP + cidx] == AMBIENT_TEMP
+    assert c32[OFF_ENTHALPY + cidx] == 47200i32
+    assert c32[OFF_STORE + cidx] == 0i32
+
+    // Mass conserved; fields hold non-cell reserves and non-chunk planes.
+    let m1 = compute_total_mass(c8)
+    assert m1 == m0
+    assert f[HDR_TOTAL_MASS_LO] == 0i32
+    assert f[HDR_TOTAL_MASS_HI] == 0i32
+    assert f[OFF_PRESSURE] == 0i32
+    assert f[OFF_O2] == 80i32
+
+    // Wake covers A chunk (0,0) and B chunk (6,3) 3x3 neighborhoods.
+    for c in 0..CHN {
+        let cx = c % CHW
+        let cy = c / CHW
+        let in_a = cx <= 1u64 && cy <= 1u64
+        let in_b = cx >= 5u64 && cx <= 7u64 && cy >= 2u64 && cy <= 4u64
+        let want: i32 = if in_a || in_b { 1i32 } else { 0i32 }
+        assert f[OFF_CHUNK_ACTIVE + c] == want
+        assert f[OFF_CHUNK_NEXT + c] == want
+    }
+}
+
+test "swap_cells same cell marks MOVED; double swap restores every lane" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    clear_world(mut c8, mut c32, mut f, mut s, 0x1234u64)
+    place_cell(mut c8, mut c32, mut f, 10u64, 10u64, MAT_SAND, 3u8, 4100i32)
+    place_cell(mut c8, mut c32, mut f, 20u64, 30u64, MAT_WATER, 8u8, 3100i32)
+    let a = cell_idx(10u64, 10u64)
+    let b = cell_idx(20u64, 30u64)
+    let m0 = compute_total_mass(c8)
+
+    let af0 = c8[OFF_FLAGS + a]
+    let bf0 = c8[OFF_FLAGS + b]
+    let amat = c8[OFF_MAT + a]
+    let bmat = c8[OFF_MAT + b]
+
+    // Swapping a cell with itself leaves all lanes alone and marks MOVED.
+    swap_cells(mut c8, mut c32, mut f, 10u64, 10u64, 10u64, 10u64)
+    assert c8[OFF_FLAGS + a] == (af0 | FLAG_MOVED)
+    assert c8[OFF_MAT + a] == amat
+    assert c8[OFF_MASS + a] == STD_MASS
+    assert c32[OFF_TEMP + a] == 4100i32
+    assert c8[OFF_MAT + b] == bmat
+    assert c8[OFF_FLAGS + b] == bf0
+    assert c32[OFF_TEMP + b] == 3100i32
+    assert compute_total_mass(c8) == m0
+
+    // With MOVED already set on both endpoints, two swaps are an exact inverse.
+    c8[OFF_FLAGS + b] = bf0 | FLAG_MOVED
+    let a8: [u8; 8] = [
+        c8[OFF_MAT + a], c8[OFF_VARIANT + a], c8[OFF_LIFE + a], c8[OFF_FLAGS + a],
+        c8[OFF_MASS + a], c8[OFF_VEL_X + a], c8[OFF_VEL_Y + a], c8[OFF_CHARGE + a],
+    ]
+    let b8: [u8; 8] = [
+        c8[OFF_MAT + b], c8[OFF_VARIANT + b], c8[OFF_LIFE + b], c8[OFF_FLAGS + b],
+        c8[OFF_MASS + b], c8[OFF_VEL_X + b], c8[OFF_VEL_Y + b], c8[OFF_CHARGE + b],
+    ]
+    let a32: [i32; 3] = [c32[OFF_TEMP + a], c32[OFF_ENTHALPY + a], c32[OFF_STORE + a]]
+    let b32: [i32; 3] = [c32[OFF_TEMP + b], c32[OFF_ENTHALPY + b], c32[OFF_STORE + b]]
+    swap_cells(mut c8, mut c32, mut f, 10u64, 10u64, 20u64, 30u64)
+    swap_cells(mut c8, mut c32, mut f, 10u64, 10u64, 20u64, 30u64)
+    for p in 0..8u64 {
+        let off = p * N
+        assert c8[off + a] == a8[p]
+        assert c8[off + b] == b8[p]
+    }
+    for p in 0..3u64 {
+        let off = p * N
+        assert c32[off + a] == a32[p]
+        assert c32[off + b] == b32[p]
+    }
+    assert compute_total_mass(c8) == m0
+}
+
+test "swap_cells moves raw extreme lane bytes without re-encoding" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    clear_world(mut c8, mut c32, mut f, mut s, 0xfeedu64)
+    let a = cell_idx(2u64, 3u64)
+    let b = cell_idx(300u64, 200u64)
+    c8[OFF_MAT + a] = MAT_GOLD
+    c8[OFF_VARIANT + a] = 200u8
+    c8[OFF_LIFE + a] = 17u8
+    c8[OFF_FLAGS + a] = 0xF0u8
+    c8[OFF_MASS + a] = 255u8
+    c8[OFF_VEL_X + a] = 1u8
+    c8[OFF_VEL_Y + a] = 255u8
+    c8[OFF_CHARGE + a] = 0u8
+    c32[OFF_TEMP + a] = MAX_TEMP
+    c32[OFF_ENTHALPY + a] = -1i32
+    c32[OFF_STORE + a] = 123456i32
+
+    let m0 = compute_total_mass(c8)
+    swap_cells(mut c8, mut c32, mut f, 2u64, 3u64, 300u64, 200u64)
+
+    // Raw bytes land at b unchanged except FLAGS gains MOVED.
+    assert c8[OFF_MAT + b] == MAT_GOLD
+    assert c8[OFF_VARIANT + b] == 200u8
+    assert c8[OFF_LIFE + b] == 17u8
+    assert c8[OFF_FLAGS + b] == (0xF0u8 | FLAG_MOVED)
+    assert c8[OFF_MASS + b] == 255u8
+    assert c8[OFF_VEL_X + b] == 1u8
+    assert c8[OFF_VEL_Y + b] == 255u8
+    assert c8[OFF_CHARGE + b] == 0u8
+    assert c32[OFF_TEMP + b] == MAX_TEMP
+    assert c32[OFF_ENTHALPY + b] == -1i32
+    assert c32[OFF_STORE + b] == 123456i32
+
+    // Cleared air defaults move to a; air flags 0 gains MOVED.
+    assert c8[OFF_MAT + a] == MAT_AIR
+    assert c8[OFF_MASS + a] == 0u8
+    assert c8[OFF_FLAGS + a] == FLAG_MOVED
+    assert c8[OFF_VEL_X + a] == VEL_ZERO
+    assert c8[OFF_CHARGE + a] == CHARGE_ZERO
+    assert c32[OFF_TEMP + a] == AMBIENT_TEMP
+    assert c32[OFF_ENTHALPY + a] == 47200i32
+    assert c32[OFF_STORE + a] == 0i32
+    assert compute_total_mass(c8) == m0
+}
+
+test "swap_cells rejects out-of-range endpoints without writes" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    clear_world(mut c8, mut c32, mut f, mut s, 5u64)
+    place_cell(mut c8, mut c32, mut f, 5u64, 5u64, MAT_SAND, 0u8, 3000i32)
+    let h0 = alchemy_checksum(c8, c32, f)
+    let idx = cell_idx(5u64, 5u64)
+    assert (c8[OFF_FLAGS + idx] & FLAG_MOVED) == 0u8
+
+    swap_cells(mut c8, mut c32, mut f, 512u64, 0u64, 0u64, 0u64)
+    assert alchemy_checksum(c8, c32, f) == h0
+    swap_cells(mut c8, mut c32, mut f, 0u64, 0u64, 0u64, 320u64)
+    assert alchemy_checksum(c8, c32, f) == h0
+    swap_cells(mut c8, mut c32, mut f, 999u64, 999u64, 0u64, 0u64)
+    assert alchemy_checksum(c8, c32, f) == h0
+    assert (c8[OFF_FLAGS + idx] & FLAG_MOVED) == 0u8
+}
+
+// Mass accounting and seeded Tape swap property
+
+test "mass counts packets but not air or fire" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    clear_world(mut c8, mut c32, mut f, mut s, 77u64)
+    assert compute_total_mass(c8) == 0i64
+
+    place_cell(mut c8, mut c32, mut f, 1u64, 1u64, MAT_SAND, 0u8, 3000i32)
+    place_cell(mut c8, mut c32, mut f, 2u64, 2u64, MAT_WATER, 0u8, 3000i32)
+    place_cell(mut c8, mut c32, mut f, 3u64, 3u64, MAT_WOOD, 0u8, 3000i32)
+    place_cell(mut c8, mut c32, mut f, 4u64, 4u64, MAT_FIRE, 0u8, 3000i32)
+    place_cell(mut c8, mut c32, mut f, 5u64, 5u64, MAT_AIR, 0u8, 3000i32)
+    assert compute_total_mass(c8) == 72i64
+}
+
+test "tape random swap_cells preserves mass and lane pairing" (seed: u64, mut t: std.Tape) {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+
+    // One nonzero-mass sand packet starts the chain; each swap carries it to
+    // the previous destination while the old site receives the destination.
+    seed_init(mut f, seed)
+    let cur_x = t.uint_span(0u64, W - 1u64)
+    let cur_y = t.uint_span(0u64, H - 1u64)
+    let start_var = t.uint_span(0u64, 255u64).to_u8()
+    let start_temp = t.uint_span(50u64, 8000u64).to_i32()
+    place_cell(mut c8, mut c32, mut f, cur_x, cur_y, MAT_SAND, start_var, start_temp)
+
+    let mass0 = compute_total_mass(c8)
+    assert mass0 == STD_MASS.to_i64()
+
+    let steps = t.uint_span(6u64, 14u64)
+    for _step in 0..steps {
+        let nx = t.uint_span(0u64, W - 1u64)
+        let ny = t.uint_span(0u64, H - 1u64)
+        let a = cell_idx(cur_x, cur_y)
+        let b = cell_idx(nx, ny)
+
+        let a8: [u8; 8] = [
+            c8[OFF_MAT + a], c8[OFF_VARIANT + a], c8[OFF_LIFE + a], c8[OFF_FLAGS + a],
+            c8[OFF_MASS + a], c8[OFF_VEL_X + a], c8[OFF_VEL_Y + a], c8[OFF_CHARGE + a],
+        ]
+        let b8: [u8; 8] = [
+            c8[OFF_MAT + b], c8[OFF_VARIANT + b], c8[OFF_LIFE + b], c8[OFF_FLAGS + b],
+            c8[OFF_MASS + b], c8[OFF_VEL_X + b], c8[OFF_VEL_Y + b], c8[OFF_CHARGE + b],
+        ]
+        let a32: [i32; 3] = [c32[OFF_TEMP + a], c32[OFF_ENTHALPY + a], c32[OFF_STORE + a]]
+        let b32: [i32; 3] = [c32[OFF_TEMP + b], c32[OFF_ENTHALPY + b], c32[OFF_STORE + b]]
+
+        swap_cells(mut c8, mut c32, mut f, cur_x, cur_y, nx, ny)
+
+        if a != b {
+            for p in 0..8u64 {
+                let off = p * N
+                if p != 3u64 {
+                    assert c8[off + a] == b8[p]
+                    assert c8[off + b] == a8[p]
+                }
+            }
+            assert c8[OFF_FLAGS + a] == (b8[3] | FLAG_MOVED)
+            assert c8[OFF_FLAGS + b] == (a8[3] | FLAG_MOVED)
+            for p in 0..3u64 {
+                let off = p * N
+                assert c32[off + a] == b32[p]
+                assert c32[off + b] == a32[p]
+            }
+        } else {
+            for p in 0..8u64 {
+                let off = p * N
+                if p != 3u64 {
+                    assert c8[off + a] == a8[p]
+                }
+            }
+            assert c8[OFF_FLAGS + a] == (a8[3] | FLAG_MOVED)
+            for p in 0..3u64 {
+                assert c32[p * N + a] == a32[p]
+            }
+        }
+
+        // The packet arrives at b (or stays at a when both endpoints match).
+        assert c8[OFF_MAT + b] == MAT_SAND
+        assert c8[OFF_MASS + b] == STD_MASS
+        assert c8[OFF_MASS + a] == b8[4]
+        cur_x = nx
+        cur_y = ny
+    }
+
+    assert compute_total_mass(c8) == mass0
+}
+
+// Checksum determinism and sensitivity
+
+test "alchemy_checksum is deterministic and sensitive to authoritative lanes" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    let seed: u64 = 0x1122334455667788u64
+    clear_world(mut c8, mut c32, mut f, mut s, seed)
+    let h0 = alchemy_checksum(c8, c32, f)
+    assert h0 != 0u64
+    assert alchemy_checksum(c8, c32, f) == h0
+
+    // Seed sensitivity plus repeatability after clearing a different seed.
+    clear_world(mut c8, mut c32, mut f, mut s, seed + 1u64)
+    assert alchemy_checksum(c8, c32, f) != h0
+    clear_world(mut c8, mut c32, mut f, mut s, seed)
+    assert alchemy_checksum(c8, c32, f) == h0
+
+    // Every cells_u8 plane is authoritative.
+    for p in 0..8u64 {
+        let off = p * N + 123u64
+        let old = c8[off]
+        c8[off] = old ^ 1u8
+        assert alchemy_checksum(c8, c32, f) != h0
+        c8[off] = old
+        assert alchemy_checksum(c8, c32, f) == h0
+    }
+
+    // Every cells_i32 plane is authoritative.
+    for p in 0..3u64 {
+        let off = p * N + 123u64
+        let old = c32[off]
+        c32[off] = old + 1i32
+        assert alchemy_checksum(c8, c32, f) != h0
+        c32[off] = old
+        assert alchemy_checksum(c8, c32, f) == h0
+    }
+
+    // Canonical header slots are authoritative.
+    let header_slots: [u64; 10] = [
+        HDR_TICK, HDR_SEED_LO, HDR_SEED_HI, HDR_RNG_LO, HDR_RNG_HI,
+        HDR_AMBIENT_TEMP, HDR_GRAVITY_Y, HDR_SUN_INTENSITY,
+        HDR_PRESET_ID, HDR_VERSION,
+    ]
+    for i in 0..10u64 {
+        let slot = header_slots[i]
+        let old = f[slot]
+        f[slot] = old + 1i32
+        assert alchemy_checksum(c8, c32, f) != h0
+        f[slot] = old
+        assert alchemy_checksum(c8, c32, f) == h0
+    }
+
+    // Every field plane from chunk masks through coarse O2 is authoritative.
+    let field_offsets: [u64; 8] = [
+        OFF_CHUNK_ACTIVE + 3u64, OFF_PRESSURE + 7u64, OFF_VEL_FX + 1u64,
+        OFF_VEL_FY + 1u64, OFF_LIGHT_R + 2u64, OFF_LIGHT_G + 2u64,
+        OFF_LIGHT_B + 2u64, OFF_O2 + 5u64,
+    ]
+    for i in 0..8u64 {
+        let off = field_offsets[i]
+        let old = f[off]
+        f[off] = old + 1i32
+        assert alchemy_checksum(c8, c32, f) != h0
+        f[off] = old
+        assert alchemy_checksum(c8, c32, f) == h0
+    }
+
+    // Derived/cached header slots are excluded from the canonical digest.
+    let excluded: [u64; 16] = [
+        HDR_ACTIVE_CHUNKS, HDR_ACTIVE_CELLS,
+        HDR_TOTAL_MASS_LO, HDR_TOTAL_MASS_HI,
+        HDR_TOTAL_ENERGY_LO, HDR_TOTAL_ENERGY_HI,
+        HDR_CHECKSUM_LO, HDR_CHECKSUM_HI,
+        HDR_REACTIONS_TICK, HDR_RAYS_TRACED, HDR_ARCS_FIRED, HDR_STEP_US,
+        HDR_SND_SAND, HDR_SND_GLASS, 100u64, 255u64,
+    ]
+    for i in 0..16u64 {
+        let slot = excluded[i]
+        let old = f[slot]
+        f[slot] = old + 1i32
+        assert alchemy_checksum(c8, c32, f) == h0
+        f[slot] = old
+    }
+
+    // Direct mutation of a lane restores the exact digest when reverted.
+    let idx = cell_idx(33u64, 44u64)
+    let old_mat = c8[OFF_MAT + idx]
+    c8[OFF_MAT + idx] = MAT_STONE
+    assert alchemy_checksum(c8, c32, f) != h0
+    c8[OFF_MAT + idx] = old_mat
+    assert alchemy_checksum(c8, c32, f) == h0
+}
+
+test "checksum changes across placement and swap, restores on inverse" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    clear_world(mut c8, mut c32, mut f, mut s, 0xabcdu64)
+    let h0 = alchemy_checksum(c8, c32, f)
+
+    place_cell(mut c8, mut c32, mut f, 10u64, 10u64, MAT_SAND, 0u8, 4000i32)
+    let h1 = alchemy_checksum(c8, c32, f)
+    assert h1 != h0
+    place_cell(mut c8, mut c32, mut f, 20u64, 20u64, MAT_WATER, 0u8, 3000i32)
+    let h2 = alchemy_checksum(c8, c32, f)
+    assert h2 != h1
+
+    let a = cell_idx(10u64, 10u64)
+    let b = cell_idx(20u64, 20u64)
+    let af = c8[OFF_FLAGS + a]
+    let bf = c8[OFF_FLAGS + b]
+
+    swap_cells(mut c8, mut c32, mut f, 10u64, 10u64, 20u64, 20u64)
+    let h3 = alchemy_checksum(c8, c32, f)
+    assert h3 != h2
+
+    // Same two endpoints: wake masks are already set, so only MOVED differs.
+    swap_cells(mut c8, mut c32, mut f, 10u64, 10u64, 20u64, 20u64)
+    c8[OFF_FLAGS + a] = af
+    c8[OFF_FLAGS + b] = bf
+    assert alchemy_checksum(c8, c32, f) == h2
+    assert compute_total_mass(c8) == 48i64
+}
+
+// Zero-allocation @budget wrappers (hot entry points)
+
+@budget(max_heap_allocs: 0)
+priv fn budget_swap_cells(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32]) -> i64 {
+    swap_cells(mut cells_u8, mut cells_i32, mut fields_i32, 12u64, 34u64, 34u64, 12u64)
+    compute_total_mass(cells_u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_place_cell(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32]) -> i64 {
+    place_cell(mut cells_u8, mut cells_i32, mut fields_i32, 12u64, 34u64, MAT_SAND, 1u8, 3000i32)
+    compute_total_mass(cells_u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_alchemy_checksum(cells_u8: [u8], cells_i32: [i32], fields_i32: [i32]) -> u64 {
+    alchemy_checksum(cells_u8, cells_i32, fields_i32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_alchemy_brush(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32]) -> u32 {
+    alchemy_brush(mut cells_u8, mut cells_i32, mut fields_i32, 100i32, 100i32, 104i32, 100i32, 2i32, MAT_WATER.to_u32(), 0u32)
+}
+
+test "hot entrypoints perform zero heap allocations under @budget" {
+    let c8v = Vec.zeroed_u8(CELLS_U8_LEN)
+    let c32v = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fv = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let sv = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let c8 = c8v.view_of_mut()
+    let c32 = c32v.view_of_mut()
+    let f = fv.view_of_mut()
+    let s = sv.view_of_mut()
+
+    clear_world(mut c8, mut c32, mut f, mut s, 0x5a5au64)
+    assert compute_total_mass(c8) == 0i64
+
+    let before = std.perf.heap_allocs()
+    let mass_place = budget_place_cell(mut c8, mut c32, mut f)
+    let mass_swap = budget_swap_cells(mut c8, mut c32, mut f)
+    let hb = budget_alchemy_checksum(c8, c32, f)
+    let affected = budget_alchemy_brush(mut c8, mut c32, mut f)
+    let after = std.perf.heap_allocs()
+
+    assert after == before
+    assert mass_place == 24i64
+    assert mass_swap == 24i64
+    assert c8[OFF_MAT + cell_idx(12u64, 34u64)] == MAT_AIR
+    assert c8[OFF_MAT + cell_idx(34u64, 12u64)] == MAT_SAND
+    assert hb != 0u64
+    assert affected > 0u32
+    assert c8[OFF_MAT + cell_idx(100u64, 100u64)] == MAT_WATER
+    assert c8[OFF_MAT + cell_idx(104u64, 100u64)] == MAT_WATER
+    assert compute_total_mass(c8) > 24i64
+}
+
+test "reset scrubs reused arenas and placement initializes finite inventories" {
+    let bytes = Vec.filled(CELLS_U8_LEN, 255u8)
+    let words = Vec.filled(CELLS_I32_LEN, -1i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, -1i32)
+    let scratch = Vec.filled(SCRATCH_I32_LEN, -1i32)
+    let b = bytes.view_of_mut()
+    let c = words.view_of_mut()
+    let f = fields.view_of_mut()
+    let s = scratch.view_of_mut()
+    clear_world(mut b, mut c, mut f, mut s, 1)
+    assert compute_total_mass(b) == 0
+    assert f[OFF_O2 + CN - 1] > 0 && f[OFF_PRESSURE] == 0
+    assert f[HDR_ACTIVE_CHUNKS] == 640 && f[OFF_CHUNK_ACTIVE + CHN - 1] == 1
+    assert s[OFF_OPT_OVERLAY] == 0 && s[SCRATCH_I32_LEN - 1] == 0
+    assert c[OFF_TEMP + N - 1] == AMBIENT_TEMP
+    assert b[OFF_CHARGE + N - 1] == CHARGE_ZERO && b[OFF_VEL_Y] == VEL_ZERO
+    let ids: [u8; 8] = [MAT_LAVA, MAT_LIQUID_NITROGEN, MAT_ICE, MAT_SNOW, MAT_FIRE, MAT_PLASMA, MAT_MOLTEN_METAL, MAT_MOLTEN_GLASS]
+    let temps: [i32; 8] = [15500, 700, 2600, 2650, 14000, 32000, 19000, 17500]
+    for i in 0..8u64 {
+        place_cell(mut b, mut c, mut f, i, 0, ids[i], 0, 0)
+        assert c[OFF_TEMP + i] == temps[i]
+        assert c[OFF_ENTHALPY + i] == mat_c_heat(ids[i]).to_i32() * temps[i]
+    }
+    assert b[OFF_VARIANT + 6] == MAT_IRON
+    place_cell(mut b, mut c, mut f, 0, 0, MAT_BATTERY, 0, 0)
+    assert c[OFF_STORE] == 20000
+    place_cell(mut b, mut c, mut f, 0, 0, MAT_PHILOSOPHERS_STONE, 0, 0)
+    assert c[OFF_STORE] == 120
+    place_cell(mut b, mut c, mut f, 0, 0, MAT_ALKAHEST, 0, 0)
+    assert b[OFF_LIFE] == 80 && c[OFF_STORE] == 0
+    place_cell(mut b, mut c, mut f, 0, 0, MAT_ACID, 0, 100000)
+    assert b[OFF_LIFE] == 60 && c[OFF_TEMP] == MAX_TEMP
+}
+
+// Golden values captured from the wasm32 release build, including a stroke
+// spanning both world corners and the full scratch bitset.
+test "native replay agrees with wasm32 brush and checksum" {
+    let bytes = Vec.zeroed_u8(CELLS_U8_LEN)
+    let words = Vec.filled(CELLS_I32_LEN, 0i32)
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let scratch = Vec.filled(SCRATCH_I32_LEN, 0i32)
+    let b = bytes.view_of_mut()
+    let c = words.view_of_mut()
+    let f = fields.view_of_mut()
+    let s = scratch.view_of_mut()
+    clear_world(mut b, mut c, mut f, mut s, 1)
+    assert alchemy_checksum(b, c, f).to_i64() == -910489407428690874i64
+    let counts: [u32; 8] = [36722, 0, 0, 36722, 36722, 36722, 36722, 36721]
+    for mode in 0..8u64 {
+        assert alchemy_brush(mut b, mut c, mut f, 0, 0, 511, 319, 32, 13, mode.to_u32()) == counts[mode]
+    }
+    assert alchemy_checksum(b, c, f) == 8458508312567229628u64
+}
+
+test "wake halo clips at borders and step flags preserve persistent bits" {
+    let fields = Vec.filled(FIELDS_I32_LEN, 0i32)
+    let f = fields.view_of_mut()
+    wake_chunk_xy(mut f, 0, 0)
+    assert f[OFF_CHUNK_ACTIVE + CHW + 1] == 1
+    assert f[OFF_CHUNK_ACTIVE + CHW - 1] == 0
+    assert advance_chunk_masks(mut f) == 4
+    assert f[HDR_ACTIVE_CELLS] == 1024
+    assert advance_chunk_masks(mut f) == 0
+    wake_chunk_xy(mut f, CHUNK, CHUNK)
+    assert advance_chunk_masks(mut f) == 9
+    let bytes = Vec.filled(CELLS_U8_LEN, 255u8)
+    let b = bytes.view_of_mut()
+    clear_step_flags(mut b)
+    assert get_flags(b, 0) == (GRAIN_MASK | FLAG_WET | FLAG_BURNING)
+    assert get_flags(b, N - 1) == 252 && get_mass(b, 0) == 255
+    set_vel(mut b, 0, -200, 200)
+    assert get_vx(b, 0) == -128 && get_vy(b, 0) == 127
+    set_charge(mut b, 0, -17)
+    assert get_charge(b, 0) == -17
+}
+
+test "mix64 reference vectors" {
+    assert mix64(0u64) == 0u64
+    assert mix64(1u64) == 0x5692161d100b05e5u64
+    assert mix64(2u64) == 0xdbd238973a2b148au64
+    assert mix64(0x9e3779b97f4a7c15u64) == 0xe220a8397b1dcdafu64
+    assert mix64(0xffffffffffffffffu64) == 0xb4d055fcf2cbbd7bu64
+    assert mix64(0x0123456789abcdefu64) == 0xb2c058e4ebb5112cu64
+    assert mix64(0x8000000000000000u64) == 0x25c26ea579cea98au64
+}
+
+test "hash_cell is deterministic and order sensitive" {
+    assert hash_cell(0u64, 0u64, 0u64, 0u64, 0u64) == 0x727215a8u32
+    assert hash_cell(1u64, 0u64, 0u64, 0u64, 0u64) == 0x966c920fu32
+    assert hash_cell(0u64, 1u64, 0u64, 0u64, 0u64) == 0x0fb31129u32
+    assert hash_cell(0u64, 0u64, 1u64, 0u64, 0u64) == 0x646125b5u32
+    assert hash_cell(0u64, 0u64, 0u64, 1u64, 0u64) == 0x45fc5ab7u32
+    assert hash_cell(0u64, 0u64, 0u64, 0u64, 1u64) == 0x1cefa681u32
+    assert hash_cell(0xdeadbeefu64, 123456789u64, 511u64, 319u64, 7u64) == 0x8f451552u32
+    assert hash_cell(0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64) == 0x244dac22u32
+    // Swapping any ordered pair of inputs must change the hash.
+    assert hash_cell(42u64, 7u64, 1u64, 2u64, 3u64) != hash_cell(7u64, 42u64, 1u64, 2u64, 3u64)
+    assert hash_cell(1u64, 2u64, 3u64, 4u64, 5u64) != hash_cell(2u64, 1u64, 3u64, 4u64, 5u64)
+    assert hash_cell(1u64, 2u64, 3u64, 4u64, 5u64) != hash_cell(1u64, 2u64, 4u64, 3u64, 5u64)
+    assert hash_cell(1u64, 2u64, 3u64, 4u64, 5u64) != hash_cell(1u64, 2u64, 3u64, 5u64, 4u64)
+    // The all-zero coordinates of a nonzero seed/tick are not a fixed point.
+    assert hash_cell(42u64, 42u64, 0u64, 0u64, 0u64) != 0u32
+}
+
+test "rand_range bounds and edges" {
+    assert rand_range(0u32, 0u32) == 0u32
+    assert rand_range(0xffffffffu32, 0u32) == 0u32
+    assert rand_range(0u32, 1u32) == 0u32
+    assert rand_range(0xffffffffu32, 1u32) == 0u32
+    assert rand_range(0xffffffffu32, 3u32) == 2u32
+    assert rand_range(0xffffffffu32, 256u32) == 255u32
+    assert rand_range(0xffffffffu32, 0xffffffffu32) == 0xfffffffeu32
+    assert rand_range(0u32, 0xffffffffu32) == 0u32
+    // Multiply-high against max=256 is exactly the top byte.
+    for i in 0..256u64 {
+        let h: u32 = mix64(i).to_u32()
+        assert rand_range(h, 256u32) == (h >> 24)
+    }
+    // Exhaustive-ish bounds check over derived hashes for several max values.
+    for i in 0..1024u64 {
+        let h: u32 = mix64(i).to_u32()
+        assert rand_range(h, 3u32) < 3u32
+        assert rand_range(h, 256u32) < 256u32
+        assert rand_range(h, 0xffffffffu32) < 0xffffffffu32
+    }
+}
+
+test "seed_init packs halves and next_seed_rng matches splitmix" {
+    let f: [i32; 8] = [0i32; 8]
+    seed_init(mut f, 0x0123456789abcdefu64)
+    assert f[HDR_SEED_LO] == 0x89abcdefu32.to_i32()
+    assert f[HDR_SEED_HI] == 0x01234567u32.to_i32()
+    assert f[HDR_RNG_LO] == f[HDR_SEED_LO]
+    assert f[HDR_RNG_HI] == f[HDR_SEED_HI]
+
+    // Seed zero: first two SplitMix64 outputs.
+    seed_init(mut f, 0u64)
+    assert next_seed_rng(mut f) == 0xe220a8397b1dcdafu64
+    assert next_seed_rng(mut f) == 0x6e789e6aa1b965f4u64
+    assert f[HDR_SEED_LO] == 0i32 && f[HDR_SEED_HI] == 0i32
+
+    // Seed 42: first two outputs; seed slots stay unchanged.
+    seed_init(mut f, 42u64)
+    assert next_seed_rng(mut f) == 0xbdd732262feb6e95u64
+    assert next_seed_rng(mut f) == 0x28efe333b266f103u64
+    assert f[HDR_SEED_LO] == 42i32 && f[HDR_SEED_HI] == 0i32
+
+    // High-bit set on both halves must round-trip without sign extension.
+    seed_init(mut f, 0xffffffffffffffffu64)
+    assert f[HDR_SEED_LO] == 0xffffffffu32.to_i32()
+    assert f[HDR_SEED_HI] == 0xffffffffu32.to_i32()
+    assert next_seed_rng(mut f) == 0xe4d971771b652c20u64
+    assert f[HDR_SEED_LO] == 0xffffffffu32.to_i32()
+}
+
+test "sound counters saturate and cannot overwrite control slots" {
+    let f: [i32; 32] = [0; 32]
+    add_sound_telemetry(mut f, HDR_TICK, 44)
+    add_sound_telemetry(mut f, HDR_TOTAL_MASS_LO, 19)
+    assert f[HDR_TICK] == 0 && f[HDR_TOTAL_MASS_LO] == 0
+    add_sound_telemetry(mut f, HDR_SND_FIRE, std.i32.MAX)
+    add_sound_telemetry(mut f, HDR_SND_FIRE, 1)
+    assert f[HDR_SND_FIRE] == std.i32.MAX
+    add_sound_telemetry(mut f, HDR_SND_FIRE, std.i32.MIN)
+    assert f[HDR_SND_FIRE] == 0
+}
+
+// Table conformance tests for the 121-row material table and alloy thresholds.
+// Expected values come from spec/materials/* published on the shared board.
+
+priv const MATERIAL_COUNT: u64 = 121u64
+
+// Unique phase thresholds across all rows (dK). Dispatch can only change at
+// these values, so boundary temperatures plus the temperature range endpoints
+// cover every distinct phase configuration.
+priv const SPEC_THRESHOLDS: [i32; 36] = [
+    764i32, 784i32, 2520i32, 2710i32, 2750i32, 3490i32,
+    3530i32, 3710i32, 3750i32, 3780i32, 3800i32, 3860i32,
+    3900i32, 5050i32, 5600i32, 6000i32, 6930i32, 9330i32,
+    12350i32, 13370i32, 13580i32, 14000i32, 14500i32, 15000i32,
+    15200i32, 16500i32, 16600i32, 16800i32, 16870i32, 17000i32,
+    17100i32, 17200i32, 18030i32, 18110i32, 19800i32, 36950i32,
+]
+
+// Expected RGB24 (#RRGGBB) bytes for all 121 materials, ID 0..120.
+priv const SPEC_RGB24: [u32; 121] = [
+    0x14191Bu32, 0xC8A45Cu32, 0x8B8174u32, 0x6F4B32u32, 0xB05F3Cu32, 0xD9CFC0u32, 0xE3D69Au32, 0x434D46u32,
+    0x9E968Cu32, 0xD3E3EAu32, 0xB58F5Au32, 0x9AACA2u32, 0x667080u32, 0x3D86A6u32, 0x4C9A93u32, 0x6A4E10u32,
+    0x8FA0B5u32, 0xE0521Cu32, 0x8FD9E8u32, 0x6E4034u32, 0x70AFD0u32, 0xC98A28u32, 0x53523Fu32, 0xE39A45u32,
+    0xD8B56Au32, 0x7EB8C7u32, 0xCC93B4u32, 0xC1D2D0u32, 0x625B54u32, 0x81998Cu32, 0x8D8DC0u32, 0xB9BD5Fu32,
+    0x55A5A0u32, 0x7FAE6Au32, 0xB98054u32, 0xD8C78Fu32, 0xA6769Au32, 0x767A72u32, 0x3E4D5Bu32, 0x9CC8DCu32,
+    0x8A6238u32, 0x9C4D3Cu32, 0x8E8A8Cu32, 0xC8BE9Eu32, 0xCBC2D6u32, 0x4A5C54u32, 0xC9B24Au32, 0x9C7034u32,
+    0x454F2Fu32, 0xC37044u32, 0x6E7B89u32, 0xC9A227u32, 0xD6CDDAu32, 0x9F5A39u32, 0x4E9FB0u32, 0x758E96u32,
+    0xA9B2B8u32, 0x917E87u32, 0x555D70u32, 0x9291AAu32, 0xA89F9Du32, 0xEB722Bu32, 0xB23E20u32, 0x9B72F0u32,
+    0xBFE6FFu32, 0x4F5932u32, 0x814430u32, 0xCDA57Du32, 0xBC5343u32, 0x9E8A60u32, 0x9F3E46u32, 0xFFD25Eu32,
+    0xFFF2CEu32, 0x789A4Bu32, 0x71849Eu32, 0x8A78A8u32, 0xB84241u32, 0xB0AC97u32, 0xCDB4A7u32, 0x7FA9B0u32,
+    0x6B6278u32, 0x624C50u32, 0x6E6A55u32, 0xA97F3Eu32, 0x37574Cu32, 0xA99143u32, 0x847145u32, 0x7A8C48u32,
+    0x4E9B4Au32, 0x5F7F38u32, 0x4F7352u32, 0x3C9175u32, 0xC87068u32, 0xBDAF72u32, 0xA47A58u32, 0xC27A30u32,
+    0xDCC45Cu32, 0x8FC7C0u32, 0xB9C6C7u32, 0x9E82D1u32, 0xABDCCFu32, 0xCDB1DFu32, 0xD7F3F5u32, 0xD8435Fu32,
+    0xC9D46Au32, 0x2F4F78u32, 0x4E8C8Eu32, 0xB5BA8Eu32, 0x7FB7A8u32, 0x8497A0u32, 0xD1D6B1u32, 0x2F8372u32,
+    0xCD7A50u32, 0xA9534Au32, 0xC35627u32, 0x5793A8u32, 0x979B50u32, 0x587779u32, 0x805D4Au32, 0x7A5A9Au32,
+    0x4D675Eu32,
+]
+
+// Alloy melt thresholds keyed by origin material id, from spec/materials/alloys.
+priv const ALLOY_ORIGINS: [u8; 13] = [49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 12]
+priv const ALLOY_MELT: [i32; 13] = [
+    13580i32, 18110i32, 13370i32, 12350i32, 13580i32, 15000i32,
+    16870i32, 9330i32, 36950i32, 6000i32, 6930i32, 5050i32, 18110i32,
+]
+
+priv fn pack_abgr(rgb24: u32) -> u32 {
+    let r: u32 = (rgb24 >> 16) & 0xFFu32
+    let g: u32 = (rgb24 >> 8) & 0xFFu32
+    let b: u32 = rgb24 & 0xFFu32
+    0xFF000000u32 | (b << 16) | (g << 8) | r
+}
+
+// Phase-policy dispatch for one packet at one temperature. A zero threshold
+// or zero target is disabled; air is never a target.
+priv fn phase_at(id: u8, temp: i32) -> u8 {
+    let freeze: i32 = mat_t_freeze(id)
+    let low: u8 = mat_phase_low(id)
+    if freeze > 0i32 && temp < freeze && low != 0u8 {
+        return low
+    }
+    let melt: i32 = mat_t_melt(id)
+    let boil: i32 = mat_t_boil(id)
+    let high_thr: i32 = if melt > 0i32 { melt } else { boil }
+    let high: u8 = mat_phase_high(id)
+    if high_thr > 0i32 && temp > high_thr && high != 0u8 {
+        return high
+    }
+    id
+}
+
+priv fn phase_ladder_acyclic(start: u8, temp: i32) -> bool {
+    let cur: u8 = start
+    let prev: u8 = 0xFFu8
+    for _ in 0..MATERIAL_COUNT {
+        let nxt: u8 = phase_at(cur, temp)
+        if nxt == cur {
+            return true
+        }
+        if nxt == prev {
+            return false
+        }
+        prev = cur
+        cur = nxt
+    }
+    false
+}
+
+priv fn is_spec_threshold(value: i32) -> bool {
+    for i in 0..36u64 {
+        if SPEC_THRESHOLDS[i] == value {
+            return true
+        }
+    }
+    false
+}
+
+test "all 121 materials have valid state and positive heat capacity" {
+    assert mat_state(MAT_AIR) == STATE_VACUUM
+    for i in 0..MATERIAL_COUNT {
+        let id: u8 = i.to_u8()
+        assert mat_family(id) <= 9u8
+        if i == 0u64 {
+            assert mat_state(id) == STATE_VACUUM
+        } else {
+            assert mat_state(id) >= STATE_SOLID
+            assert mat_state(id) <= STATE_MECH
+        }
+        assert mat_c_heat(id) > 0u8
+        assert mat_k_therm(id) > 0u8
+        assert mat_dielectric(id) >= 1u8
+        assert mat_dispersion(id) <= 8u8
+        assert mat_magnetic(id) <= 1u8
+        assert mat_bio_role(id) <= 12u8
+        assert mat_ior_r(id) >= 100u8
+        assert mat_ior_g(id) >= 100u8
+        assert mat_ior_b(id) >= 100u8
+    }
+
+    // Air plus ten families of twelve: 13 in family 0, 12 in each other.
+    for fam in 0..10u64 {
+        let count: u64 = 0u64
+        for i in 0..MATERIAL_COUNT {
+            if mat_family(i.to_u8()) == fam.to_u8() {
+                count = count + 1u64
+            }
+        }
+        if fam == 0u64 {
+            assert count == 13u64
+        } else {
+            assert count == 12u64
+        }
+    }
+}
+
+test "phase thresholds and targets are well formed" {
+    for i in 0..MATERIAL_COUNT {
+        let id: u8 = i.to_u8()
+        let low: u8 = mat_phase_low(id)
+        let high: u8 = mat_phase_high(id)
+        let freeze: i32 = mat_t_freeze(id)
+        let melt: i32 = mat_t_melt(id)
+        let boil: i32 = mat_t_boil(id)
+        let ignite: i32 = mat_t_ignite(id)
+        let high_thr: i32 = if melt > 0i32 { melt } else { boil }
+        let latent: i32 = mat_latent_heat(id)
+
+        if low == 0u8 {
+            assert freeze == 0i32
+        } else {
+            assert low >= 1u8 && low <= 120u8
+            assert low != id
+            assert freeze > 0i32
+            assert is_spec_threshold(freeze)
+        }
+        if high == 0u8 {
+            assert high_thr == 0i32
+        } else {
+            assert high >= 1u8 && high <= 120u8
+            assert high != id
+            assert high_thr > 0i32
+            assert is_spec_threshold(high_thr)
+        }
+        assert latent >= 0i32
+        if low == 0u8 && high == 0u8 {
+            assert latent == 0i32
+        } else {
+            assert latent > 0i32
+        }
+        if freeze > 0i32 {
+            assert freeze >= MIN_TEMP && freeze <= MAX_TEMP
+        }
+        if melt > 0i32 {
+            assert melt >= MIN_TEMP && melt <= MAX_TEMP
+        }
+        if boil > 0i32 {
+            assert boil >= MIN_TEMP && boil <= MAX_TEMP
+        }
+        if ignite > 0i32 {
+            assert ignite >= MIN_TEMP && ignite <= MAX_TEMP
+        }
+        if freeze > 0i32 && high_thr > 0i32 {
+            assert freeze <= high_thr
+        }
+        if melt > 0i32 && boil > 0i32 {
+            assert melt < boil
+        }
+    }
+}
+
+test "phase dispatch respects strict transition boundaries" {
+    for i in 0..MATERIAL_COUNT {
+        let id: u8 = i.to_u8()
+        let low: u8 = mat_phase_low(id)
+        let high: u8 = mat_phase_high(id)
+        let freeze: i32 = mat_t_freeze(id)
+        let melt: i32 = mat_t_melt(id)
+        let boil: i32 = mat_t_boil(id)
+        let high_thr: i32 = if melt > 0i32 { melt } else { boil }
+
+        if freeze > 0i32 {
+            assert phase_at(id, freeze - 1i32) == low
+            assert phase_at(id, freeze) == id
+            if high_thr == 0i32 || freeze + 1i32 < high_thr {
+                assert phase_at(id, freeze + 1i32) == id
+            }
+        } else {
+            assert phase_at(id, MIN_TEMP) == id
+        }
+        if high_thr > 0i32 {
+            assert phase_at(id, high_thr) == id
+            assert phase_at(id, high_thr + 1i32) == high
+            if freeze == 0i32 || high_thr - 1i32 > freeze {
+                assert phase_at(id, high_thr - 1i32) == id
+            }
+        } else {
+            assert phase_at(id, MAX_TEMP) == id
+        }
+    }
+}
+
+test "phase ladders are acyclic across every temperature interval" {
+    for i in 0..MATERIAL_COUNT {
+        let id: u8 = i.to_u8()
+        assert phase_ladder_acyclic(id, MIN_TEMP)
+        assert phase_ladder_acyclic(id, MAX_TEMP)
+        for boundary in SPEC_THRESHOLDS {
+            assert phase_ladder_acyclic(id, boundary - 1)
+            assert phase_ladder_acyclic(id, boundary)
+            assert phase_ladder_acyclic(id, boundary + 1)
+        }
+    }
+}
+
+test "RGB table is unique and packed as little endian ABGR" {
+    for i in 0..MATERIAL_COUNT {
+        let id: u8 = i.to_u8()
+        let rgb24: u32 = SPEC_RGB24[i]
+        let packed: u32 = mat_rgb_abgr(id)
+        assert packed == pack_abgr(rgb24)
+        assert (packed >> 24) == 0xFFu32
+        assert packed != 0u32
+        for j in 0..i {
+            assert SPEC_RGB24[j] != rgb24
+            assert mat_rgb_abgr(j.to_u8()) != packed
+        }
+    }
+    assert mat_rgb_abgr(MAT_AIR) == 0xFF1B1914u32
+    assert mat_rgb_abgr(MAT_SAND) == 0xFF5CA4C8u32
+    assert mat_rgb_abgr(MAT_WATER) == 0xFFA6863Du32
+    assert mat_rgb_abgr(MAT_GOLD) == 0xFF27A2C9u32
+    assert mat_rgb_abgr(MAT_DRAIN) == 0xFF5E674Du32
+}
+
+test "air row and published physical anchors match spec" {
+    assert mat_family(MAT_AIR) == 0u8
+    assert mat_state(MAT_AIR) == 0u8
+    assert mat_density(MAT_AIR) == 0u8
+    assert mat_dispersion(MAT_AIR) == 0u8
+    assert mat_k_therm(MAT_AIR) == 4u8
+    assert mat_c_heat(MAT_AIR) == 16u8
+    assert mat_t_freeze(MAT_AIR) == 0i32
+    assert mat_t_melt(MAT_AIR) == 0i32
+    assert mat_t_boil(MAT_AIR) == 0i32
+    assert mat_t_ignite(MAT_AIR) == 0i32
+    assert mat_phase_low(MAT_AIR) == 0u8
+    assert mat_phase_high(MAT_AIR) == 0u8
+    assert mat_latent_heat(MAT_AIR) == 0i32
+    assert mat_conductance(MAT_AIR) == 0u8
+    assert mat_dielectric(MAT_AIR) == 60u8
+    assert mat_ior_r(MAT_AIR) == 100u8
+    assert mat_ior_g(MAT_AIR) == 100u8
+    assert mat_ior_b(MAT_AIR) == 100u8
+    assert mat_opacity(MAT_AIR) == 0u8
+    assert mat_reflectivity(MAT_AIR) == 0u8
+    assert mat_rgb_abgr(MAT_AIR) == 0xFF1B1914u32
+    assert mat_emissive(MAT_AIR) == 0u8
+    assert mat_flammable(MAT_AIR) == 0u8
+    assert mat_corrodible(MAT_AIR) == 0u8
+    assert mat_magnetic(MAT_AIR) == 0u8
+    assert mat_bio_role(MAT_AIR) == 0u8
+
+    // Density anchors.
+    assert mat_density(MAT_WATER) == 100u8
+    assert mat_density(MAT_BRINE) == 115u8
+    assert mat_density(MAT_OIL) == 85u8
+    assert mat_density(MAT_MERCURY) == 220u8
+    assert mat_density(MAT_LAVA) == 190u8
+    assert mat_density(MAT_ALCOHOL) == 90u8
+    assert mat_density(MAT_HONEY) == 140u8
+    assert mat_density(MAT_OXYGEN) == 15u8
+    assert mat_density(MAT_HYDROGEN) == 2u8
+    assert mat_density(MAT_STEAM) == 8u8
+    assert mat_density(MAT_SMOKE) == 10u8
+    assert mat_density(MAT_CARBON_DIOXIDE) == 22u8
+    assert mat_density(MAT_NITROGEN) == 14u8
+    assert mat_density(MAT_ACID_VAPOR) == 26u8
+    assert mat_density(MAT_HELIUM) == 3u8
+    assert mat_density(MAT_CHLORAMINE) == 28u8
+    assert mat_density(MAT_ACID) == 125u8
+
+    // Thermal conductivity anchors.
+    assert mat_k_therm(MAT_WATER) == 30u8
+    assert mat_k_therm(MAT_STONE) == 45u8
+    assert mat_k_therm(MAT_WOOD) == 10u8
+    assert mat_k_therm(MAT_COPPER) == 220u8
+    assert mat_k_therm(MAT_IRON) == 140u8
+    assert mat_k_therm(MAT_SILVER) == 245u8
+    assert mat_k_therm(MAT_GLASS) == 35u8
+    assert mat_k_therm(MAT_DIAMOND) == 255u8
+    assert mat_k_therm(MAT_INSULATOR) == 1u8
+
+    // Conductance anchors.
+    assert mat_conductance(MAT_WATER) == 18u8
+    assert mat_conductance(MAT_BRINE) == 65u8
+    assert mat_conductance(MAT_MERCURY) == 130u8
+    assert mat_conductance(MAT_GRAPHITE) == 110u8
+    assert mat_conductance(MAT_COPPER) == 235u8
+    assert mat_conductance(MAT_IRON) == 150u8
+    assert mat_conductance(MAT_GOLD) == 210u8
+    assert mat_conductance(MAT_SILVER) == 245u8
+    assert mat_conductance(MAT_SUPERCONDUCTOR) == 255u8
+    assert mat_conductance(MAT_SILICON) == 90u8
+    assert mat_conductance(MAT_RUBBER) == 0u8
+    assert mat_conductance(MAT_GLASS) == 0u8
+    assert mat_conductance(MAT_INSULATOR) == 0u8
+
+    // Dielectric, opacity, and reflectivity anchors.
+    assert mat_dielectric(MAT_STEAM) == 35u8
+    assert mat_dielectric(MAT_RUBBER) == 250u8
+    assert mat_dielectric(MAT_GLASS) == 220u8
+    assert mat_opacity(MAT_WATER) == 28u8
+    assert mat_opacity(MAT_SMOKE) == 120u8
+    assert mat_opacity(MAT_STONE) == 255u8
+    assert mat_opacity(MAT_GLASS) == 14u8
+    assert mat_opacity(MAT_PRISM) == 18u8
+    assert mat_opacity(MAT_DIAMOND) == 16u8
+    assert mat_reflectivity(MAT_MIRROR) == 250u8
+    assert mat_reflectivity(MAT_SILVER) == 210u8
+    assert mat_reflectivity(MAT_GOLD) == 185u8
+    assert mat_reflectivity(MAT_GLASS) == 25u8
+
+    // Refractive index triples.
+    assert mat_ior_r(MAT_WATER) == 133u8
+    assert mat_ior_g(MAT_WATER) == 133u8
+    assert mat_ior_b(MAT_WATER) == 133u8
+    assert mat_ior_r(MAT_GLASS) == 150u8
+    assert mat_ior_g(MAT_GLASS) == 150u8
+    assert mat_ior_b(MAT_GLASS) == 150u8
+    assert mat_ior_r(MAT_PRISM) == 148u8
+    assert mat_ior_g(MAT_PRISM) == 154u8
+    assert mat_ior_b(MAT_PRISM) == 162u8
+    assert mat_ior_r(MAT_DIAMOND) == 238u8
+    assert mat_ior_g(MAT_DIAMOND) == 242u8
+    assert mat_ior_b(MAT_DIAMOND) == 248u8
+}
+
+test "alloy melt and freeze thresholds match spec origins" {
+    for k in 0..13u64 {
+        let origin: u8 = ALLOY_ORIGINS[k]
+        let melt: i32 = ALLOY_MELT[k]
+        let freeze: i32 = melt - 80i32
+        assert alloy_melt_temp(origin) == melt
+        assert alloy_freeze_temp(origin) == freeze
+        assert alloy_freeze_temp(origin) == alloy_melt_temp(origin) - 80i32
+        assert alloy_melt_temp(origin) == mat_t_melt(origin)
+        assert mat_t_freeze(origin) == 0i32
+        assert mat_phase_high(origin) == MAT_MOLTEN_METAL
+    }
+
+    // Exactly thirteen origins (the twelve metals plus iron filings) route to
+    // molten metal, and each has an 80 dK hysteresis gap.
+    let origins: u64 = 0u64
+    for i in 0..MATERIAL_COUNT {
+        let id: u8 = i.to_u8()
+        if mat_phase_high(id) == MAT_MOLTEN_METAL {
+            origins = origins + 1u64
+            assert alloy_melt_temp(id) == mat_t_melt(id)
+            assert alloy_freeze_temp(id) == mat_t_melt(id) - 80i32
+            assert mat_t_melt(id) > 0i32
+        }
+    }
+    assert origins == 13u64
+}
+
+// Brush, inspection, and clear_world tests for alchemy_core.
+// alchemy_brush returns unique affected cells; radius clamps to 1..32 and
+// endpoints clamp directly onto the 512x320 grid.
+
+priv fn t_idx(x: u64, y: u64) -> u64 {
+    y * 512u64 + x
+}
+
+priv fn t_mat(cells_u8: [u8], x: u64, y: u64) -> u8 {
+    cells_u8[OFF_MAT + t_idx(x, y)]
+}
+
+priv fn t_count(cells_u8: [u8], want: u8) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..N {
+        if cells_u8[OFF_MAT + i] == want {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+priv fn t_snap(cells_u8: [u8]) -> Vec<u8> {
+    let out = Vec.zeroed_u8(N)
+    for i in 0..N {
+        out[i] = cells_u8[OFF_MAT + i]
+    }
+    out
+}
+
+test "clear_world initializes every arena plane deterministically" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sc = Vec.filled<i32>(SCRATCH_I32_LEN, 7i32)
+    c8[OFF_MAT] = 99u8
+    ci[OFF_TEMP] = 12345i32
+    f[HDR_TICK] = 77i32
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 0x0123456789abcdefu64)
+    assert c8.len() == CELLS_U8_LEN && ci.len() == CELLS_I32_LEN && f.len() == FIELDS_I32_LEN && sc.len() == SCRATCH_I32_LEN
+    assert t_count(c8.view_of(), MAT_AIR) == N
+    for i in 0..N {
+        assert c8[OFF_VEL_X + i] == VEL_ZERO && c8[OFF_VEL_Y + i] == VEL_ZERO && c8[OFF_CHARGE + i] == CHARGE_ZERO
+        assert ci[OFF_TEMP + i] == AMBIENT_TEMP && ci[OFF_STORE + i] == 0i32
+        assert ci[OFF_ENTHALPY + i] == mat_c_heat(MAT_AIR).to_i32() * AMBIENT_TEMP
+    }
+    assert c8[OFF_VARIANT] == 0u8 && c8[OFF_LIFE] == 0u8 && c8[OFF_FLAGS] == 0u8 && c8[OFF_MASS] == 0u8
+    assert f[HDR_TICK] == 0i32 && f[HDR_SEED_LO] == 0x89abcdefu32.to_i32() && f[HDR_SEED_HI] == 0x01234567u32.to_i32()
+    assert f[HDR_RNG_LO] == f[HDR_SEED_LO] && f[HDR_RNG_HI] == f[HDR_SEED_HI]
+    assert f[HDR_AMBIENT_TEMP] == AMBIENT_TEMP && f[HDR_GRAVITY_Y] == 1i32 && f[HDR_SUN_INTENSITY] == 128i32
+    assert f[HDR_VERSION] == ENGINE_VERSION.to_i32()
+    for i in 0..CN {
+        assert f[OFF_O2 + i] == 80i32
+    }
+    assert sc[0u64] == 0i32 && sc[OFF_TEMP_NEXT] == 0i32 && sc[SCRATCH_I32_LEN - 1u64] == 0i32
+    c8[OFF_MAT + 100u64] = 55u8
+    ci[OFF_TEMP + 100u64] = -9i32
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 0x0123456789abcdefu64)
+    assert c8[OFF_MAT + 100u64] == 0u8 && ci[OFF_TEMP + 100u64] == AMBIENT_TEMP
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 99u64)
+    assert f[HDR_SEED_LO] == 99i32 && f[HDR_SEED_HI] == 0i32 && f[HDR_RNG_LO] == 99i32
+}
+
+test "mode 0 paint_replace writes and replaces material cells" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sc = Vec.filled<i32>(SCRATCH_I32_LEN, 0i32)
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 7u64)
+    let ret = alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 100i32, 100i32, 110i32, 100i32, 1i32, MAT_SAND.to_u32(), 0u32)
+    assert ret == 35u32 && t_count(c8.view_of(), MAT_SAND) == 35u64
+    assert t_mat(c8.view_of(), 99u64, 100u64) == MAT_SAND && t_mat(c8.view_of(), 105u64, 99u64) == MAT_SAND
+    assert t_mat(c8.view_of(), 111u64, 100u64) == MAT_SAND && t_mat(c8.view_of(), 105u64, 101u64) == MAT_SAND
+    assert t_mat(c8.view_of(), 98u64, 100u64) == MAT_AIR && t_mat(c8.view_of(), 112u64, 100u64) == MAT_AIR
+    assert t_mat(c8.view_of(), 99u64, 99u64) == MAT_AIR && t_mat(c8.view_of(), 105u64, 98u64) == MAT_AIR
+    let i = t_idx(105u64, 100u64)
+    assert c8[OFF_VARIANT + i] == 0u8 && c8[OFF_LIFE + i] == 0u8 && (c8[OFF_FLAGS + i] & 15u8) == 0u8
+    assert c8[OFF_MASS + i] == mat_default_mass(MAT_SAND)
+    assert c8[OFF_VEL_X + i] == VEL_ZERO && c8[OFF_VEL_Y + i] == VEL_ZERO && c8[OFF_CHARGE + i] == CHARGE_ZERO
+    assert ci[OFF_TEMP + i] == AMBIENT_TEMP && ci[OFF_STORE + i] == 0i32
+    assert ci[OFF_ENTHALPY + i] == mat_c_heat(MAT_SAND).to_i32() * AMBIENT_TEMP
+    let ret2 = alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 100i32, 100i32, 110i32, 100i32, 1i32, MAT_WATER.to_u32(), 0u32)
+    assert ret2 == 35u32 && t_count(c8.view_of(), MAT_SAND) == 0u64 && t_count(c8.view_of(), MAT_WATER) == 35u64
+    assert c8[OFF_MASS + i] == mat_default_mass(MAT_WATER)
+}
+
+test "mode 1 paint_air_only leaves occupied cells untouched" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sc = Vec.filled<i32>(SCRATCH_I32_LEN, 0i32)
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 13u64)
+    let stone = alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 120i32, 120i32, 120i32, 120i32, 3i32, MAT_STONE.to_u32(), 0u32)
+    assert stone == 29u32 && t_count(c8.view_of(), MAT_STONE) == 29u64
+    let ret = alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 120i32, 120i32, 130i32, 120i32, 2i32, MAT_WATER.to_u32(), 1u32)
+    assert ret > 0u32 && t_count(c8.view_of(), MAT_WATER) == ret.to_u64()
+    assert t_count(c8.view_of(), MAT_STONE) == 29u64
+    assert t_mat(c8.view_of(), 120u64, 120u64) == MAT_STONE && t_mat(c8.view_of(), 120u64, 121u64) == MAT_STONE
+    assert t_mat(c8.view_of(), 130u64, 120u64) == MAT_WATER
+    let again = alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 120i32, 120i32, 130i32, 120i32, 2i32, MAT_LAVA.to_u32(), 1u32)
+    assert again == 0u32 && t_count(c8.view_of(), MAT_LAVA) == 0u64 && t_mat(c8.view_of(), 120u64, 120u64) == MAT_STONE
+}
+
+test "mode 2 spray_scatter is a deterministic sparse subset of paint" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sc = Vec.filled<i32>(SCRATCH_I32_LEN, 0i32)
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 4242u64)
+    let spray = alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 200i32, 160i32, 200i32, 160i32, 8i32, MAT_SNOW.to_u32(), 2u32)
+    assert spray > 0u32 && t_count(c8.view_of(), MAT_SNOW) == spray.to_u64()
+    let snap = t_snap(c8.view_of())
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 4242u64)
+    let full = alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 200i32, 160i32, 200i32, 160i32, 8i32, MAT_SNOW.to_u32(), 0u32)
+    assert full == 197u32 && spray < full && t_count(c8.view_of(), MAT_SNOW) == 197u64
+    for i in 0..N {
+        if snap[i] == MAT_SNOW {
+            assert c8[OFF_MAT + i] == MAT_SNOW
+        }
+    }
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 4242u64)
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 200i32, 160i32, 200i32, 160i32, 8i32, MAT_SNOW.to_u32(), 2u32) == spray
+    let diff: u64 = 0u64
+    for i in 0..N {
+        assert c8[OFF_MAT + i] == snap[i]
+    }
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 4243u64)
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 200i32, 160i32, 200i32, 160i32, 8i32, MAT_SNOW.to_u32(), 2u32) > 0u32
+    for i in 0..N {
+        if c8[OFF_MAT + i] != snap[i] {
+            diff = diff + 1u64
+        }
+    }
+    assert diff > 0u64
+}
+
+test "mode 3 erase clears cells and resets air state" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sc = Vec.filled<i32>(SCRATCH_I32_LEN, 0i32)
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 21u64)
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 150i32, 150i32, 150i32, 150i32, 4i32, MAT_CLAY.to_u32(), 0u32) == 49u32
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 150i32, 150i32, 150i32, 150i32, 2i32, 0u32, 3u32) == 13u32
+    assert t_count(c8.view_of(), MAT_CLAY) == 36u64
+    for xx in 148u64..=152u64 {
+        for yy in 148u64..=152u64 {
+            let dx: i64 = xx.to_i64() - 150i64
+            let dy: i64 = yy.to_i64() - 150i64
+            if dx * dx + dy * dy <= 4i64 {
+                assert t_mat(c8.view_of(), xx, yy) == MAT_AIR
+            }
+        }
+    }
+    assert t_mat(c8.view_of(), 150u64, 147u64) == MAT_CLAY && t_mat(c8.view_of(), 153u64, 150u64) == MAT_CLAY
+    let i = t_idx(150u64, 150u64)
+    assert c8[OFF_MASS + i] == 0u8 && c8[OFF_FLAGS + i] == 0u8 && c8[OFF_LIFE + i] == 0u8 && c8[OFF_VARIANT + i] == 0u8
+    assert c8[OFF_VEL_X + i] == VEL_ZERO && c8[OFF_VEL_Y + i] == VEL_ZERO && c8[OFF_CHARGE + i] == CHARGE_ZERO
+    assert ci[OFF_TEMP + i] == AMBIENT_TEMP && ci[OFF_STORE + i] == 0i32
+}
+
+test "mode 4 heat_wand adds 400K and clamps to MAX_TEMP" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sc = Vec.filled<i32>(SCRATCH_I32_LEN, 0i32)
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 31u64)
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 160i32, 160i32, 162i32, 160i32, 1i32, MAT_SAND.to_u32(), 0u32) == 11u32
+    let i0 = t_idx(160u64, 160u64)
+    let i1 = t_idx(161u64, 160u64)
+    let i2 = t_idx(162u64, 160u64)
+    ci[OFF_TEMP + i0] = 5000i32
+    ci[OFF_TEMP + i1] = 79900i32
+    ci[OFF_TEMP + i2] = 80000i32
+    let hot = alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 160i32, 160i32, 162i32, 160i32, 1i32, 0u32, 4u32)
+    assert hot == 10u32
+    assert ci[OFF_TEMP + i0] == 9000i32 && ci[OFF_TEMP + i1] == MAX_TEMP && ci[OFF_TEMP + i2] == MAX_TEMP
+    assert t_mat(c8.view_of(), 160u64, 160u64) == MAT_SAND && t_mat(c8.view_of(), 162u64, 160u64) == MAT_SAND
+    assert ci[OFF_TEMP + t_idx(158u64, 160u64)] == AMBIENT_TEMP && ci[OFF_TEMP + t_idx(160u64, 158u64)] == AMBIENT_TEMP
+}
+
+test "mode 5 cool_wand subtracts 300K and clamps to MIN_TEMP" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sc = Vec.filled<i32>(SCRATCH_I32_LEN, 0i32)
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 32u64)
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 170i32, 160i32, 172i32, 160i32, 1i32, MAT_SAND.to_u32(), 0u32) == 11u32
+    let i0 = t_idx(170u64, 160u64)
+    let i1 = t_idx(171u64, 160u64)
+    let i2 = t_idx(172u64, 160u64)
+    ci[OFF_TEMP + i0] = 5000i32
+    ci[OFF_TEMP + i1] = 150i32
+    ci[OFF_TEMP + i2] = 50i32
+    let cold = alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 170i32, 160i32, 172i32, 160i32, 1i32, 0u32, 5u32)
+    assert cold == 10u32
+    assert ci[OFF_TEMP + i0] == 2000i32 && ci[OFF_TEMP + i1] == MIN_TEMP && ci[OFF_TEMP + i2] == MIN_TEMP
+    assert t_mat(c8.view_of(), 170u64, 160u64) == MAT_SAND && t_mat(c8.view_of(), 172u64, 160u64) == MAT_SAND
+    assert ci[OFF_TEMP + t_idx(168u64, 160u64)] == AMBIENT_TEMP && ci[OFF_TEMP + t_idx(170u64, 158u64)] == AMBIENT_TEMP
+}
+
+test "mode 6 spark_volt adds charge without changing material or wrapping" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sc = Vec.filled<i32>(SCRATCH_I32_LEN, 0i32)
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 41u64)
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 180i32, 160i32, 182i32, 160i32, 1i32, MAT_COPPER.to_u32(), 0u32) == 11u32
+    let i0 = t_idx(180u64, 160u64)
+    let i1 = t_idx(181u64, 160u64)
+    let i2 = t_idx(182u64, 160u64)
+    c8[OFF_CHARGE + i1] = 255u8
+    c8[OFF_CHARGE + i2] = 0u8
+    let arcs_before = f[HDR_ARCS_FIRED]
+    let spark = alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 180i32, 160i32, 182i32, 160i32, 1i32, 0u32, 6u32)
+    assert spark == 10u32
+    assert t_mat(c8.view_of(), 180u64, 160u64) == MAT_COPPER && t_mat(c8.view_of(), 181u64, 160u64) == MAT_COPPER && t_mat(c8.view_of(), 182u64, 160u64) == MAT_COPPER
+    assert c8[OFF_CHARGE + i0] == 160u8 && c8[OFF_CHARGE + i1] == 255u8 && c8[OFF_CHARGE + i2] == 32u8
+    assert f[HDR_ARCS_FIRED] >= arcs_before
+}
+
+test "mode 7 vortex_push applies radial clamped velocity and preserves material" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sc = Vec.filled<i32>(SCRATCH_I32_LEN, 0i32)
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 51u64)
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 200i32, 160i32, 200i32, 160i32, 4i32, MAT_GRAVEL.to_u32(), 0u32) == 49u32
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 200i32, 160i32, 200i32, 160i32, 4i32, 0u32, 7u32) == 48u32
+    assert t_count(c8.view_of(), MAT_GRAVEL) == 49u64
+    let mid = t_idx(200u64, 160u64)
+    assert c8[OFF_VEL_X + mid] == VEL_ZERO && c8[OFF_VEL_Y + mid] == VEL_ZERO
+    assert c8[OFF_VEL_X + t_idx(202u64, 160u64)] == 144u8 && c8[OFF_VEL_X + t_idx(198u64, 160u64)] == 112u8
+    assert c8[OFF_VEL_Y + t_idx(200u64, 162u64)] == 144u8 && c8[OFF_VEL_Y + t_idx(200u64, 158u64)] == 112u8
+    assert c8[OFF_VEL_X + t_idx(202u64, 162u64)] == 144u8 && c8[OFF_VEL_Y + t_idx(202u64, 162u64)] == 144u8
+    assert c8[OFF_VEL_X + t_idx(198u64, 158u64)] == 112u8 && c8[OFF_VEL_Y + t_idx(198u64, 158u64)] == 112u8
+    for xx in 196u64..=204u64 {
+        for yy in 156u64..=164u64 {
+            let k = t_idx(xx, yy)
+            if c8[OFF_MAT + k] == MAT_GRAVEL {
+                assert c8[OFF_VEL_X + k] >= 96u8 && c8[OFF_VEL_X + k] <= 160u8
+                assert c8[OFF_VEL_Y + k] >= 96u8 && c8[OFF_VEL_Y + k] <= 160u8
+            }
+        }
+    }
+    assert c8[OFF_VEL_X + t_idx(205u64, 160u64)] == VEL_ZERO && c8[OFF_VEL_Y + t_idx(200u64, 155u64)] == VEL_ZERO
+}
+
+test "out-of-bounds endpoints clamp to the boundary and radius clamps to 1..32" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sc = Vec.filled<i32>(SCRATCH_I32_LEN, 0i32)
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 61u64)
+    // Off-grid endpoints clamp to the nearest border cell, then stamp r=1.
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), -10i32, 5i32, -1i32, 5i32, 0i32, MAT_SAND.to_u32(), 0u32) == 4u32
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 512i32, 5i32, 600i32, 5i32, 0i32, MAT_SAND.to_u32(), 0u32) == 4u32
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 5i32, -100i32, 5i32, -1i32, 0i32, MAT_SAND.to_u32(), 0u32) == 4u32
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 5i32, 320i32, 5i32, 400i32, 0i32, MAT_SAND.to_u32(), 0u32) == 4u32
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), -20i32, -20i32, -5i32, -5i32, 0i32, MAT_SAND.to_u32(), 0u32) == 3u32
+    assert t_count(c8.view_of(), MAT_SAND) == 19u64
+    assert t_mat(c8.view_of(), 0u64, 5u64) == MAT_SAND && t_mat(c8.view_of(), 1u64, 5u64) == MAT_SAND && t_mat(c8.view_of(), 0u64, 4u64) == MAT_SAND
+    assert t_mat(c8.view_of(), 511u64, 5u64) == MAT_SAND && t_mat(c8.view_of(), 510u64, 5u64) == MAT_SAND
+    assert t_mat(c8.view_of(), 5u64, 0u64) == MAT_SAND && t_mat(c8.view_of(), 5u64, 319u64) == MAT_SAND && t_mat(c8.view_of(), 0u64, 0u64) == MAT_SAND
+    assert t_mat(c8.view_of(), 0u64, 319u64) == MAT_AIR && t_mat(c8.view_of(), 511u64, 0u64) == MAT_AIR
+
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 62u64)
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), -5i32, 160i32, 50i32, 160i32, 1i32, MAT_SAND.to_u32(), 0u32) == 154u32
+    assert t_mat(c8.view_of(), 0u64, 159u64) == MAT_SAND && t_mat(c8.view_of(), 0u64, 161u64) == MAT_SAND && t_mat(c8.view_of(), 51u64, 160u64) == MAT_SAND
+    assert t_mat(c8.view_of(), 51u64, 159u64) == MAT_AIR && t_mat(c8.view_of(), 52u64, 160u64) == MAT_AIR && t_mat(c8.view_of(), 50u64, 162u64) == MAT_AIR
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), -5i32, 180i32, 520i32, 180i32, 1i32, MAT_SAND.to_u32(), 0u32) == 1536u32
+    assert t_mat(c8.view_of(), 0u64, 179u64) == MAT_SAND && t_mat(c8.view_of(), 511u64, 181u64) == MAT_SAND && t_mat(c8.view_of(), 0u64, 178u64) == MAT_AIR
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), -2000i32, -2000i32, 2000i32, 2000i32, 1i32, MAT_STONE.to_u32(), 0u32) == 1534u32
+    assert t_mat(c8.view_of(), 0u64, 0u64) == MAT_STONE && t_mat(c8.view_of(), 511u64, 319u64) == MAT_STONE
+    // Off-grid disc centre clamps to (0,250); radius 9 covers half-disc = 136 cells.
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), -10i32, 250i32, -10i32, 250i32, 9i32, MAT_SNOW.to_u32(), 0u32) == 136u32
+    assert t_count(c8.view_of(), MAT_SNOW) == 136u64 && t_mat(c8.view_of(), 0u64, 250u64) == MAT_SNOW && t_mat(c8.view_of(), 9u64, 250u64) == MAT_SNOW
+    assert t_mat(c8.view_of(), 10u64, 250u64) == MAT_AIR && t_mat(c8.view_of(), 0u64, 260u64) == MAT_AIR
+    // Huge radius clamps to 32: full disc of 3209 cells around (256,160).
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 256i32, 160i32, 256i32, 160i32, 1000000i32, MAT_WATER.to_u32(), 0u32) == 3209u32
+    assert t_count(c8.view_of(), MAT_WATER) == 3209u64 && t_mat(c8.view_of(), 256u64, 192u64) == MAT_WATER && t_mat(c8.view_of(), 257u64, 192u64) == MAT_AIR
+    // Negative radius clamps to 1 (five-cell cross).
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 400i32, 250i32, 400i32, 250i32, -1i32, MAT_CLAY.to_u32(), 0u32) == 5u32
+    assert t_mat(c8.view_of(), 400u64, 250u64) == MAT_CLAY && t_mat(c8.view_of(), 401u64, 250u64) == MAT_CLAY && t_mat(c8.view_of(), 400u64, 251u64) == MAT_CLAY
+    // Extreme i32 coordinates clamp without overflow or wraparound.
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), -2000000000i32, 160i32, -2000000000i32, 160i32, 5i32, MAT_LAVA.to_u32(), 0u32) == 46u32
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 2000000000i32, 160i32, 2000000000i32, 160i32, 5i32, MAT_EMBER.to_u32(), 0u32) == 46u32
+    assert t_mat(c8.view_of(), 0u64, 160u64) == MAT_LAVA && t_mat(c8.view_of(), 511u64, 160u64) == MAT_EMBER
+    assert t_mat(c8.view_of(), 511u64, 0u64) == MAT_AIR && t_mat(c8.view_of(), 0u64, 319u64) == MAT_AIR
+}
+
+test "Bresenham radius-1 strokes stay continuous and connected" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sc = Vec.filled<i32>(SCRATCH_I32_LEN, 0i32)
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 71u64)
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 10i32, 10i32, 20i32, 10i32, 1i32, MAT_SAND.to_u32(), 0u32) == 35u32
+    assert t_count(c8.view_of(), MAT_SAND) == 35u64
+    assert t_mat(c8.view_of(), 9u64, 10u64) == MAT_SAND && t_mat(c8.view_of(), 21u64, 10u64) == MAT_SAND
+    assert t_mat(c8.view_of(), 10u64, 9u64) == MAT_SAND && t_mat(c8.view_of(), 20u64, 11u64) == MAT_SAND
+    assert t_mat(c8.view_of(), 9u64, 9u64) == MAT_AIR && t_mat(c8.view_of(), 21u64, 11u64) == MAT_AIR
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 30i32, 30i32, 30i32, 40i32, 1i32, MAT_SAND.to_u32(), 0u32) == 35u32
+    assert t_count(c8.view_of(), MAT_SAND) == 70u64
+    assert t_mat(c8.view_of(), 30u64, 29u64) == MAT_SAND && t_mat(c8.view_of(), 30u64, 41u64) == MAT_SAND
+    assert t_mat(c8.view_of(), 29u64, 30u64) == MAT_SAND && t_mat(c8.view_of(), 31u64, 40u64) == MAT_SAND
+    assert t_mat(c8.view_of(), 29u64, 29u64) == MAT_AIR && t_mat(c8.view_of(), 31u64, 41u64) == MAT_AIR
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 50i32, 50i32, 60i32, 60i32, 1i32, MAT_SAND.to_u32(), 0u32) == 35u32
+    assert t_count(c8.view_of(), MAT_SAND) == 105u64
+    assert t_mat(c8.view_of(), 50u64, 50u64) == MAT_SAND && t_mat(c8.view_of(), 60u64, 60u64) == MAT_SAND
+    assert t_mat(c8.view_of(), 49u64, 50u64) == MAT_SAND && t_mat(c8.view_of(), 51u64, 50u64) == MAT_SAND
+    assert t_mat(c8.view_of(), 49u64, 49u64) == MAT_AIR && t_mat(c8.view_of(), 61u64, 61u64) == MAT_AIR
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 70i32, 70i32, 80i32, 74i32, 1i32, MAT_SAND.to_u32(), 0u32) == 35u32
+    assert t_count(c8.view_of(), MAT_SAND) == 140u64
+    assert t_mat(c8.view_of(), 70u64, 70u64) == MAT_SAND && t_mat(c8.view_of(), 80u64, 74u64) == MAT_SAND
+    for x in 69u64..=81u64 {
+        let hits: u64 = 0u64
+        for y in 69u64..=75u64 {
+            if t_mat(c8.view_of(), x, y) == MAT_SAND {
+                hits = hits + 1u64
+            }
+        }
+        assert hits >= 1u64
+    }
+    assert t_mat(c8.view_of(), 68u64, 70u64) == MAT_AIR && t_mat(c8.view_of(), 82u64, 74u64) == MAT_AIR
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 90i32, 90i32, 94i32, 100i32, 1i32, MAT_SAND.to_u32(), 0u32) == 35u32
+    assert t_count(c8.view_of(), MAT_SAND) == 175u64
+    assert t_mat(c8.view_of(), 90u64, 90u64) == MAT_SAND && t_mat(c8.view_of(), 94u64, 100u64) == MAT_SAND
+    for y in 89u64..=101u64 {
+        let hits: u64 = 0u64
+        for x in 89u64..=95u64 {
+            if t_mat(c8.view_of(), x, y) == MAT_SAND {
+                hits = hits + 1u64
+            }
+        }
+        assert hits >= 1u64
+    }
+    assert t_mat(c8.view_of(), 88u64, 90u64) == MAT_AIR && t_mat(c8.view_of(), 96u64, 100u64) == MAT_AIR
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 120i32, 120i32, 120i32, 120i32, 0i32, MAT_SAND.to_u32(), 0u32) == 5u32
+    assert t_count(c8.view_of(), MAT_SAND) == 180u64 && t_mat(c8.view_of(), 120u64, 121u64) == MAT_SAND && t_mat(c8.view_of(), 119u64, 119u64) == MAT_AIR
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 150i32, 60i32, 140i32, 64i32, 1i32, MAT_SAND.to_u32(), 0u32) == 35u32
+    assert t_count(c8.view_of(), MAT_SAND) == 215u64 && t_mat(c8.view_of(), 150u64, 60u64) == MAT_SAND && t_mat(c8.view_of(), 140u64, 64u64) == MAT_SAND
+}
+
+test "brush stamps round discs and connected thick strokes" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sc = Vec.filled<i32>(SCRATCH_I32_LEN, 0i32)
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 81u64)
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 200i32, 200i32, 200i32, 200i32, 1i32, MAT_SAND.to_u32(), 0u32) == 5u32
+    assert t_mat(c8.view_of(), 200u64, 200u64) == MAT_SAND && t_mat(c8.view_of(), 201u64, 200u64) == MAT_SAND && t_mat(c8.view_of(), 200u64, 199u64) == MAT_SAND
+    assert t_mat(c8.view_of(), 201u64, 201u64) == MAT_AIR && t_mat(c8.view_of(), 199u64, 199u64) == MAT_AIR
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 220i32, 220i32, 220i32, 220i32, 2i32, MAT_WATER.to_u32(), 0u32) == 13u32
+    assert t_count(c8.view_of(), MAT_WATER) == 13u64 && t_mat(c8.view_of(), 222u64, 220u64) == MAT_WATER && t_mat(c8.view_of(), 221u64, 221u64) == MAT_WATER
+    assert t_mat(c8.view_of(), 222u64, 222u64) == MAT_AIR && t_mat(c8.view_of(), 221u64, 222u64) == MAT_AIR && t_mat(c8.view_of(), 222u64, 221u64) == MAT_AIR
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), 150i32, 150i32, 160i32, 150i32, 2i32, MAT_CLAY.to_u32(), 0u32) == 63u32
+    assert t_count(c8.view_of(), MAT_CLAY) == 63u64
+    for x in 148u64..=162u64 {
+        assert t_mat(c8.view_of(), x, 150u64) == MAT_CLAY
+        let col: u64 = 0u64
+        for y in 148u64..=152u64 {
+            if t_mat(c8.view_of(), x, y) == MAT_CLAY {
+                col = col + 1u64
+            }
+        }
+        assert col >= 1u64
+    }
+    assert t_mat(c8.view_of(), 147u64, 150u64) == MAT_AIR && t_mat(c8.view_of(), 163u64, 150u64) == MAT_AIR
+    assert t_mat(c8.view_of(), 150u64, 147u64) == MAT_AIR && t_mat(c8.view_of(), 150u64, 153u64) == MAT_AIR
+    assert t_mat(c8.view_of(), 148u64, 148u64) == MAT_AIR && t_mat(c8.view_of(), 162u64, 152u64) == MAT_AIR
+}
+
+test "alchemy_inspect reports all sixteen slots with signed and coarse fields" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let out = Vec.filled<i32>(INSPECT_LEN, -999i32)
+    let i = t_idx(10u64, 5u64)
+    c8[OFF_MAT + i] = 7u8
+    c8[OFF_VARIANT + i] = 2u8
+    c8[OFF_LIFE + i] = 9u8
+    c8[OFF_FLAGS + i] = 20u8
+    c8[OFF_MASS + i] = 17u8
+    c8[OFF_VEL_X + i] = 200u8
+    c8[OFF_VEL_Y + i] = 64u8
+    c8[OFF_CHARGE + i] = 10u8
+    ci[OFF_TEMP + i] = 4123i32
+    ci[OFF_ENTHALPY + i] = -500i32
+    ci[OFF_STORE + i] = 42i32
+    let cidx = coarse_idx(2u64, 1u64)
+    f[OFF_PRESSURE + cidx] = -77i32
+    f[OFF_LIGHT_R + cidx] = 1000i32
+    f[OFF_LIGHT_G + cidx] = 2000i32
+    f[OFF_LIGHT_B + cidx] = 3000i32
+    f[OFF_O2 + cidx] = 210000i32
+    assert alchemy_inspect(c8.view_of(), ci.view_of(), f.view_of(), 10i32, 5i32, mut out.view_of_mut()) == 1u32
+    let want: [i32; 16] = [7i32, 2i32, 9i32, 20i32, 17i32, 72i32, -64i32, -118i32, 4123i32, -500i32, 42i32, -77i32, 1000i32, 2000i32, 3000i32, 210000i32]
+    for k in 0..INSPECT_LEN {
+        assert out[k] == want[k]
+    }
+    assert alchemy_inspect(c8.view_of(), ci.view_of(), f.view_of(), 8i32, 4i32, mut out.view_of_mut()) == 1u32
+    assert out[0] == 0i32 && out[11] == -77i32 && out[15] == 210000i32
+    let cs: [u64; 3] = [t_idx(20u64, 20u64), t_idx(21u64, 20u64), t_idx(22u64, 20u64)]
+    let vals: [u8; 3] = [0u8, 128u8, 255u8]
+    let signs: [i32; 3] = [-128i32, 0i32, 127i32]
+    for k in 0..3u64 {
+        c8[OFF_VEL_X + cs[k]] = vals[k]
+        c8[OFF_VEL_Y + cs[k]] = vals[k]
+        c8[OFF_CHARGE + cs[k]] = vals[k]
+        assert alchemy_inspect(c8.view_of(), ci.view_of(), f.view_of(), 20i32 + k.to_i32(), 20i32, mut out.view_of_mut()) == 1u32
+        assert out[5] == signs[k] && out[6] == signs[k] && out[7] == signs[k]
+    }
+    let last = N - 1u64
+    c8[OFF_MAT + last] = 99u8
+    let last_c = coarse_idx(127u64, 79u64)
+    f[OFF_PRESSURE + last_c] = 555i32
+    f[OFF_O2 + last_c] = 444i32
+    assert alchemy_inspect(c8.view_of(), ci.view_of(), f.view_of(), 511i32, 319i32, mut out.view_of_mut()) == 1u32
+    assert out[0] == 99i32 && out[11] == 555i32 && out[15] == 444i32
+}
+
+test "alchemy_inspect rejects invalid coordinates and bad buffers untouched" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let out = Vec.filled<i32>(INSPECT_LEN, -7i32)
+    assert alchemy_inspect(c8.view_of(), ci.view_of(), f.view_of(), 0i32, 0i32, mut out.view_of_mut()) == 1u32
+    assert alchemy_inspect(c8.view_of(), ci.view_of(), f.view_of(), 511i32, 319i32, mut out.view_of_mut()) == 1u32
+    let bad_x: [i32; 10] = [-1i32, 512i32, 0i32, 0i32, -1i32, 512i32, -1000000i32, 1000000i32, 5i32, 5i32]
+    let bad_y: [i32; 10] = [0i32, 0i32, -1i32, 320i32, -1i32, 320i32, 5i32, 5i32, -1000000i32, 1000000i32]
+    for k in 0..10u64 {
+        out[0] = -7i32
+        out[15] = -7i32
+        assert alchemy_inspect(c8.view_of(), ci.view_of(), f.view_of(), bad_x[k], bad_y[k], mut out.view_of_mut()) == 0u32
+        assert out[0] == -7i32 && out[15] == -7i32
+    }
+    let s8: [u8; 8] = [1u8; 8]
+    let si: [i32; 8] = [2i32; 8]
+    let sf: [i32; 8] = [3i32; 8]
+    let so: [i32; 8] = [-7i32; 8]
+    out[0] = -7i32
+    assert alchemy_inspect(s8, ci.view_of(), f.view_of(), 10i32, 5i32, mut out.view_of_mut()) == 0u32 && out[0] == -7i32 && s8[0] == 1u8
+    assert alchemy_inspect(c8.view_of(), si, f.view_of(), 10i32, 5i32, mut out.view_of_mut()) == 0u32 && out[0] == -7i32 && si[0] == 2i32
+    assert alchemy_inspect(c8.view_of(), ci.view_of(), sf, 10i32, 5i32, mut out.view_of_mut()) == 0u32 && out[0] == -7i32 && sf[0] == 3i32
+    assert alchemy_inspect(c8.view_of(), ci.view_of(), f.view_of(), 10i32, 5i32, mut so) == 0u32 && so[0] == -7i32 && so[7] == -7i32
+    let fbig = Vec.filled<i32>(FIELDS_I32_LEN + 1u64, 0i32)
+    out[0] = -7i32
+    assert alchemy_inspect(c8.view_of(), ci.view_of(), fbig.view_of(), 10i32, 5i32, mut out.view_of_mut()) == 0u32 && out[0] == -7i32
+}
+
+test "clear_world and brush reject bad buffers without mutation" {
+    let c8 = Vec.zeroed_u8(CELLS_U8_LEN)
+    let ci = Vec.filled<i32>(CELLS_I32_LEN, 0i32)
+    let f = Vec.filled<i32>(FIELDS_I32_LEN, 0i32)
+    let sc = Vec.filled<i32>(SCRATCH_I32_LEN, 0i32)
+    let s8: [u8; 8] = [5u8; 8]
+    ci[0] = 777i32
+    f[HDR_TICK] = 55i32
+    sc[0] = 99i32
+    clear_world(mut s8, mut ci.view_of_mut(), mut f.view_of_mut(), mut sc.view_of_mut(), 5u64)
+    assert s8[0] == 5u8 && ci[0] == 777i32 && f[HDR_TICK] == 55i32 && sc[0] == 99i32
+    c8[0] = 42u8
+    let ssc: [i32; 8] = [0i32; 8]
+    clear_world(mut c8.view_of_mut(), mut ci.view_of_mut(), mut f.view_of_mut(), mut ssc, 5u64)
+    assert c8[0] == 42u8 && ci[0] == 777i32 && f[HDR_TICK] == 55i32
+    let b8: [u8; 8] = [1u8; 8]
+    assert alchemy_brush(mut b8, mut ci.view_of_mut(), mut f.view_of_mut(), 0i32, 0i32, 5i32, 0i32, 1i32, MAT_SAND.to_u32(), 0u32) == 0u32
+    assert b8[0] == 1u8 && ci[0] == 777i32 && f[HDR_TICK] == 55i32
+    let bci: [i32; 8] = [2i32; 8]
+    c8[0] = 42u8
+    assert alchemy_brush(mut c8.view_of_mut(), mut bci, mut f.view_of_mut(), 0i32, 0i32, 5i32, 0i32, 1i32, MAT_SAND.to_u32(), 0u32) == 0u32
+    assert c8[0] == 42u8 && bci[0] == 2i32 && f[HDR_TICK] == 55i32
+    let bf: [i32; 8] = [3i32; 8]
+    c8[0] = 42u8
+    assert alchemy_brush(mut c8.view_of_mut(), mut ci.view_of_mut(), mut bf, 0i32, 0i32, 5i32, 0i32, 1i32, MAT_SAND.to_u32(), 0u32) == 0u32
+    assert c8[0] == 42u8 && ci[0] == 777i32 && bf[0] == 3i32
+}

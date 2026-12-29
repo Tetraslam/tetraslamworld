@@ -16,7 +16,12 @@
 # next.js
 /.next/
 /.next-review/
+/.next-sandbox/
 /out/
+
+# blood compiler store
+engine/.blood/
+engine/target/
 
 # production
 /build

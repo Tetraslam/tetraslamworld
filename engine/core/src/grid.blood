@@ -1,0 +1,560 @@
+namespace alchemy_core
+
+pub fn clear_world(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], mut scratch_i32: [i32], seed: u64) {
+    if !buffers_valid(cells_u8, cells_i32, fields_i32, scratch_i32) { return }
+    std.slice.fill(mut cells_u8[..OFF_VEL_X], 0)
+    std.slice.fill(mut cells_u8[OFF_VEL_X..OFF_CHARGE], VEL_ZERO)
+    std.slice.fill(mut cells_u8[OFF_CHARGE..], CHARGE_ZERO)
+    std.slice.fill(mut cells_i32[..OFF_ENTHALPY], AMBIENT_TEMP)
+    std.slice.fill(mut cells_i32[OFF_ENTHALPY..OFF_STORE], mat_c_heat(MAT_AIR).to_i32() * AMBIENT_TEMP)
+    std.slice.fill(mut cells_i32[OFF_STORE..], 0)
+    std.slice.fill(mut fields_i32[..OFF_O2], 0)
+    // One finite oxygen reservoir per 4x4 block, no implicit replenishment.
+    std.slice.fill(mut fields_i32[OFF_O2..], 80)
+    std.slice.fill(mut scratch_i32, 0)
+    seed_init(mut fields_i32, seed)
+    fields_i32[HDR_AMBIENT_TEMP] = AMBIENT_TEMP
+    fields_i32[HDR_GRAVITY_Y] = 1
+    fields_i32[HDR_SUN_INTENSITY] = 128
+    fields_i32[HDR_VERSION] = ENGINE_VERSION.to_i32()
+    wake_all_chunks(mut fields_i32)
+}
+
+priv fn placement_temp(mat: u8, ambient: i32) -> i32 {
+    match mat {
+        9 => 2650, 17 => 15500, 18 => 700, 23 => 19000, 24 => 17500,
+        27 => 4000, 28 => 4800, 33 => 4200, 34 => 3900, 39 => 2600,
+        61 => 14000, 62 => 9200, 63 => 32000, 64 => 40000, 71 => 12000,
+        _ => ambient,
+    }
+}
+
+priv fn placement_life(mat: u8) -> u8 {
+    match mat {
+        28 => 120, 61 => 36, 62 => 100, 63 => 24, 64 => 3, 71 => 8,
+        73 => 60, 74 => 60, 75 => 80,
+        _ => 0,
+    }
+}
+
+priv fn placement_store(mat: u8) -> i32 {
+    if mat == MAT_BATTERY { return 20000 }
+    if mat == MAT_PHILOSOPHERS_STONE { return 120 }
+    if is_living(mat) { return 64 }
+    mat_flammable(mat).to_i32() * 100
+}
+
+/// External placement creates a fresh packet. Reaction and phase updates must
+/// instead retain their own mass and energy balances. Zero selects default heat.
+pub fn place_cell(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], x: u64, y: u64, mat: u8, variant: u8, temp_override: i32) {
+    if x >= W || y >= H || mat > MAT_DRAIN || !core_buffers_valid(cells_u8, cells_i32, fields_i32) { return }
+    let i = y * W + x
+    let seed = fields_i32[HDR_SEED_LO].to_u32().to_u64() | (fields_i32[HDR_SEED_HI].to_u32().to_u64() << 32)
+    let tick = fields_i32[HDR_TICK].to_u32().to_u64()
+    let grain = hash_cell(seed, tick, x, y, mat.to_u64()).to_u8() & GRAIN_MASK
+    let initial = if temp_override > 0 { temp_override } else { placement_temp(mat, fields_i32[HDR_AMBIENT_TEMP]) }
+    let temp = std.num.clamp(initial, MIN_TEMP, MAX_TEMP)
+    cells_u8[OFF_MAT + i] = mat
+    cells_u8[OFF_VARIANT + i] = if mat == MAT_MOLTEN_METAL && variant == 0 { MAT_IRON } else { variant }
+    cells_u8[OFF_LIFE + i] = placement_life(mat)
+    cells_u8[OFF_FLAGS + i] = if mat == MAT_AIR { 0 } else { grain }
+    cells_u8[OFF_MASS + i] = mat_default_mass(mat)
+    cells_u8[OFF_VEL_X + i] = VEL_ZERO
+    cells_u8[OFF_VEL_Y + i] = VEL_ZERO
+    cells_u8[OFF_CHARGE + i] = CHARGE_ZERO
+    cells_i32[OFF_TEMP + i] = temp
+    cells_i32[OFF_ENTHALPY + i] = mat_c_heat(mat).to_i32() * temp
+    cells_i32[OFF_STORE + i] = placement_store(mat)
+    wake_chunk_xy(mut fields_i32, x, y)
+}
+
+/// Validate both endpoints before the first lane is written.
+pub fn swap_cells(mut cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], x0: u64, y0: u64, x1: u64, y1: u64) {
+    if x0 >= W || x1 >= W || y0 >= H || y1 >= H || !core_buffers_valid(cells_u8, cells_i32, fields_i32) { return }
+    let a = y0 * W + x0
+    let b = y1 * W + x1
+    for plane in 0u64..8 {
+        std.slice.swap(mut cells_u8, plane * N + a, plane * N + b)
+    }
+    for plane in 0u64..3 {
+        std.slice.swap(mut cells_i32, plane * N + a, plane * N + b)
+    }
+    cells_u8[OFF_FLAGS + a] = cells_u8[OFF_FLAGS + a] | FLAG_MOVED
+    cells_u8[OFF_FLAGS + b] = cells_u8[OFF_FLAGS + b] | FLAG_MOVED
+    wake_chunk_xy(mut fields_i32, x0, y0)
+    if x0 / CHUNK != x1 / CHUNK || y0 / CHUNK != y1 / CHUNK {
+        wake_chunk_xy(mut fields_i32, x1, y1)
+    }
+}
+
+// Lane accessors and chunk wake helpers for the alchemy_core arena.
+
+priv const STEP_FLAG_CLEAR_MASK: u8 = 252
+
+// --- cells_u8 byte lanes ---
+
+@inline
+pub fn get_mat(cells_u8: [u8], i: u64) -> u8 {
+    cells_u8[OFF_MAT + i]
+}
+
+@inline
+pub fn set_mat(mut cells_u8: [u8], i: u64, value: u8) {
+    cells_u8[OFF_MAT + i] = value
+}
+
+@inline
+pub fn get_variant(cells_u8: [u8], i: u64) -> u8 {
+    cells_u8[OFF_VARIANT + i]
+}
+
+@inline
+pub fn set_variant(mut cells_u8: [u8], i: u64, value: u8) {
+    cells_u8[OFF_VARIANT + i] = value
+}
+
+@inline
+pub fn get_life(cells_u8: [u8], i: u64) -> u8 {
+    cells_u8[OFF_LIFE + i]
+}
+
+@inline
+pub fn set_life(mut cells_u8: [u8], i: u64, value: u8) {
+    cells_u8[OFF_LIFE + i] = value
+}
+
+@inline
+pub fn get_flags(cells_u8: [u8], i: u64) -> u8 {
+    cells_u8[OFF_FLAGS + i]
+}
+
+@inline
+pub fn set_flags(mut cells_u8: [u8], i: u64, value: u8) {
+    cells_u8[OFF_FLAGS + i] = value
+}
+
+@inline
+pub fn get_mass(cells_u8: [u8], i: u64) -> u8 {
+    cells_u8[OFF_MASS + i]
+}
+
+@inline
+pub fn set_mass(mut cells_u8: [u8], i: u64, value: u8) {
+    cells_u8[OFF_MASS + i] = value
+}
+
+// Velocity is stored as biased u8; getters decode to signed i32, setters clamp
+// to the representable signed range before encoding.
+@inline
+pub fn get_vx(cells_u8: [u8], i: u64) -> i32 {
+    cells_u8[OFF_VEL_X + i].to_i32() - VEL_ZERO.to_i32()
+}
+
+@inline
+pub fn get_vy(cells_u8: [u8], i: u64) -> i32 {
+    cells_u8[OFF_VEL_Y + i].to_i32() - VEL_ZERO.to_i32()
+}
+
+priv fn encode_biased(value: i32, zero: u8) -> u8 {
+    let v: i32 = if value < -128 { -128 } else if value > 127 { 127 } else { value }
+    (v + zero.to_i32()).to_u8()
+}
+
+@inline
+pub fn set_vel(mut cells_u8: [u8], i: u64, vx: i32, vy: i32) {
+    cells_u8[OFF_VEL_X + i] = encode_biased(vx, VEL_ZERO)
+    cells_u8[OFF_VEL_Y + i] = encode_biased(vy, VEL_ZERO)
+}
+
+@inline
+pub fn get_charge(cells_u8: [u8], i: u64) -> i32 {
+    cells_u8[OFF_CHARGE + i].to_i32() - CHARGE_ZERO.to_i32()
+}
+
+@inline
+pub fn set_charge(mut cells_u8: [u8], i: u64, value: i32) {
+    cells_u8[OFF_CHARGE + i] = encode_biased(value, CHARGE_ZERO)
+}
+
+// --- cells_i32 lanes ---
+
+@inline
+pub fn get_temp(cells_i32: [i32], i: u64) -> i32 {
+    cells_i32[OFF_TEMP + i]
+}
+
+@inline
+pub fn set_temp(mut cells_i32: [i32], i: u64, value: i32) {
+    cells_i32[OFF_TEMP + i] = value
+}
+
+@inline
+pub fn get_enthalpy(cells_i32: [i32], i: u64) -> i32 {
+    cells_i32[OFF_ENTHALPY + i]
+}
+
+@inline
+pub fn set_enthalpy(mut cells_i32: [i32], i: u64, value: i32) {
+    cells_i32[OFF_ENTHALPY + i] = value
+}
+
+@inline
+pub fn get_store(cells_i32: [i32], i: u64) -> i32 {
+    cells_i32[OFF_STORE + i]
+}
+
+@inline
+pub fn set_store(mut cells_i32: [i32], i: u64, value: i32) {
+    cells_i32[OFF_STORE + i] = value
+}
+
+// --- chunk masks ---
+// Wake both current and next masks, including the one-chunk halo.
+
+pub fn wake_chunk_xy(mut fields_i32: [i32], x: u64, y: u64) {
+    if x >= W || y >= H { return }
+    let cx = x / CHUNK
+    let cy = y / CHUNK
+    let cx0 = if cx > 0 { cx - 1 } else { 0 }
+    let cx1 = if cx + 1 < CHW { cx + 1 } else { CHW - 1 }
+    let cy0 = if cy > 0 { cy - 1 } else { 0 }
+    let cy1 = if cy + 1 < CHH { cy + 1 } else { CHH - 1 }
+    for yy in cy0..=cy1 {
+        for xx in cx0..=cx1 {
+            let c = yy * CHW + xx
+            fields_i32[OFF_CHUNK_ACTIVE + c] = 1
+            fields_i32[OFF_CHUNK_NEXT + c] = 1
+        }
+    }
+}
+
+pub fn wake_all_chunks(mut fields_i32: [i32]) {
+    fields_i32[HDR_ACTIVE_CHUNKS] = CHN.to_i32()
+    fields_i32[HDR_ACTIVE_CELLS] = N.to_i32()
+    for c in 0..CHN {
+        fields_i32[OFF_CHUNK_ACTIVE + c] = 1
+        fields_i32[OFF_CHUNK_NEXT + c] = 1
+    }
+}
+
+pub fn advance_chunk_masks(mut fields_i32: [i32]) -> u32 {
+    let chunks: u32 = 0
+    let cells: u32 = 0
+    for c in 0..CHN {
+        let m = fields_i32[OFF_CHUNK_NEXT + c]
+        fields_i32[OFF_CHUNK_ACTIVE + c] = m
+        fields_i32[OFF_CHUNK_NEXT + c] = 0
+        if m != 0 {
+            chunks = chunks + 1u32
+            cells = cells + (CHUNK * CHUNK).to_u32()
+        }
+    }
+    fields_i32[HDR_ACTIVE_CHUNKS] = chunks.to_i32()
+    fields_i32[HDR_ACTIVE_CELLS] = cells.to_i32()
+    chunks
+}
+
+pub fn clear_step_flags(mut cells_u8: [u8]) {
+    for i in 0..N {
+        cells_u8[OFF_FLAGS + i] = cells_u8[OFF_FLAGS + i] & STEP_FLAG_CLEAR_MASK
+    }
+}
+
+// A stroke is a Bresenham line of discs clamped to the world, with
+// radius clamped to 1..32. A local bitset deduplicates cells so overlapping
+// discs along one stroke never apply heat/cool/push (or double-count) twice.
+
+priv const BRUSH_R_MIN: i32 = 1
+priv const BRUSH_R_MAX: i32 = 32
+priv const BRUSH_HEAT_DK: i32 = 4000
+priv const BRUSH_COOL_DK: i32 = -3000
+priv const BRUSH_CHARGE_DELTA: i32 = 32
+priv const BRUSH_VORTEX_IMPULSE: i32 = 32
+priv const BRUSH_SPRAY_SALT: u64 = 0x53505259u64
+
+priv fn brush_abs_i32(v: i32) -> i32 {
+    if v < 0 { 0 - v } else { v }
+}
+
+priv fn brush_apply_heat(cells_u8: [u8], mut cells_i32: [i32], mut fields_i32: [i32], i: u64, x: u64, y: u64, delta_dk: i32) -> u32 {
+    let old_t: i32 = get_temp(cells_i32, i)
+    let base_t: i32 = std.num.clamp(old_t, MIN_TEMP, MAX_TEMP)
+    let raw_t: i32 = base_t.saturating_add(delta_dk)
+    let new_t: i32 = std.num.clamp(raw_t, MIN_TEMP, MAX_TEMP)
+    if new_t == old_t { return 0u32 }
+    let mat: u8 = get_mat(cells_u8, i)
+    let c_heat: i64 = mat_c_heat(mat).to_i64()
+    let old_h: i64 = cells_i32[OFF_ENTHALPY + i].to_i64()
+    let new_h: i64 = old_h + (new_t - base_t).to_i64() * c_heat
+    let clamped_h: i64 = if new_h < 0i64 { 0i64 } else if new_h > 2147483647i64 { 2147483647i64 } else { new_h }
+    set_temp(mut cells_i32, i, new_t)
+    set_enthalpy(mut cells_i32, i, clamped_h.to_i32())
+    wake_chunk_xy(mut fields_i32, x, y)
+    1u32
+}
+
+priv fn brush_apply_spark(mut cells_u8: [u8], mut fields_i32: [i32], i: u64, x: u64, y: u64) -> u32 {
+    let old_signed = get_charge(cells_u8, i)
+    let raw: i32 = old_signed.saturating_add(BRUSH_CHARGE_DELTA)
+    let new_signed: i32 = std.num.clamp(raw, -128, 127)
+    if new_signed == old_signed { return 0u32 }
+    set_charge(mut cells_u8, i, new_signed)
+    wake_chunk_xy(mut fields_i32, x, y)
+    1u32
+}
+
+priv fn brush_apply_vortex(mut cells_u8: [u8], mut fields_i32: [i32], i: u64, x: u64, y: u64, cx: i32, cy: i32, radius: i32) -> u32 {
+    let ddx: i32 = x.to_i32() - cx
+    let ddy: i32 = y.to_i32() - cy
+    if ddx == 0 && ddy == 0 { return 0u32 }
+    let r = radius
+    let imp_x: i32 = (ddx * BRUSH_VORTEX_IMPULSE) / r
+    let imp_y: i32 = (ddy * BRUSH_VORTEX_IMPULSE) / r
+    let old_vx = get_vx(cells_u8, i)
+    let old_vy = get_vy(cells_u8, i)
+    let new_vx: i32 = std.num.clamp(old_vx.saturating_add(imp_x), -128, 127)
+    let new_vy: i32 = std.num.clamp(old_vy.saturating_add(imp_y), -128, 127)
+    if new_vx == old_vx && new_vy == old_vy { return 0u32 }
+    set_vel(mut cells_u8, i, new_vx, new_vy)
+    wake_chunk_xy(mut fields_i32, x, y)
+    1u32
+}
+
+/// Apply one brush stroke. Returns the number of cells affected, or 0 when the
+/// buffers are invalid, the mode is unknown, or a paint material is out of
+/// range. Endpoints clamp to the world and radius clamps to 1..32.
+pub fn alchemy_brush(
+    mut cells_u8: [u8],
+    mut cells_i32: [i32],
+    mut fields_i32: [i32],
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: i32,
+    mat: u32,
+    mode: u32,
+) -> u32 {
+    if !core_buffers_valid(cells_u8, cells_i32, fields_i32) { return 0u32 }
+    if mode > 7u32 { return 0u32 }
+    if mode <= 2u32 && mat > MAT_DRAIN.to_u32() { return 0u32 }
+
+    let ax0: i32 = std.num.clamp(x0, 0, 511)
+    let ay0: i32 = std.num.clamp(y0, 0, 319)
+    let ax1: i32 = std.num.clamp(x1, 0, 511)
+    let ay1: i32 = std.num.clamp(y1, 0, 319)
+    let r: i32 = std.num.clamp(radius, BRUSH_R_MIN, BRUSH_R_MAX)
+    let r2: i32 = r * r
+    let mat_u8: u8 = mat.to_u8()
+
+    let tick: u64 = fields_i32[HDR_TICK].to_u32().to_u64()
+    let seed: u64 = fields_i32[HDR_SEED_LO].to_u32().to_u64() | (fields_i32[HDR_SEED_HI].to_u32().to_u64() << 32)
+
+    let seen: [u64; 2560] = [0u64; 2560]
+    let affected: u64 = 0u64
+
+    let cx: i32 = ax0
+    let cy: i32 = ay0
+    let bdx: i32 = brush_abs_i32(ax1 - ax0)
+    let bdy: i32 = brush_abs_i32(ay1 - ay0)
+    let sx: i32 = if ax0 < ax1 { 1 } else { -1 }
+    let sy: i32 = if ay0 < ay1 { 1 } else { -1 }
+    let err: i32 = bdx - bdy
+    let done: bool = false
+
+    while !done {
+        let ymin: i32 = std.num.clamp(cy - r, 0, 319)
+        let ymax: i32 = std.num.clamp(cy + r, 0, 319)
+        let xmin: i32 = std.num.clamp(cx - r, 0, 511)
+        let xmax: i32 = std.num.clamp(cx + r, 0, 511)
+        let yy: i32 = ymin
+        while yy <= ymax {
+            let ddy: i32 = yy - cy
+            let xx: i32 = xmin
+            while xx <= xmax {
+                let ddx: i32 = xx - cx
+                if ddx * ddx + ddy * ddy <= r2 {
+                    let x64: u64 = xx.to_u64()
+                    let y64: u64 = yy.to_u64()
+                    let i: u64 = y64 * 512u64 + x64
+                    let word: u64 = i >> 6
+                    let bit: u64 = 1u64 << (i & 63u64)
+                    if (seen[word] & bit) == 0u64 {
+                        seen[word] = seen[word] | bit
+                        if mode == 0u32 {
+                            place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x64, y64, mat_u8, 0u8, 0i32)
+                            affected = affected + 1u64
+                        } else if mode == 1u32 {
+                            if get_mat(cells_u8, i) == MAT_AIR {
+                                place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x64, y64, mat_u8, 0u8, 0i32)
+                                affected = affected + 1u64
+                            }
+                        } else if mode == 2u32 {
+                            if get_mat(cells_u8, i) == MAT_AIR {
+                                let h: u32 = hash_cell(seed, tick, x64, y64, BRUSH_SPRAY_SALT)
+                                if (h & 1u32) == 0u32 {
+                                    place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x64, y64, mat_u8, 0u8, 0i32)
+                                    affected = affected + 1u64
+                                }
+                            }
+                        } else if mode == 3u32 {
+                            if get_mat(cells_u8, i) != MAT_AIR {
+                                place_cell(mut cells_u8, mut cells_i32, mut fields_i32, x64, y64, MAT_AIR, 0u8, 0i32)
+                                affected = affected + 1u64
+                            }
+                        } else if mode == 4u32 {
+                            affected = affected + brush_apply_heat(cells_u8, mut cells_i32, mut fields_i32, i, x64, y64, BRUSH_HEAT_DK).to_u64()
+                        } else if mode == 5u32 {
+                            affected = affected + brush_apply_heat(cells_u8, mut cells_i32, mut fields_i32, i, x64, y64, BRUSH_COOL_DK).to_u64()
+                        } else if mode == 6u32 {
+                            affected = affected + brush_apply_spark(mut cells_u8, mut fields_i32, i, x64, y64).to_u64()
+                        } else {
+                            affected = affected + brush_apply_vortex(mut cells_u8, mut fields_i32, i, x64, y64, cx, cy, r).to_u64()
+                        }
+                    }
+                }
+                xx = xx + 1
+            }
+            yy = yy + 1
+        }
+
+        if cx == ax1 && cy == ay1 {
+            done = true
+        } else {
+            let e2: i32 = err + err
+            if e2 >= (0 - bdy) {
+                err = err - bdy
+                cx = cx + sx
+            }
+            if e2 <= bdx {
+                err = err + bdx
+                cy = cy + sy
+            }
+        }
+    }
+
+    affected.to_u32()
+}
+
+// Deterministic digest, inspection, mass, and telemetry helpers for the
+// alchemy_core arena. No heap allocation.
+//
+// Canonical checksum: FNV-1a 64-bit over the authoritative simulation state.
+// Excluded: cached digest (HDR_CHECKSUM_LO/HI), wall time (HDR_STEP_US),
+// and derived telemetry (active counts, totals, reactions/rays/arcs counters,
+// sound counters). All cells_u8 and cells_i32 planes are authoritative.
+// In fields_i32, only the defined canonical header slots are hashed, followed
+// by every plane from OFF_CHUNK_ACTIVE to the end (chunk masks, pressure,
+// face velocities, light, coarse O2). Reserved header padding is skipped.
+
+priv const DIGEST_FNV_OFFSET_BASIS: u64 = 14695981039346656037
+priv const DIGEST_FNV_PRIME: u64 = 1099511628211
+
+priv fn digest_fnv_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()).wrapping_mul(DIGEST_FNV_PRIME)
+}
+
+priv fn digest_fnv_u32(h: u64, v: u32) -> u64 {
+    let a = digest_fnv_byte(h, v.to_u8())
+    let b = digest_fnv_byte(a, (v >> 8u32).to_u8())
+    let c = digest_fnv_byte(b, (v >> 16u32).to_u8())
+    digest_fnv_byte(c, (v >> 24u32).to_u8())
+}
+
+priv fn digest_fnv_i32(h: u64, v: i32) -> u64 {
+    digest_fnv_u32(h, v.to_u32())
+}
+
+// Sum of packet token mass across the MASS plane. Air and empty cells carry 0.
+// Returns 0 for a malformed (short or oversized) cells_u8 buffer.
+pub fn compute_total_mass(cells_u8: [u8]) -> i64 {
+    if cells_u8.len() != CELLS_U8_LEN {
+        return 0
+    }
+    let total: i64 = 0
+    for i in 0..N {
+        total = total + cells_u8[OFF_MASS + i].to_i64()
+    }
+    total
+}
+
+// Saturating increment of one header sound slot (HDR_SND_SAND..HDR_SND_GLASS,
+// absolute header slot indices 10..19). Result never goes below 0; overflow
+// saturates at i32 max. Invalid slot or short buffer is a no-op.
+pub fn add_sound_telemetry(mut fields_i32: [i32], slot: u64, delta: i32) {
+    if slot < HDR_SND_SAND || slot > HDR_SND_GLASS {
+        return
+    }
+    if fields_i32.len() <= slot {
+        return
+    }
+    let cur = fields_i32[slot]
+    let next = cur.saturating_add(delta)
+    fields_i32[slot] = if next < 0 { 0 } else { next }
+}
+
+// Fill out_i32[0..16] with the inspect slots documented in the contract:
+// mat, variant, life, flags, mass, vx_signed, vy_signed, charge_signed,
+// temp_dK, enthalpy, store, pressure, light_r, light_g, light_b, o2.
+// Returns 1 on success, 0 for invalid buffers, out length, or coordinates.
+// The output is untouched on failure.
+pub fn alchemy_inspect(cells_u8: [u8], cells_i32: [i32], fields_i32: [i32], x: i32, y: i32, mut out_i32: [i32]) -> u32 {
+    if !core_buffers_valid(cells_u8, cells_i32, fields_i32) {
+        return 0
+    }
+    if out_i32.len() < INSPECT_LEN {
+        return 0
+    }
+    if !in_bounds(x, y) {
+        return 0
+    }
+    let xu = x.to_u64()
+    let yu = y.to_u64()
+    let idx = cell_idx(xu, yu)
+    let cidx = coarse_idx(xu / 4u64, yu / 4u64)
+    out_i32[0] = cells_u8[OFF_MAT + idx].to_i32()
+    out_i32[1] = cells_u8[OFF_VARIANT + idx].to_i32()
+    out_i32[2] = cells_u8[OFF_LIFE + idx].to_i32()
+    out_i32[3] = cells_u8[OFF_FLAGS + idx].to_i32()
+    out_i32[4] = cells_u8[OFF_MASS + idx].to_i32()
+    out_i32[5] = cells_u8[OFF_VEL_X + idx].to_i32() - VEL_ZERO.to_i32()
+    out_i32[6] = cells_u8[OFF_VEL_Y + idx].to_i32() - VEL_ZERO.to_i32()
+    out_i32[7] = cells_u8[OFF_CHARGE + idx].to_i32() - CHARGE_ZERO.to_i32()
+    out_i32[8] = cells_i32[OFF_TEMP + idx]
+    out_i32[9] = cells_i32[OFF_ENTHALPY + idx]
+    out_i32[10] = cells_i32[OFF_STORE + idx]
+    out_i32[11] = fields_i32[OFF_PRESSURE + cidx]
+    out_i32[12] = fields_i32[OFF_LIGHT_R + cidx]
+    out_i32[13] = fields_i32[OFF_LIGHT_G + cidx]
+    out_i32[14] = fields_i32[OFF_LIGHT_B + cidx]
+    out_i32[15] = fields_i32[OFF_O2 + cidx]
+    1
+}
+
+// FNV-1a 64-bit digest of canonical state. Returns 0 if buffers are invalid.
+pub fn alchemy_checksum(cells_u8: [u8], cells_i32: [i32], fields_i32: [i32]) -> u64 {
+    if !core_buffers_valid(cells_u8, cells_i32, fields_i32) {
+        return 0
+    }
+    let h: u64 = DIGEST_FNV_OFFSET_BASIS
+    for i in 0..CELLS_U8_LEN {
+        h = digest_fnv_byte(h, cells_u8[i])
+    }
+    for i in 0..CELLS_I32_LEN {
+        h = digest_fnv_i32(h, cells_i32[i])
+    }
+    h = digest_fnv_i32(h, fields_i32[HDR_TICK])
+    h = digest_fnv_i32(h, fields_i32[HDR_SEED_LO])
+    h = digest_fnv_i32(h, fields_i32[HDR_SEED_HI])
+    h = digest_fnv_i32(h, fields_i32[HDR_RNG_LO])
+    h = digest_fnv_i32(h, fields_i32[HDR_RNG_HI])
+    h = digest_fnv_i32(h, fields_i32[HDR_AMBIENT_TEMP])
+    h = digest_fnv_i32(h, fields_i32[HDR_GRAVITY_Y])
+    h = digest_fnv_i32(h, fields_i32[HDR_SUN_INTENSITY])
+    h = digest_fnv_i32(h, fields_i32[HDR_PRESET_ID])
+    h = digest_fnv_i32(h, fields_i32[HDR_VERSION])
+    for i in OFF_CHUNK_ACTIVE..FIELDS_I32_LEN {
+        h = digest_fnv_i32(h, fields_i32[i])
+    }
+    h
+}

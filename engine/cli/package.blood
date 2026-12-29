@@ -1,0 +1,7 @@
+Package {
+    name: "alchemy_cli"
+    entry: "alchemy_cli.main"
+    deps: [
+        Dep { name: "alchemy_core" }
+    ]
+}

@@ -1,0 +1,147 @@
+namespace alchemy_core
+
+// Grid geometry (elements/cells).
+pub const W: u64 = 512
+pub const H: u64 = 320
+pub const N: u64 = 163840
+pub const CHUNK: u64 = 16
+pub const CHW: u64 = 32
+pub const CHH: u64 = 20
+pub const CHN: u64 = 640
+pub const COARSE: u64 = 4
+pub const CW: u64 = 128
+pub const CH: u64 = 80
+pub const CN: u64 = 10240
+
+// Buffer lengths in elements.
+pub const CELLS_U8_LEN: u64 = 1310720
+pub const CELLS_I32_LEN: u64 = 491520
+pub const FIELDS_I32_LEN: u64 = 73216
+pub const SCRATCH_I32_LEN: u64 = 327680
+pub const RGBA_LEN: u64 = 163840
+pub const INSPECT_LEN: u64 = 16
+
+// cells_u8 plane offsets (elements; one byte each).
+pub const OFF_MAT: u64 = 0
+pub const OFF_VARIANT: u64 = 163840
+pub const OFF_LIFE: u64 = 327680
+pub const OFF_FLAGS: u64 = 491520
+pub const OFF_MASS: u64 = 655360
+pub const OFF_VEL_X: u64 = 819200
+pub const OFF_VEL_Y: u64 = 983040
+pub const OFF_CHARGE: u64 = 1146880
+
+// cells_i32 plane offsets (i32 elements).
+pub const OFF_TEMP: u64 = 0
+pub const OFF_ENTHALPY: u64 = 163840
+pub const OFF_STORE: u64 = 327680
+
+// fields_i32 plane offsets (i32 elements).
+pub const OFF_HEADER: u64 = 0
+pub const OFF_CHUNK_ACTIVE: u64 = 256
+pub const OFF_CHUNK_NEXT: u64 = 896
+pub const OFF_PRESSURE: u64 = 1536
+pub const OFF_VEL_FX: u64 = 11776
+pub const OFF_VEL_FY: u64 = 22016
+pub const OFF_LIGHT_R: u64 = 32256
+pub const OFF_LIGHT_G: u64 = 42496
+pub const OFF_LIGHT_B: u64 = 52736
+pub const OFF_O2: u64 = 62976
+
+// scratch_i32 plane offsets (i32 elements).
+pub const OFF_OPT_OVERLAY: u64 = 0
+pub const OFF_TEMP_NEXT: u64 = 163840
+
+// fields_i32 header slots (i32 elements after OFF_HEADER).
+pub const HDR_TICK: u64 = 0
+pub const HDR_SEED_LO: u64 = 1
+pub const HDR_SEED_HI: u64 = 2
+pub const HDR_RNG_LO: u64 = 3
+pub const HDR_RNG_HI: u64 = 4
+pub const HDR_ACTIVE_CHUNKS: u64 = 5
+pub const HDR_ACTIVE_CELLS: u64 = 6
+pub const HDR_AMBIENT_TEMP: u64 = 7
+pub const HDR_GRAVITY_Y: u64 = 8
+pub const HDR_SUN_INTENSITY: u64 = 9
+pub const HDR_SND_SAND: u64 = 10
+pub const HDR_SND_WATER: u64 = 11
+pub const HDR_SND_FIRE: u64 = 12
+pub const HDR_SND_STEAM: u64 = 13
+pub const HDR_SND_ACID: u64 = 14
+pub const HDR_SND_ELECTRIC: u64 = 15
+pub const HDR_SND_LASER: u64 = 16
+pub const HDR_SND_EXPLOSION: u64 = 17
+pub const HDR_SND_BIO: u64 = 18
+pub const HDR_SND_GLASS: u64 = 19
+pub const HDR_TOTAL_MASS_LO: u64 = 20
+pub const HDR_TOTAL_MASS_HI: u64 = 21
+pub const HDR_TOTAL_ENERGY_LO: u64 = 22
+pub const HDR_TOTAL_ENERGY_HI: u64 = 23
+pub const HDR_CHECKSUM_LO: u64 = 24
+pub const HDR_CHECKSUM_HI: u64 = 25
+pub const HDR_PRESET_ID: u64 = 26
+pub const HDR_REACTIONS_TICK: u64 = 27
+pub const HDR_RAYS_TRACED: u64 = 28
+pub const HDR_ARCS_FIRED: u64 = 29
+pub const HDR_STEP_US: u64 = 30
+pub const HDR_VERSION: u64 = 31
+
+// cells_u8 flag bits.
+pub const FLAG_MOVED: u8 = 1
+pub const FLAG_REACTED: u8 = 2
+pub const FLAG_BURNING: u8 = 4
+pub const FLAG_WET: u8 = 8
+pub const FLAG_WET_OR_CHARGED: u8 = 8
+pub const GRAIN_MASK: u8 = 240
+
+// cells_u8 encoded biases (zero points / default mass).
+pub const VEL_ZERO: u8 = 128
+pub const CHARGE_ZERO: u8 = 128
+pub const STD_MASS: u8 = 24
+
+// Temperatures in deci-Kelvin (0.1 K).
+pub const AMBIENT_TEMP: i32 = 2950
+pub const MIN_TEMP: i32 = 50
+pub const MAX_TEMP: i32 = 80000
+
+// Bounds and index helpers. Contracts use literal bounds so the prover can
+// discharge them without unfolding constants.
+pub fn in_bounds(x: i32, y: i32) -> bool
+    ensures { r => r == (x >= 0 && x < 512 && y >= 0 && y < 320) }
+{
+    x >= 0 && x < 512 && y >= 0 && y < 320
+}
+
+pub fn cell_idx(x: u64, y: u64) -> u64
+    requires x < 512u64 && y < 320u64
+    ensures { r => r == y * 512u64 + x && r < 163840u64 }
+{
+    y * 512u64 + x
+}
+
+pub fn chunk_idx(cx: u64, cy: u64) -> u64
+    requires cx < 32u64 && cy < 20u64
+    ensures { r => r == cy * 32u64 + cx && r < 640u64 }
+{
+    cy * 32u64 + cx
+}
+
+pub fn coarse_idx(bx: u64, by: u64) -> u64
+    requires bx < 128u64 && by < 80u64
+    ensures { r => r == by * 128u64 + bx && r < 10240u64 }
+{
+    by * 128u64 + bx
+}
+
+// Validate full arena lengths. No allocation.
+pub fn buffers_valid(cells_u8: [u8], cells_i32: [i32], fields_i32: [i32], scratch_i32: [i32]) -> bool
+    ensures { r => r == (cells_u8.len() == 1310720u64 && cells_i32.len() == 491520u64 && fields_i32.len() == 73216u64 && scratch_i32.len() == 327680u64) }
+{
+    cells_u8.len() == 1310720u64 && cells_i32.len() == 491520u64 && fields_i32.len() == 73216u64 && scratch_i32.len() == 327680u64
+}
+
+pub fn core_buffers_valid(cells_u8: [u8], cells_i32: [i32], fields_i32: [i32]) -> bool
+    ensures { r => r == (cells_u8.len() == 1310720u64 && cells_i32.len() == 491520u64 && fields_i32.len() == 73216u64) }
+{
+    cells_u8.len() == 1310720u64 && cells_i32.len() == 491520u64 && fields_i32.len() == 73216u64
+}

@@ -1,0 +1,18 @@
+Package {
+    name: "alchemy_wasm"
+    caps: []
+    deps: [
+        Dep { name: "alchemy_core" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "alchemy_init",
+            "alchemy_step",
+            "alchemy_render",
+            "alchemy_brush",
+            "alchemy_inspect",
+            "alchemy_checksum",
+            "alchemy_preset"
+        ]
+    }
+}

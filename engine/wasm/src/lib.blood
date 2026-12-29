@@ -1,0 +1,5 @@
+namespace alchemy_wasm
+
+pub fn version() -> u32 {
+    alchemy_core.ENGINE_VERSION
+}
