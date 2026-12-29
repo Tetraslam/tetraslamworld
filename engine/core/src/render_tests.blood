@@ -87,3 +87,123 @@ test "coarse irradiance interpolates without wrapping at vessel walls" {
     assert red(irradiance(f, W - 1, 0)) == 0
     assert irradiance(f, W - 1, H - 1) == 255
 }
+
+test "flow lens keeps overpressure warm and rarefaction cool" {
+    let (c, t, f, s) = eo_world()
+    let a = Vec.filled(RGBA_LEN, 0u32)
+
+    let before = std.perf.heap_allocs()
+    f[OFF_PRESSURE] = 8
+    f[OFF_PRESSURE + 1] = -8
+    f[OFF_VEL_FY + 2] = 12
+    assert budget_render(c, t, f, s, mut a, 2) == 1
+    assert red(a[0]) > 100 && blue(a[4]) > 96 && green(a[8]) > 44
+    f[OFF_PRESSURE] = 2048
+    assert budget_render(c, t, f, s, mut a, 2) == 1
+    let warm = a[0]
+    assert red(warm) > blue(warm)
+    assert red(warm) > 180 && blue(warm) < 160
+    f[OFF_PRESSURE] = -2048
+    assert budget_render(c, t, f, s, mut a, 2) == 1
+    let cool = a[0]
+    assert blue(cool) > red(cool)
+    assert blue(cool) > 180 && red(cool) < 120
+    f[OFF_PRESSURE] = 0
+    assert budget_render(c, t, f, s, mut a, 2) == 1
+    assert red(a[0]) < 50 && blue(a[0]) < 80
+    assert std.perf.heap_allocs() == before
+}
+
+test "flow lens velocity heads follow signed x and y axes" {
+    let (c, t, f, s) = eo_world()
+    let a = Vec.filled(RGBA_LEN, 0u32)
+
+    let back_x = 4 * W + 5
+    let head_x = 4 * W + 3
+    let back_y = 5 * W + 4
+    let head_y = 3 * W + 4
+    set_vel(mut c, back_x, 16, 0)
+    set_vel(mut c, head_x, 16, 0)
+    set_vel(mut c, back_y, 0, 16)
+    set_vel(mut c, head_y, 0, 16)
+    let before = std.perf.heap_allocs()
+    assert budget_render(c, t, f, s, mut a, 2) == 1
+    assert red(a[back_x]) < red(a[head_x])
+    assert red(a[back_y]) < red(a[head_y])
+
+    set_vel(mut c, back_x, -16, 0)
+    set_vel(mut c, head_x, -16, 0)
+    set_vel(mut c, back_y, 0, -16)
+    set_vel(mut c, head_y, 0, -16)
+    assert budget_render(c, t, f, s, mut a, 2) == 1
+    assert red(a[back_x]) > red(a[head_x])
+    assert red(a[back_y]) > red(a[head_y])
+    assert std.perf.heap_allocs() == before
+}
+
+test "potential separates cobalt, grounded emerald, gold and hot filaments" {
+    let (c, t, f, s) = eo_world()
+    let a = Vec.filled(RGBA_LEN, 0u32)
+    for x in 0u64..3 { place_cell(mut c, mut t, mut f, x, 0, MAT_WIRE, 0, 0) }
+    set_charge(mut c, 0, -96)
+    set_charge(mut c, 2, 96)
+    place_cell(mut c, mut t, mut f, 3, 0, MAT_TUNGSTEN, 0, 8000)
+    assert budget_render(c, t, f, s, mut a, 4) == 1
+    assert blue(a[0]) > green(a[0]) && green(a[0]) > red(a[0])
+    assert green(a[1]) > blue(a[1]) && green(a[1]) > red(a[1])
+    assert red(a[2]) > green(a[2]) && green(a[2]) > blue(a[2])
+    assert red(a[3]) == 255 && a[3] >> 24 > 150
+}
+
+test "electric lens isolates laser overlays and renders bit-24 arcs as A240" {
+    let (c, t, f, s) = eo_world()
+    let a = Vec.filled(RGBA_LEN, 0u32)
+
+    let lr = 40 * W + 12
+    let lg = 40 * W + 16
+    let lb = 40 * W + 20
+    let lw = 40 * W + 24
+    let arc = 40 * W + 28
+    let spill = 40 * W + 29
+    s[OFF_OPT_OVERLAY + lr] = 0x002412ff
+    s[OFF_OPT_OVERLAY + lg] = 0x0024ff18
+    s[OFF_OPT_OVERLAY + lb] = 0x00ff9c18
+    s[OFF_OPT_OVERLAY + lw] = 0x00ffffff
+    s[OFF_OPT_OVERLAY + arc] = 0x01fff0c8
+    s[OFF_OPT_OVERLAY + spill] = 0x00240a0e
+
+    let before = std.perf.heap_allocs()
+    assert budget_render(c, t, f, s, mut a, 4) == 1
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert a[lr] == 0x0018100c && a[lg] == 0x0018100c
+    assert a[lb] == 0x0018100c && a[lw] == 0x0018100c
+    assert a[spill] == 0x0018100c
+    assert a[arc] == 0xf0fffac8
+    assert a[arc] >> 24 == 240
+}
+
+test "traced green laser stays out of the electric lens while arc cores stay A240" {
+    let (c, t, f, s) = eo_world()
+    let a = Vec.filled(RGBA_LEN, 0u32)
+    place_cell(mut c, mut t, mut f, 10u64, 40u64, MAT_LASER, 80u8, 0i32)
+    let beam = 40 * W + 12
+    let arc = 40 * W + 28
+    let spill = 40 * W + 29
+
+    let before = std.perf.heap_allocs()
+    step_optics(mut c, mut t, mut f, mut s, 1u64, 7u64)
+    assert std.perf.heap_allocs() == before
+    assert f[HDR_RAYS_TRACED] == 1i32
+    assert s[OFF_OPT_OVERLAY + beam] == 0x0024ff18
+    assert (s[OFF_OPT_OVERLAY + beam] & 0x01000000) == 0
+
+    s[OFF_OPT_OVERLAY + arc] = 0x01fff0c8
+    let before_render = std.perf.heap_allocs()
+    assert budget_render(c, t, f, s, mut a, 4) == 1
+    let after = std.perf.heap_allocs()
+    assert after == before_render
+    assert a[beam] == 0x0018100c
+    assert a[spill] == 0x0018100c
+    assert a[arc] == 0xf0fffac8
+}

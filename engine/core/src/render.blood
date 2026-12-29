@@ -128,22 +128,55 @@ priv fn thermal_pixel(c: [u8], temps: [i32], i: u64, m: u8, t: i32) -> u32 {
 }
 
 priv fn flow_pixel(c: [u8], f: [i32], i: u64, x: u64, y: u64, tick: i32) -> u32 {
-    let pressure = sample_field(f, OFF_PRESSURE, x, y)
-    let vx = sample_field(f, OFF_VEL_FX, x, y) + 8 * get_vx(c, i)
-    let vy = sample_field(f, OFF_VEL_FY, x, y) + 8 * get_vy(c, i)
-    let speed = std.num.max(vx, -vx) + std.num.max(vy, -vy)
-    let detail: i32 = if get_mat(c, i) == MAT_AIR { 0 } else { 11 }
-    if speed > 0 {
-        // Cross product places streamlines; dot product advects dashes along them.
-        let cross = (x.to_i32() * vy - y.to_i32() * vx) / speed
-        let along = (x.to_i32() * vx + y.to_i32() * vy) / speed
-        detail += std.num.min(speed / 32, 15)
-        if (cross & 7) == 0 && ((along - tick) & 15) < 9 { detail += 30 + std.num.min(speed / 8, 50) }
+    let m = get_mat(c, i)
+    if m != MAT_AIR && is_solid_like(m) {
+        return if silhouette(c, i, m) { 0x00918a75 } else { 0x00302d26 }
     }
+    let pressure = sample_field(f, OFF_PRESSURE, x, y)
     let d = std.num.max(pressure, -pressure)
-    let gain = d * 288 / (d + 1024)
-    if pressure < 0 { return pixel(39 + detail - gain / 10, 52 + detail + gain / 2, 62 + detail + gain * 3 / 5, 0) }
-    pixel(39 + detail + gain * 4 / 5, 52 + detail + gain / 2, 62 + detail + gain / 8, 0)
+    // Two knees keep weak acoustic fronts visible without clipping blasts.
+    let body = 256 * d / (d + 6)
+    let crest = 256 * d / (d + 1120)
+    let r = 12 + ((190 * body + 53 * crest) >> 8)
+    let g = 22 + ((82 * body + 106 * crest) >> 8)
+    let b = 32 + ((29 * body + 64 * crest) >> 8)
+    if pressure < 0 {
+        r = 12 + ((16 * body + 42 * crest) >> 8)
+        g = 22 + ((120 * body + 72 * crest) >> 8)
+        b = 32 + ((136 * body + 83 * crest) >> 8)
+    }
+    if m != MAT_AIR {
+        let wet: i32 = if mat_state(m) == STATE_LIQUID { 62 } else { 9 }
+        r += wet / 4
+        g += wet
+        b += wet + 12
+    }
+    let vx = sample_field(f, OFF_VEL_FX, x, y) + get_vx(c, i)
+    let vy = sample_field(f, OFF_VEL_FY, x, y) + get_vy(c, i)
+    let speed = std.num.max(vx, -vx) + std.num.max(vy, -vy)
+    if speed > 0 {
+        let light = 138 * speed / (speed + 36)
+        let wash = light * (256 - body) >> 8
+        r += wash / 3
+        g += wash
+        b += wash
+        // Local coordinates bound angular error in a turning flow. A bright
+        // head travels down each short stroke in the direction of velocity.
+        let dx = (x.to_i32() & 7) - 4
+        let dy = (y.to_i32() & 7) - 4
+        let cross = dx * vy - dy * vx
+        if cross * 2 >= -speed && cross * 2 < speed {
+            let along = (dx * vx + dy * vy) / speed
+            let phase = ((tick >> 1) - along) & 7
+            if phase < 5 {
+                let ink = (light + 56) * (6 - phase) / 5
+                r += ink
+                g += ink
+                b += ink * 3 / 4
+            }
+        }
+    }
+    pixel(r, g, b, 0)
 }
 
 @inline
@@ -278,7 +311,7 @@ priv fn optic_base(c: [u8], i: u64, m: u8, x: i32, y: i32) -> u32 {
 priv fn solid_base(c: [u8], i: u64, m: u8) -> u32 {
     let p = mat_rgb_abgr(m)
     let grain = ((get_flags(c, i) & GRAIN_MASK) >> 4).to_i32() - 8
-    let g = grain / 3
+    let g = grain / 3 + (if silhouette(c, i, m) { 36i32 } else { 0 })
     pixel(14 + red(p) * 44 / 256 + g, 14 + green(p) * 44 / 256 + g, 14 + blue(p) * 44 / 256 + g, 0)
 }
 
@@ -347,15 +380,33 @@ priv fn optics_pixel(c: [u8], c32: [i32], f: [i32], s: [i32], i: u64, m: u8, x: 
     pixel(r, g, b, a)
 }
 
-priv fn electric_pixel(c: [u8], i: u64, m: u8, t: i32) -> u32 {
-    if m == MAT_LIGHTNING || m == MAT_PLASMA || m == MAT_SPARK { return 0xfffffad4 }
-    let q = get_charge(c, i)
+priv fn electric_pixel(c: [u8], i: u64, m: u8, t: i32, overlay: i32) -> u32 {
+    if overlay & ARC_CORE != 0 || m == MAT_LIGHTNING || m == MAT_PLASMA || m == MAT_SPARK { return 0xf0fffac8 }
+    if overlay & ARC_SPILL != 0 && arc_gas(m) { return 0xb0ffe445 }
+    if m == MAT_AIR { return 0x0018100c }
+    let edge = silhouette(c, i, m)
     let metal = mat_conductance(m).to_i32()
-    let floor: i32 = if m == MAT_AIR { 15 } else { 23 + metal / 5 }
-    // Temperature and charge approximate Joule heating without a current plane.
-    if metal > 0 && (q > 32 || q < -32) && t > 4500 { return pixel(255, 88 + t / 300, 29, 195) }
-    if q < 0 { return pixel(floor, floor + 14 - q / 2, floor + 6 - q * 2, 0) }
-    pixel(floor + 2 * q, floor + 14 + q * 3 / 2, floor + 6 + std.num.max(0, q - 95) * 6, 0)
+    if metal == 0 && !elec_is_pin(m) {
+        return if edge { 0x00817059 } else { 0x003c2b20 }
+    }
+    let q = get_charge(c, i)
+    let rim: i32 = if edge { 42 } else { 0 }
+    // A grounded filament can still carry current. Use its temperature
+    // rather than requiring a large local potential to show the hot spot.
+    if t > 3500 && (m == MAT_TUNGSTEN || m == MAT_WIRE || (metal >= 72 && q != 0)) {
+        let heat = std.num.clamp((t - 3500) / 45, 0, 128)
+        return pixel(255, 73 + heat + rim, 18 + heat / 2, 96 + heat)
+    }
+    if q == 0 {
+        let level = if elec_is_pin(m) { 80 } else { metal / 4 }
+        return pixel(20 + level / 2 + rim, 80 + level + rim, 73 + level * 3 / 4 + rim, 0)
+    }
+    if q < 0 { return pixel(29 + rim, 65 + rim - q / 2, 142 + rim - q, -q / 2) }
+    let high = std.num.max(0, q - 96)
+    let amber = std.num.min(255, 132 + q * 2)
+    let core = if m == MAT_BATTERY && !edge { 64 } else if q >= 110 { 30 } else { 0 }
+    let highlight = if q > 64 { rim / 2 } else { rim }
+    pixel(amber + highlight - high * 2 - core, 82 + highlight + q + high * 2 - core, 26 + highlight + q / 3 + high * 7 - core, q / 2 - core)
 }
 
 priv fn ecology_pixel(c: [u8], temps: [i32], f: [i32], i: u64, m: u8, x: u64, y: u64, tick: i32) -> u32 {
@@ -581,18 +632,20 @@ pub fn render_frame(cells_u8: [u8], cells_i32: [i32], fields_i32: [i32], scratch
                     1 => thermal_pixel(cells_u8, cells_i32, i, m, t),
                     2 => flow_pixel(cells_u8, fields_i32, i, x, y, tick),
                     3 => optics_pixel(cells_u8, cells_i32, fields_i32, scratch_i32, i, m, x, y, tick, mix_spill(left, right, lane.to_u32())),
-                    4 => electric_pixel(cells_u8, i, m, t),
+                    4 => electric_pixel(cells_u8, i, m, t, scratch_i32[OFF_OPT_OVERLAY + i]),
                     _ => ecology_pixel(cells_u8, cells_i32, fields_i32, i, m, x, y, tick),
                 }
-                if lens == 3 || lens == 4 {
+                if lens == 3 {
                     let beam = scratch_i32[OFF_OPT_OVERLAY + i].to_u32() & 0x00ffffff
-                    rays[lane] = if beam == 0 { 0 } else if lens == 4 {
-                        // Arc trails are blue-white; suppress monochromatic laser rays.
-                        if blue(beam) > red(beam) && green(beam) > 0 { 0xfffcefae } else { 0 }
-                    } else { beam | 0xe6000000 }
+                    // Leave room for the instrument surface under broadband
+                    // illumination. Narrow spectral lines retain full contrast.
+                    rays[lane] = if beam == 0 { 0 }
+                        else if red(beam) > 160 && green(beam) > 160 && blue(beam) > 160 {
+                            (beam - ((beam >> 2) & 0x003f3f3f)) | 0x70000000
+                        } else { beam | 0xe6000000 }
                 }
             }
-            if lens == 3 || lens == 4 { composite(base, rays, mut rgba, start) }
+            if lens == 3 { composite(base, rays, mut rgba, start) }
             else { std.simd.u32x4.store_slice(std.simd.u32x4.from_array(base), mut rgba, start) }
         }
     }

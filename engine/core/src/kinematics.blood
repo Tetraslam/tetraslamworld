@@ -140,6 +140,18 @@ priv fn frozen_flow(t: [i32], i: u64, m: u8) -> bool {
 }
 
 priv fn transport(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, j: u64, vx: i32, vy: i32) {
+    // A falling liquid front displaces air ahead and leaves suction behind.
+    // Transfer pressure only across coarse faces, with equal and opposite
+    // impulses bounded by both cells' remaining acoustic headroom.
+    if vy >= 16 && KIN_STATE[a[i]] == STATE_LIQUID && a[j] == MAT_AIR {
+        let src = OFF_PRESSURE + (i / W / COARSE) * CW + i % W / COARSE
+        let dst = OFF_PRESSURE + (j / W / COARSE) * CW + j % W / COARSE
+        if src != dst && f[src] > -16384 && f[src] <= 16384 && f[dst] < 16384 && f[dst] >= -16384 {
+            let delta = std.num.min(vy / 8, std.num.min(16384 + f[src], 16384 - f[dst]))
+            f[src] -= delta
+            f[dst] += delta
+        }
+    }
     set_vel(mut a, i, vx, vy)
     swap_cells(mut a, mut t, mut f, i % W, i / W, j % W, j / W)
 }
@@ -265,6 +277,13 @@ priv fn fall_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, x: u64, y: 
     let vy = get_vy(a, i)
     let speed = std.num.clamp(vy + 8, -64, 64)
     let dy = if speed < 0 { -1i32 } else { 1 }
+    // In the bottom-up sweep the packet above has not fallen yet. Limit
+    // separation by carrying its slower velocity into the leading packet.
+    // Detached drops and free sheets still accelerate to four cells/tick.
+    if liquid && speed >= 32 && y > 0 && a[i - W] == m && !frozen_flow(t, i - W, m) {
+        let follower = std.num.max(1i32, (get_vy(a, i - W) + 8) / 16)
+        if follower < speed / 16 { speed = follower * 16 }
+    }
     let steps = std.num.max(1i32, speed * dy / 16)
     // Integer DDA, with gravity as the major axis. Clip the horizontal
     // component against side walls before each vertical substep.
@@ -328,7 +347,11 @@ priv fn fall_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, x: u64, y: 
             return
         }
     }
-    if liquid { spread_liquid(mut a, mut t, mut f, i, dir, impact) }
+    if liquid {
+        // Local splashes, rather than a synchronized rebound of the sheet.
+        let splash = vy >= 32 && hash_cell(seed, tick, x, y, 54) & 7 == 0
+        spread_liquid(mut a, mut t, mut f, i, dir, splash)
+    }
 }
 
 priv fn drift_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, x: u64, y: u64, tick: u64, h: u32) {
@@ -341,7 +364,7 @@ priv fn drift_packet(mut a: [u8], mut t: [i32], mut f: [i32], i: u64, x: u64, y:
     let vy = lift + f[OFF_VEL_FY + b]
     let dy = if heavy && tick & 1 != 0 && vy == lift { 0i32 } else { std.num.clamp(vy, -1, 1) }
     let dir = if wind < 0 || wind == 0 && h & 1 == 0 { -1i32 } else { 1 }
-    let drift = wind * dir > (h & 63).to_i32()
+    let drift = wind * dir > (h & 63).to_i32() || (m == MAT_STEAM && wind == 0 && h & 12 == 0)
     for pass in 0i32..5 {
         let dx = if pass == 0 && !drift || pass == 1 && drift { 0i32 } else if pass == 2 || pass == 4 { -dir } else { dir }
         let sy = if pass < 3 { dy } else { 0i32 }

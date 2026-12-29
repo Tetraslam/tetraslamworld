@@ -675,5 +675,5 @@ test "breakdown is bounded, preserves the overlay and cannot jump an insulator" 
     step_electricity(mut c, mut t, mut f, mut s, 0, 3)
     assert f[HDR_ARCS_FIRED] == 15 && f[HDR_SND_ELECTRIC] == 15
     assert s[10 * W + 6] == 0 && t[10 * W + 6] == AMBIENT_TEMP
-    assert (s[10 * W + 30] & 255) == 255 && (s[10 * W + 30] >> 16) == 255
+    assert (s[10 * W + 30] & 255) == 255 && ((s[10 * W + 30] >> 16) & 255) == 255 && (s[10 * W + 30] & 16777216) != 0
 }

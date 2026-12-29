@@ -237,3 +237,72 @@ test "fresh hot packets keep their phase and combustion spends local oxygen" {
     }
     assert passed
 }
+
+test "a descending water packet displaces pressure without creating it" {
+    let passed = physics_case() { mut a, mut t, mut f, mut _s =>
+        place_cell(mut a, mut t, mut f, 8, 11, MAT_WATER, 0, 0)
+        set_vel(mut a, 11 * W + 8, 0, 32)
+        let mass = kt_budget_step_kinematics(mut a, mut t, mut f)
+        let wake = f[OFF_PRESSURE + 2 * CW + 2]
+        let front = f[OFF_PRESSURE + 3 * CW + 2]
+        assert wake < 0 && wake + front == 0
+        mass == STD_MASS.to_i64()
+    }
+    assert passed
+}
+
+test "a continuous water brush does not split into periodic empty rows" {
+    let passed = physics_case() { mut a, mut t, mut f, mut _s =>
+        for tick in 0u64..30 {
+            clear_step_flags(mut a)
+            for x in 100u64..132 {
+                assert a[20 * W + x] == MAT_AIR
+                place_cell(mut a, mut t, mut f, x, 20, MAT_WATER, 0, 0)
+            }
+            step_kinematics(mut a, mut t, mut f, tick, 7)
+        }
+        assert compute_total_mass(a) == 30 * 32 * STD_MASS.to_i64()
+        let empty = 0u64
+        let bottom = 0u64
+        for y in 21u64..140 {
+            let count = 0u64
+            for x in 100u64..132 {
+                if a[y * W + x] == MAT_WATER { count += 1 }
+            }
+            if count > 0 {
+                if bottom > 0 && y > bottom + 1 { empty += 1 }
+                bottom = y
+            }
+        }
+        bottom >= 50 && empty <= 2
+    }
+    assert passed
+}
+
+test "falling water sheet stays contiguous and conserves mass" {
+    let passed = physics_case() { mut a, mut t, mut f, mut _s =>
+        for y in 40u64..48 {
+            for x in 72u64..104 { place_cell(mut a, mut t, mut f, x, y, MAT_WATER, 0, 0) }
+        }
+        for tick in 0u64..20 {
+            clear_step_flags(mut a)
+            step_kinematics(mut a, mut t, mut f, tick, 7)
+            assert compute_total_mass(a) == 256 * STD_MASS.to_i64()
+            // A free sheet may develop an uneven front, but each column
+            // should travel as a packet rather than a train of singletons.
+            for x in 72u64..104 {
+                let first = H
+                let last = 0u64
+                for y in 40u64..130 {
+                    if a[y * W + x] == MAT_WATER {
+                        first = std.num.min(y, first)
+                        last = y
+                    }
+                }
+                assert last > 47 && last == first + 7
+            }
+        }
+        true
+    }
+    assert passed
+}
